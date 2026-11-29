@@ -42,6 +42,11 @@ CloudItem DropboxBackend::ParseMetadata(const std::string& json) const {
     c.size = JsonUtil::GetInt64(json, "size");
     c.etag = JsonUtil::GetString(json, "content_hash");
     c.mime_type = JsonUtil::GetString(json, "mime_type");
+    // server_modified is when Dropbox accepted the upload; client_modified is
+    // what the uploading client claimed. Prefer the server's own clock.
+    c.modified_time_ms = JsonUtil::GetTimestampMs(json, "server_modified");
+    if (c.modified_time_ms == 0)
+        c.modified_time_ms = JsonUtil::GetTimestampMs(json, "client_modified");
     auto tag = JsonUtil::GetString(json, ".tag");
     c.is_folder = (tag == "folder");
     return c;

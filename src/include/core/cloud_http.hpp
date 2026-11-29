@@ -149,6 +149,16 @@ struct JsonUtil {
     // Accepts JSON numbers and numeric strings.
     static int64_t GetInt64(const std::string& json, const std::string& key);
     static bool GetBool(const std::string& json, const std::string& key);
+    // Unix milliseconds for an ISO-8601 / RFC-3339 timestamp held at `key`,
+    // the form every provider uses for modification times
+    // (Graph "lastModifiedDateTime", Drive "modifiedTime", Dropbox
+    // "server_modified").  0 when the key is missing or unparseable.
+    static int64_t GetTimestampMs(const std::string& json, const std::string& key);
+    // The parser behind GetTimestampMs, exposed for testing.
+    // Accepts YYYY-MM-DDThh:mm:ss with optional fractional seconds and an
+    // optional zone (Z, +hh:mm, -hhmm).  No zone is read as UTC.
+    // Returns 0 for anything it does not fully understand.
+    static int64_t ParseIso8601Ms(const std::string& s);
     // True when `key` holds a JSON object (e.g. the "folder" facet of a Graph item).
     static bool HasObject(const std::string& json, const std::string& key);
     // Elements of the array at `key`, each as JSON text, for use with the

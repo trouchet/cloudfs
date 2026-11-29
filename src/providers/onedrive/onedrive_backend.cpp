@@ -41,7 +41,8 @@ bool OneDriveBackend::Stat(const std::string& root, const std::string& path, con
                            CloudItem& out, std::string& err) {
     std::string url = "https://graph.microsoft.com/v1.0/drives/" + root +
                       "/root:" + UrlUtil::EncodePath(path) +
-                      "?$select=id,name,size,eTag,folder,file,@microsoft.graph.downloadUrl";
+                      "?$select=id,name,size,eTag,folder,file,lastModifiedDateTime,"
+                      "@microsoft.graph.downloadUrl";
     auto resp = http_.Get(url, tok);
     if (resp.status == 404) {
         err = CloudError::NotFound(path);
@@ -56,6 +57,7 @@ bool OneDriveBackend::Stat(const std::string& root, const std::string& path, con
     out.size = JsonUtil::GetInt64(resp.body, "size");
     out.etag = JsonUtil::GetString(resp.body, "eTag");
     out.download_url = JsonUtil::GetString(resp.body, "@microsoft.graph.downloadUrl");
+    out.modified_time_ms = JsonUtil::GetTimestampMs(resp.body, "lastModifiedDateTime");
     out.path = path;
     out.is_folder = JsonUtil::HasObject(resp.body, "folder");
     return true;
@@ -85,10 +87,11 @@ bool OneDriveBackend::ListFolder(const std::string& root, const std::string& fol
                                  const std::string& tok,
                                  const std::function<void(const CloudItem&)>& cb,
                                  std::string& cursor, std::string& err) {
-    std::string url =
-        cursor.empty() ? "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + folder_id +
-                             "/children?$select=id,name,size,eTag,folder,file&$top=1000"
-                       : cursor;
+    std::string url = cursor.empty() ? "https://graph.microsoft.com/v1.0/drives/" + root +
+                                           "/items/" + folder_id +
+                                           "/children?$select=id,name,size,eTag,folder,file,"
+                                           "lastModifiedDateTime&$top=1000"
+                                     : cursor;
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
         err = "list failed";
@@ -100,6 +103,7 @@ bool OneDriveBackend::ListFolder(const std::string& root, const std::string& fol
         c.name = JsonUtil::GetString(j, "name");
         c.size = JsonUtil::GetInt64(j, "size");
         c.etag = JsonUtil::GetString(j, "eTag");
+        c.modified_time_ms = JsonUtil::GetTimestampMs(j, "lastModifiedDateTime");
         c.is_folder = JsonUtil::HasObject(j, "folder");
         cb(c);
     }

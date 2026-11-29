@@ -308,7 +308,6 @@ ______________________________________________________________________
 
 - **[DEVELOPMENT.md](DEVELOPMENT.md)** - Guia completo de desenvolvimento
 - **[COMMIT_PLAN.md](COMMIT_PLAN.md)** - Estratégia de commits
-- **[BUILD_QUICKSTART.md](BUILD_QUICKSTART.md)** - Guia de build
 
 ______________________________________________________________________
 

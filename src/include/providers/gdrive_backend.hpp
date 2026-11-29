@@ -96,6 +96,13 @@ class GDriveBackend : public ICloudBackend {
                          const std::vector<std::string>& segments, const std::string& token,
                          CloudItem& out, std::string& err);
 
+    // The non-trashed child of `parent_id` called `name`, if there is one.
+    // Drive allows several children of a folder to share a name, so the query
+    // is ordered; ResolvePathWalk() uses the same order, which is what makes
+    // "overwrite the file this path resolves to" well defined.
+    bool FindChildByName(const std::string& parent_id, const std::string& name,
+                         const std::string& token, CloudItem& out, bool& found, std::string& err);
+
     // Build download URL for a given file ID
     std::string DownloadUrl(const std::string& file_id) const {
         return "https://www.googleapis.com/drive/v3/files/" + file_id +
