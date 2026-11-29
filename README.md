@@ -263,6 +263,11 @@ make test
 # DuckDB Python package matching the build)
 python3 test/test_suite.py
 
+# Integration suite through sftp:// (needs the built extension, OpenSSH's sshd
+# and ssh-keygen, and the DuckDB Python package; starts its own unprivileged
+# sshd on a loopback port with throwaway keys)
+python3 test/test_sftp_suite.py
+
 # Unit tests: request/response helpers, then upload and OAuth persistence
 make -C test/cpp
 make -C test/cpp upload oauth
