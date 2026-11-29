@@ -30,6 +30,26 @@ SELECT cloudfs_providers() LIKE '%spfs%'
 ----
 true
 
+# vfs+tls:// is routed to CloudFS, not left to DuckDB's own filesystems.
+# Without the CanHandle() override the URL never reaches the extension and
+# DuckDB answers 'No files found that match the pattern ...' instead.
+statement error
+SELECT * FROM 'vfs+tls://127.0.0.1:1/unreachable.csv';
+----
+no secret matches 'vfs+tls://127.0.0.1:1/unreachable.csv'
+
+# ... and once a vfs secret exists, the URL resolves far enough to attempt a
+# connection, which is as far as a test without a live agent can go.
+# SCOPE is deliberately 'vfs+tls://': DuckDB matches a secret by URL prefix,
+# so a secret scoped 'vfs://' does not cover 'vfs+tls://' and vice versa.
+statement ok
+CREATE OR REPLACE SECRET vtls (TYPE vfs, PROVIDER token, TOKEN 'tok', SCOPE 'vfs+tls://');
+
+statement error
+SELECT * FROM 'vfs+tls://127.0.0.1:1/unreachable.csv';
+----
+cannot access 'vfs+tls://127.0.0.1:1/unreachable.csv'
+
 # SharePoint token secret
 statement ok
 CREATE OR REPLACE SECRET sp (TYPE sharepoint, PROVIDER token, TOKEN 'tok');

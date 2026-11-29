@@ -95,14 +95,21 @@ SELECT * FROM du('odfs://me/Projects/');
 
 ### Supported Protocols
 
-| Protocol   | Provider     | Example URL                                                 |
-| ---------- | ------------ | ----------------------------------------------------------- |
-| `odfs://`  | OneDrive     | `odfs://me/Documents/file.parquet`                          |
-| `spfs://`  | SharePoint   | `spfs://contoso.sharepoint.com/sites/Team/Library/data.csv` |
-| `gdfs://`  | Google Drive | `gdfs://MyDrive/dataset.parquet`                            |
-| `dbxfs://` | Dropbox      | `dbxfs:///work/analysis.csv`                                |
-| `sftp://`  | SFTP         | `sftp://user@server:22/path/to/file.parquet`                |
-| `vfs://`   | VFS Agent    | `vfs://localhost:8765/data/file.csv`                        |
+| Protocol     | Provider        | Example URL                                                 |
+| ------------ | --------------- | ----------------------------------------------------------- |
+| `odfs://`    | OneDrive        | `odfs://me/Documents/file.parquet`                          |
+| `spfs://`    | SharePoint      | `spfs://contoso.sharepoint.com/sites/Team/Library/data.csv` |
+| `gdfs://`    | Google Drive    | `gdfs://MyDrive/dataset.parquet`                            |
+| `dbxfs://`   | Dropbox         | `dbxfs:///work/analysis.csv`                                |
+| `sftp://`    | SFTP            | `sftp://user@server:22/path/to/file.parquet`                |
+| `vfs://`     | VFS Agent       | `vfs://localhost:8765/data/file.csv`                        |
+| `vfs+tls://` | VFS Agent (TLS) | `vfs+tls://localhost:8766/data/file.csv`                    |
+
+`vfs+tls://` talks to an agent started with `--tls`. The certificate must be
+trusted by the system CA store — CloudFS does not yet accept a custom CA
+bundle, so a self-signed certificate is rejected. Note also that DuckDB
+matches secrets by URL prefix: a secret scoped `vfs://` does not cover
+`vfs+tls://`, so scope it to the form you use (or leave the scope unset).
 
 ### Secret Types
 
