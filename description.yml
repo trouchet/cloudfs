@@ -20,7 +20,7 @@ extension:
 
 repo:
   github: trouchet/cloudfs
-  ref: dc364b16ed35f89f2526e839afa517b906466ef9
+  ref: bccb63d971a0381a54d2022cd9f1155510dde3b4
 
 docs:
   hello_world: |
