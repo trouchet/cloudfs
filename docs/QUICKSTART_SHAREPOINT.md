@@ -30,11 +30,11 @@ DuckDB. Não há leitura de variáveis de ambiente.
 
 Três providers estão registrados para `TYPE sharepoint`:
 
-| `PROVIDER`           | Parâmetros                                             | Quando usar                     |
-| -------------------- | ------------------------------------------------------ | ------------------------------- |
-| `oauth` (padrão)     | `TENANT_ID`, `CLIENT_ID`, `SCOPE`, `PERSIST_TOKEN`     | Login interativo (device code)  |
-| `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`     | Servidor, sem interação         |
-| `token`              | `TOKEN`                                                | Access token já obtido          |
+| `PROVIDER`           | Parâmetros                                         | Quando usar                    |
+| -------------------- | -------------------------------------------------- | ------------------------------ |
+| `oauth` (padrão)     | `TENANT_ID`, `CLIENT_ID`, `SCOPE`, `PERSIST_TOKEN` | Login interativo (device code) |
+| `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE` | Servidor, sem interação        |
+| `token`              | `TOKEN`                                            | Access token já obtido         |
 
 ```sql
 -- Interativo: abre o fluxo de device code no primeiro acesso.
@@ -73,12 +73,12 @@ O **host é obrigatório**. O primeiro segmento depois dele precisa ser `sites`,
 `teams` ou `personal` — é assim que o parser separa o site do caminho dentro
 dele (`src/providers/sharepoint/sharepoint_backend.cpp:11-45`).
 
-| URL                                                            | Válida |
-| -------------------------------------------------------------- | ------ |
-| `spfs://contoso.sharepoint.com/sites/Vendas/Documentos/a.csv`  | sim    |
-| `spfs://contoso.sharepoint.com/teams/Eng/Docs/a.parquet`       | sim    |
-| `spfs://sites/Vendas/Documentos/a.csv`                         | não — sem host |
-| `spfs://contoso.sharepoint.com/Vendas/a.csv`                   | não — sem `sites/` |
+| URL                                                           | Válida             |
+| ------------------------------------------------------------- | ------------------ |
+| `spfs://contoso.sharepoint.com/sites/Vendas/Documentos/a.csv` | sim                |
+| `spfs://contoso.sharepoint.com/teams/Eng/Docs/a.parquet`      | sim                |
+| `spfs://sites/Vendas/Documentos/a.csv`                        | não — sem host     |
+| `spfs://contoso.sharepoint.com/Vendas/a.csv`                  | não — sem `sites/` |
 
 ______________________________________________________________________
 
@@ -104,8 +104,8 @@ CREATE TABLE consolidado AS
 SELECT * FROM read_csv('spfs://contoso.sharepoint.com/sites/Marketing/Dados/*.csv');
 ```
 
-Escrita é sequencial: o arquivo sobe conforme é escrito e só fica visível ao
-ser fechado.
+Escrita é sequencial: o arquivo sobe conforme é escrito e só fica visível ao ser
+fechado.
 
 ```sql
 COPY (SELECT * FROM minha_tabela)
