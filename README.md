@@ -95,14 +95,31 @@ SELECT * FROM du('odfs://me/Projects/');
 
 ### Supported Protocols
 
-| Protocol   | Provider     | Example URL                                                 |
-| ---------- | ------------ | ----------------------------------------------------------- |
-| `odfs://`  | OneDrive     | `odfs://me/Documents/file.parquet`                          |
-| `spfs://`  | SharePoint   | `spfs://contoso.sharepoint.com/sites/Team/Library/data.csv` |
-| `gdfs://`  | Google Drive | `gdfs://MyDrive/dataset.parquet`                            |
-| `dbxfs://` | Dropbox      | `dbxfs:///work/analysis.csv`                                |
-| `sftp://`  | SFTP         | `sftp://user@server:22/path/to/file.parquet`                |
-| `vfs://`   | VFS Agent    | `vfs://localhost:8765/data/file.csv`                        |
+| Protocol     | Provider        | Example URL                                                 |
+| ------------ | --------------- | ----------------------------------------------------------- |
+| `odfs://`    | OneDrive        | `odfs://me/Documents/file.parquet`                          |
+| `spfs://`    | SharePoint      | `spfs://contoso.sharepoint.com/sites/Team/Library/data.csv` |
+| `gdfs://`    | Google Drive    | `gdfs://MyDrive/dataset.parquet`                            |
+| `dbxfs://`   | Dropbox         | `dbxfs:///work/analysis.csv`                                |
+| `sftp://`    | SFTP            | `sftp://user@server:22/path/to/file.parquet`                |
+| `vfs://`     | VFS Agent       | `vfs://localhost:8765/data/file.csv`                        |
+| `vfs+tls://` | VFS Agent (TLS) | `vfs+tls://localhost:8766/data/file.csv`                    |
+
+`vfs+tls://` talks to an agent started with `--tls`. The certificate must be
+trusted by the system CA store — CloudFS does not yet accept a custom CA bundle,
+so a self-signed certificate is rejected. Note also that DuckDB matches secrets
+by URL prefix: a secret scoped `vfs://` does not cover `vfs+tls://`, so scope it
+to the form you use (or leave the scope unset).
+
+The first path segment is not a folder for every scheme:
+
+- `odfs://` — the drive owner: `me`, or a user's UPN
+  (`odfs://alice@contoso.com/Documents/`)
+- `gdfs://` — `MyDrive` (one word, no space), `me`, or a shared drive ID
+- `spfs://` — the host, followed by `sites/`, `teams/` or `personal/`
+- `dbxfs://` — empty for the personal folder (`dbxfs:///work/file.csv`), or
+  `ns:<namespace-id>` to address a specific namespace
+  (`dbxfs://ns:1234567890/team/file.csv`)
 
 ### Secret Types
 
@@ -198,12 +215,11 @@ See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 
 ## 📖 Documentation
 
-**First time?** Start here → [docs/START_HERE.md](docs/START_HERE.md)
+**First time?** Build it (above), then read
+[docs/CREDENTIALS.md](docs/CREDENTIALS.md) to set up a secret for your provider.
 
 - **[Getting Credentials](docs/CREDENTIALS.md)** - Where each provider's
   credentials come from
-- **[Setup Guide](docs/SETUP_GUIDE.md)** - Comprehensive setup instructions
-- **[Build Quickstart](docs/BUILD_QUICKSTART.md)** - Detailed build instructions
 - **[SharePoint Quickstart](docs/QUICKSTART_SHAREPOINT.md)** - SharePoint
   integration examples
 - **[Development Guide](docs/DEVELOPMENT.md)** - Contributing and development
@@ -263,6 +279,11 @@ make test
 # DuckDB Python package matching the build)
 python3 test/test_suite.py
 
+# Integration suite through sftp:// (needs the built extension, OpenSSH's sshd
+# and ssh-keygen, and the DuckDB Python package; starts its own unprivileged
+# sshd on a loopback port with throwaway keys)
+python3 test/test_sftp_suite.py
+
 # Unit tests: request/response helpers, then upload and OAuth persistence
 make -C test/cpp
 make -C test/cpp upload oauth
@@ -276,13 +297,25 @@ it:
 
 ```bash
 (cd agent && go build -o ../cloudfs-agent .)
-./cloudfs-agent --token your-agent-token --port 8765 --root /data
+./cloudfs-agent --token your-agent-token --bind 127.0.0.1 --port 8765 --root /data
 ```
 
 ```sql
 CREATE SECRET v (TYPE vfs, PROVIDER token, TOKEN 'your-agent-token');
 SELECT * FROM ls('vfs://localhost:8765/');
 ```
+
+The agent serves whatever `--root` points at to anyone holding the token, so
+scope both the root and the listen address:
+
+| Flag          | Default   | Notes                                                              |
+| ------------- | --------- | ------------------------------------------------------------------ |
+| `--token`     | —         | Required. `openssl rand -hex 32`                                   |
+| `--bind`      | `0.0.0.0` | Every interface. Use `127.0.0.1` when the client is local          |
+| `--port`      | `8765`    |                                                                    |
+| `--root`      | `/`       | Exporting `/` requires `--allow-root-export`                       |
+| `--tls`       | off       | With `--cert` and `--key`. Plain HTTP sends the token in the clear |
+| `--read-only` | off       | Rejects every write operation                                      |
 
 ## 🤝 Contributing
 
