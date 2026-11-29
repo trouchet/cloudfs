@@ -116,6 +116,34 @@ int main() {
           JsonUtil::GetString(R"({"private_key":"-----BEGIN-----\nAB\n"})", "private_key"),
           "-----BEGIN-----\nAB\n");
 
+    // ── HttpResponse::Describe ───────────────────────────────────────────────
+    auto Resp = [](long status, const char* body, const char* transport_error = "") {
+        duckdb::HttpResponse r;
+        r.status = status;
+        r.body = body;
+        r.error = transport_error;
+        return r;
+    };
+
+    Check("describe: status only", Resp(404, "").Describe(), "404");
+    Check("describe: graph error",
+          Resp(403, R"({"error":{"code":"accessDenied","message":"Access denied"}})").Describe(),
+          R"(403: {"error":{"code":"accessDenied","message":"Access denied"}})");
+    Check("describe: dropbox error_summary",
+          Resp(409, R"({"error_summary":"path/conflict/folder/..."})").Describe(),
+          R"(409: {"error_summary":"path/conflict/folder/..."})");
+    // Pretty-printed JSON collapses to one line, so the message stays readable.
+    Check("describe: whitespace collapses",
+          Resp(500, "{\n  \"error\": {\n    \"code\": \"x\"\n  }\n}").Describe(),
+          "500: { \"error\": { \"code\": \"x\" } }");
+    // A transport failure has no status; the curl reason survives.
+    Check("describe: transport error", Resp(0, "", "Couldn't connect to server").Describe(),
+          "0 — Couldn't connect to server");
+    // Long bodies are trimmed rather than dumped into the exception.
+    Check("describe: trims long body", Resp(500, std::string(400, 'x').c_str()).Describe(16),
+          "500: " + std::string(16, 'x') + "\xe2\x80\xa6");
+    Check("describe: body of only whitespace", Resp(502, "   \n  ").Describe(), "502");
+
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

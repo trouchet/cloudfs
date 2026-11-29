@@ -91,7 +91,7 @@ bool VFSBackend::CreateUploadSession(const std::string& root, const std::string&
     std::string body = JsonUtil::MakeObject({{"path", path}, {"size", std::to_string(total_size)}});
     auto resp = http_.Post(root + "/v1/upload/start", token, body);
     if (!resp.ok()) {
-        err = "upload start failed";
+        err = "vfs upload start failed (" + resp.Describe() + ")";
         return false;
     }
     out.upload_url = root; // agent base URL
@@ -136,7 +136,7 @@ bool VFSBackend::CreateFolder(const std::string& root, const std::string& parent
     std::string body = JsonUtil::MakeObject({{"path", path}});
     auto resp = http_.Post(root + "/v1/mkdir", token, body);
     if (!resp.ok()) {
-        err = "mkdir failed";
+        err = "vfs mkdir failed (" + resp.Describe() + ")";
         return false;
     }
     out.id = path;

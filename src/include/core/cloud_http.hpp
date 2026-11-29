@@ -64,6 +64,13 @@ struct HttpResponse {
             return std::to_string(status) + " — " + error;
         return std::to_string(status);
     }
+    // StatusLine() plus a trimmed excerpt of the response body.  Providers put
+    // their own error code and explanation there (Graph "error.code", Google
+    // "error.errors[].reason", Dropbox "error_summary"), and passing it
+    // through unparsed is what turns "createFolder failed" into something a
+    // user can act on.  Collapses whitespace so a pretty-printed JSON error
+    // does not become a multi-line exception message.
+    std::string Describe(size_t max_body = 200) const;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

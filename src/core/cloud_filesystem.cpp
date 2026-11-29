@@ -220,9 +220,15 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
         Throw(!GetToken(path, tok, err) ? "cloudfs: " + err : "");
 
         CloudItem parent;
-        Throw(!backend.Stat(root_id, parent_path, tok, parent, err)
-                  ? "cloudfs: parent not found: " + parent_path + " — " + err
-                  : "");
+        if (!backend.Stat(root_id, parent_path, tok, parent, err)) {
+            // Only report the folder as missing when that is what the backend
+            // said. An auth failure, a network error or a throttle reported as
+            // "parent not found" sends the user looking for a folder that is
+            // there.
+            Throw(CloudError::IsNotFound(err)
+                      ? "cloudfs: parent folder does not exist: " + parent_path
+                      : "cloudfs: cannot write to '" + path + "': " + err);
+        }
 
         CloudItem placeholder;
         placeholder.name = file_name;
