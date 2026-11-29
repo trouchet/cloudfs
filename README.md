@@ -198,7 +198,8 @@ See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 
 ## 📖 Documentation
 
-**First time?** Start here → [docs/START_HERE.md](docs/START_HERE.md)
+**First time?** Build it (above), then read
+[docs/CREDENTIALS.md](docs/CREDENTIALS.md) to set up a secret for your provider.
 
 - **[Getting Credentials](docs/CREDENTIALS.md)** - Where each provider's
   credentials come from

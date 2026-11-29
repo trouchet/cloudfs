@@ -405,7 +405,6 @@ ______________________________________________________________________
 
 - **[Development Guide](../docs/DEVELOPMENT.md)** - Full development workflow
 - **[Commit Plan](../docs/COMMIT_PLAN.md)** - Commit strategy
-- **[Quick Start](../docs/START_HERE.md)** - Get started in 2 minutes
 - **[Contributing Guide](../docs/CONTRIBUTING_PT.md)** - How to contribute
 
 ______________________________________________________________________
