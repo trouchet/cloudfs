@@ -272,3 +272,39 @@ func TestMalformedBodiesRejected(t *testing.T) {
 		}
 	}
 }
+
+// The extension sends every JSON value as a string ({"size":"-1"}); other
+// clients may send a number.  Both must start an upload, and the size limit
+// applies to either form.
+func TestUploadStartSizeEncodings(t *testing.T) {
+	*flagRoot = t.TempDir()
+	for _, body := range []string{
+		`{"path":"/a.bin","size":"-1"}`,
+		`{"path":"/b.bin","size":-1}`,
+		`{"path":"/c.bin","size":"1024"}`,
+		`{"path":"/d.bin"}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Errorf("start %s: status %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	tooBig := fmt.Sprintf("%d", (*flagMaxSize+1)*1024*1024)
+	for _, body := range []string{
+		`{"path":"/big1.bin","size":"` + tooBig + `"}`,
+		`{"path":"/big2.bin","size":` + tooBig + `}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start", strings.NewReader(body)))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("start %s: status %d, want 413", body, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start",
+		strings.NewReader(`{"path":"/e.bin","size":"abc"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("non-numeric size: status %d, want 400", rec.Code)
+	}
+}
