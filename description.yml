@@ -20,7 +20,8 @@ extension:
 
 repo:
   github: trouchet/cloudfs
-  ref: dc364b16ed35f89f2526e839afa517b906466ef9
+  # A git commit SHA, not a credential; detect-secrets flags it as high-entropy hex.
+  ref: bccb63d971a0381a54d2022cd9f1155510dde3b4 # pragma: allowlist secret
 
 docs:
   hello_world: |
