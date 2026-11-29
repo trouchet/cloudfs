@@ -1,15 +1,15 @@
 # CloudFS documentation
 
-Start with the [project README](../README.md). It covers what CloudFS does,
-how to build it, the URL shape for every provider, and the known limitations.
-This page is the index for everything else.
+Start with the [project README](../README.md). It covers what CloudFS does, how
+to build it, the URL shape for every provider, and the known limitations. This
+page is the index for everything else.
 
 ## Using CloudFS
 
 1. **[../README.md](../README.md)** — install, build, load, and the table of
    supported URL schemes.
-1. **[CREDENTIALS.md](CREDENTIALS.md)** — where each provider's credentials
-   come from, and which `CREATE SECRET` to write with them.
+1. **[CREDENTIALS.md](CREDENTIALS.md)** — where each provider's credentials come
+   from, and which `CREATE SECRET` to write with them.
 1. **[QUICKSTART_SHAREPOINT.md](QUICKSTART_SHAREPOINT.md)** — a worked example
    end to end, using SharePoint.
 
@@ -32,17 +32,18 @@ environment-variable fallback and no automatic login: every provider needs a
 
 ### Make targets
 
-The `Makefile` delegates to `extension-ci-tools/makefiles/duckdb_extension.Makefile`.
-The targets it provides:
+The `Makefile` delegates to
+`extension-ci-tools/makefiles/duckdb_extension.Makefile`. The targets it
+provides:
 
-| Target              | Purpose                                      |
-| ------------------- | -------------------------------------------- |
-| `make release`      | Build DuckDB and the extension (default)     |
-| `make debug`        | Debug build                                  |
-| `make test`         | Run `test/sql/*.test` against the build      |
-| `make format`       | Apply clang-format and cmake-format          |
-| `make format-check` | Check formatting without writing             |
-| `make clean`        | Remove `build/`                              |
+| Target              | Purpose                                  |
+| ------------------- | ---------------------------------------- |
+| `make release`      | Build DuckDB and the extension (default) |
+| `make debug`        | Debug build                              |
+| `make test`         | Run `test/sql/*.test` against the build  |
+| `make format`       | Apply clang-format and cmake-format      |
+| `make format-check` | Check formatting without writing         |
+| `make clean`        | Remove `build/`                          |
 
 A first build compiles DuckDB itself and takes a while. Both submodules must be
 checked out first:
