@@ -3,9 +3,16 @@
 // Deploy on any Linux server:
 //   ./cloudfs-agent --token my-secret-token --port 8765 --root /data
 //
-// With TLS (recommended):
+// The agent listens on every interface by default. Bind it to a single
+// address when the client is local or reachable over a private network:
+//   ./cloudfs-agent --token my-secret-token --bind 127.0.0.1 --root /data
+//
+// With TLS (recommended whenever the agent is reachable off-host):
 //   ./cloudfs-agent --token my-secret-token --port 8766 --tls \
 //     --cert /etc/cloudfs/cert.pem --key /etc/cloudfs/key.pem --root /data
+//
+// --root defaults to / for backwards compatibility, which exports the whole
+// filesystem. Always pass a --root; exporting / requires --allow-root-export.
 //
 // Systemd unit (runs as non-root, reads /data):
 //   [Service]
@@ -22,6 +29,7 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +42,7 @@ import (
 // ─── Config ───────────────────────────────────────────────────────────────────
 var (
 	flagToken    = flag.String("token", "", "Bearer token for authentication (required)")
+	flagBind     = flag.String("bind", "0.0.0.0", "Address to listen on (e.g. 127.0.0.1)")
 	flagPort     = flag.Int("port", 8765, "Port to listen on")
 	flagRoot     = flag.String("root", "/", "Root directory to expose")
 	flagTLS      = flag.Bool("tls", false, "Enable TLS")
@@ -42,6 +51,12 @@ var (
 	flagReadOnly = flag.Bool("read-only", false, "Disable write operations")
 	flagMaxSize  = flag.Int64("max-upload-mb", 10240, "Max upload size in MB")
 	flagVersion  = "0.2.0"
+
+	// Exporting the whole filesystem is almost never intended, but --root
+	// has defaulted to / since the first release. Keep the default and
+	// require an explicit opt-in instead of silently serving /.
+	flagAllowRootExport = flag.Bool("allow-root-export", false,
+		"Permit --root / (exports the entire filesystem)")
 )
 
 // ─── Item represents a file or directory ─────────────────────────────────────
@@ -90,6 +105,23 @@ func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// ─── Startup validation ───────────────────────────────────────────────────────
+
+// checkRootExport refuses to serve the whole filesystem unless asked to.
+// root is already absolute and cleaned by the time this runs.
+func checkRootExport(root string, allow bool) error {
+	if root == string(filepath.Separator) && !allow {
+		return fmt.Errorf("--root %s exports the entire filesystem. "+
+			"Pass a narrower --root, or --allow-root-export if that is intended", root)
+	}
+	return nil
+}
+
+// listenAddr is the address the HTTP server binds to.
+func listenAddr(bind string, port int) string {
+	return net.JoinHostPort(bind, strconv.Itoa(port))
 }
 
 // ─── Path validation ──────────────────────────────────────────────────────────
@@ -142,9 +174,12 @@ func targetPath(p string) (string, error) {
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 // GET /v1/ping
+//
+// The export root is deliberately not reported: it is an absolute path on the
+// host, and the client only reads "version" (VFSBackend::Ping).
 func handlePing(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"status":"ok","version":"%s","root":"%s"}`, flagVersion, *flagRoot)
+	fmt.Fprintf(w, `{"status":"ok","version":"%s"}`, flagVersion)
 }
 
 // GET /v1/stat?path=...
@@ -585,6 +620,9 @@ func main() {
 	if _, err := os.Stat(*flagRoot); os.IsNotExist(err) {
 		log.Fatalf("root directory does not exist: %s", *flagRoot)
 	}
+	if err := checkRootExport(*flagRoot, *flagAllowRootExport); err != nil {
+		log.Fatal(err)
+	}
 
 	// Start background cleanup for stale upload sessions
 	go cleanupStaleSessions()
@@ -602,13 +640,21 @@ func main() {
 	mux.HandleFunc("/v1/upload/finish", authMiddleware(handleUploadFinish))
 	mux.HandleFunc("/v1/upload/abort", authMiddleware(handleUploadAbort))
 
-	addr := fmt.Sprintf(":%d", *flagPort)
+	addr := listenAddr(*flagBind, *flagPort)
 	mode := "HTTP"
 	if *flagTLS {
 		mode = "HTTPS"
 	}
-	log.Printf("cloudfs-agent v%s | %s | root=%s | port=%d | read-only=%v",
-		flagVersion, mode, *flagRoot, *flagPort, *flagReadOnly)
+	log.Printf("cloudfs-agent v%s | %s | root=%s | bind=%s | port=%d | read-only=%v",
+		flagVersion, mode, *flagRoot, *flagBind, *flagPort, *flagReadOnly)
+	if *flagBind == "0.0.0.0" || *flagBind == "::" {
+		log.Printf("warning: listening on every interface. Pass --bind 127.0.0.1 " +
+			"to restrict the agent to this host.")
+	}
+	if !*flagTLS {
+		log.Printf("warning: serving plaintext HTTP. The bearer token and all file " +
+			"contents travel unencrypted; pass --tls --cert --key off-host.")
+	}
 
 	if *flagTLS {
 		log.Fatal(http.ListenAndServeTLS(addr, *flagCert, *flagKey, mux))

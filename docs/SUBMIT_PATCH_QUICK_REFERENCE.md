@@ -212,12 +212,11 @@ ______________________________________________________________________
 
 ## 📚 Documentação Referência
 
-| Arquivo                                              | Conteúdo                   |
-| ---------------------------------------------------- | -------------------------- |
-| [CONTRIBUTING_PT.md](CONTRIBUTING_PT.md)             | Guia completo em Português |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)           | Guia de desenvolvimento    |
-| [docs/BUILD_QUICKSTART.md](docs/BUILD_QUICKSTART.md) | Build rápido               |
-| [README.md](README.md)                               | Visão geral do projeto     |
+| Arquivo                                    | Conteúdo                   |
+| ------------------------------------------ | -------------------------- |
+| [CONTRIBUTING_PT.md](CONTRIBUTING_PT.md)   | Guia completo em Português |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Guia de desenvolvimento    |
+| [README.md](README.md)                     | Visão geral do projeto     |
 
 ______________________________________________________________________
 

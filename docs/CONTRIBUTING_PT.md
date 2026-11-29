@@ -310,7 +310,6 @@ ______________________________________________________________________
 
 - [Conventional Commits](https://www.conventionalcommits.org/)
 - [Git Workflow Guide](docs/DEVELOPMENT.md)
-- [Build Quickstart](docs/BUILD_QUICKSTART.md)
 - [CloudFS Features](README.md)
 
 ______________________________________________________________________

@@ -80,3 +80,29 @@ jobs:
           export CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
           test -n "$CLOUDFS_EXTENSION"
           python test/test_suite.py
+
+  # End-to-end tests through sftp:// against an unprivileged OpenSSH server that
+  # the suite starts on a loopback port with throwaway keys (no credentials).
+  sftp-integration:
+    name: SFTP integration tests
+    needs: duckdb-stable-build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudfs-v1.5.4-extension-linux_amd64
+          path: extension-artifact
+      - name: Install OpenSSH server and DuckDB
+        run: |
+          sudo apt-get update && sudo apt-get install -y openssh-server
+          pip install duckdb==1.5.4
+      - name: Run integration tests
+        run: |
+          export CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
+          test -n "$CLOUDFS_EXTENSION"
+          python test/test_sftp_suite.py
