@@ -215,3 +215,65 @@ func TestMove(t *testing.T) {
 		t.Errorf("'/../escaped.csv' should resolve inside the root: %v", err)
 	}
 }
+
+func TestPingDoesNotReportRoot(t *testing.T) {
+	old := *flagRoot
+	*flagRoot = "/srv/private/exports"
+	defer func() { *flagRoot = old }()
+
+	rec := httptest.NewRecorder()
+	handlePing(rec, httptest.NewRequest(http.MethodGet, "/v1/ping", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ping: status %d", rec.Code)
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if _, ok := body["root"]; ok {
+		t.Errorf("ping leaks the export root: %s", rec.Body.String())
+	}
+	if body["version"] != flagVersion {
+		t.Errorf("ping version = %v, want %q", body["version"], flagVersion)
+	}
+	if strings.Contains(rec.Body.String(), "/srv/private") {
+		t.Errorf("ping body mentions the root path: %s", rec.Body.String())
+	}
+}
+
+func TestCheckRootExport(t *testing.T) {
+	sep := string(filepath.Separator)
+	for _, tc := range []struct {
+		name    string
+		root    string
+		allow   bool
+		wantErr bool
+	}{
+		{"root without opt-in is refused", sep, false, true},
+		{"root with opt-in is allowed", sep, true, false},
+		{"narrow root is allowed", filepath.Join(sep, "data"), false, false},
+		{"narrow root with opt-in is allowed", filepath.Join(sep, "data"), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkRootExport(tc.root, tc.allow)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("checkRootExport(%q, %v) = %v, wantErr %v",
+					tc.root, tc.allow, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestListenAddr(t *testing.T) {
+	for _, tc := range []struct{ bind, want string }{
+		{"0.0.0.0", "0.0.0.0:8765"},
+		{"127.0.0.1", "127.0.0.1:8765"},
+		{"::1", "[::1]:8765"},
+		{"", ":8765"},
+	} {
+		if got := listenAddr(tc.bind, 8765); got != tc.want {
+			t.Errorf("listenAddr(%q, 8765) = %q, want %q", tc.bind, got, tc.want)
+		}
+	}
+}
