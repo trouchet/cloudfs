@@ -240,7 +240,6 @@ ______________________________________________________________________
 
 - **Conventional Commits**: https://www.conventionalcommits.org/
 - **Git Workflow**: Ver [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)
-- **Build Guide**: Ver [docs/BUILD_QUICKSTART.md](./docs/BUILD_QUICKSTART.md)
 
 ______________________________________________________________________
 
