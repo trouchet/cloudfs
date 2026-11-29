@@ -134,6 +134,43 @@ func safePath(p string) (string, error) {
 	return abs, nil
 }
 
+// jsonInt64 accepts a JSON number or a string holding one.  The extension
+// sends every JSON value as a string ({"size":"-1"}), while other clients may
+// send a number; both must decode.
+type jsonInt64 int64
+
+func (v *jsonInt64) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if s == "" || s == "null" {
+		*v = 0
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid integer %q", s)
+	}
+	*v = jsonInt64(n)
+	return nil
+}
+
+// targetPath resolves the path of an operation that changes the filesystem.
+// An empty path, or one that resolves to the root itself, is rejected: safePath
+// maps both to the root, and deleting, creating or overwriting the root is
+// never what a client means.
+func targetPath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	abs, err := safePath(p)
+	if err != nil {
+		return "", err
+	}
+	if abs == filepath.Clean(*flagRoot) {
+		return "", fmt.Errorf("operation not allowed on the root")
+	}
+	return abs, nil
+}
+
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 // GET /v1/ping
@@ -327,8 +364,11 @@ func handleMkdir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	p, err := safePath(req.Path)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", 400)
+		return
+	}
+	p, err := targetPath(req.Path)
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
@@ -346,7 +386,7 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read-only mode", 403)
 		return
 	}
-	p, err := safePath(r.URL.Query().Get("path"))
+	p, err := targetPath(r.URL.Query().Get("path"))
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
@@ -413,19 +453,22 @@ func handleUploadStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path string `json:"path"`
-		Size int64  `json:"size"`
+		Path string    `json:"path"`
+		Size jsonInt64 `json:"size"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-
-	// Enforce upload size limit
-	maxBytes := *flagMaxSize * 1024 * 1024
-	if req.Size > maxBytes {
-		http.Error(w, fmt.Sprintf("upload too large: %d MB (max %d MB)", req.Size/(1024*1024), *flagMaxSize), 413)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", 400)
 		return
 	}
 
-	p, err := safePath(req.Path)
+	// Enforce upload size limit
+	maxBytes := *flagMaxSize * 1024 * 1024
+	if int64(req.Size) > maxBytes {
+		http.Error(w, fmt.Sprintf("upload too large: %d MB (max %d MB)", int64(req.Size)/(1024*1024), *flagMaxSize), 413)
+		return
+	}
+
+	p, err := targetPath(req.Path)
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return

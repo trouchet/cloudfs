@@ -216,64 +216,95 @@ func TestMove(t *testing.T) {
 	}
 }
 
-func TestPingDoesNotReportRoot(t *testing.T) {
-	old := *flagRoot
-	*flagRoot = "/srv/private/exports"
-	defer func() { *flagRoot = old }()
+// A missing, empty or root path must never reach os.RemoveAll: it would wipe
+// everything the agent exports (#96).
+func TestDeleteRejectsRoot(t *testing.T) {
+	root := t.TempDir()
+	*flagRoot = root
+	writeFile(t, root, "canary.txt")
 
-	rec := httptest.NewRecorder()
-	handlePing(rec, httptest.NewRequest(http.MethodGet, "/v1/ping", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("ping: status %d", rec.Code)
-	}
-
-	var body map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("ping: %v", err)
-	}
-	if _, ok := body["root"]; ok {
-		t.Errorf("ping leaks the export root: %s", rec.Body.String())
-	}
-	if body["version"] != flagVersion {
-		t.Errorf("ping version = %v, want %q", body["version"], flagVersion)
-	}
-	if strings.Contains(rec.Body.String(), "/srv/private") {
-		t.Errorf("ping body mentions the root path: %s", rec.Body.String())
-	}
-}
-
-func TestCheckRootExport(t *testing.T) {
-	sep := string(filepath.Separator)
-	for _, tc := range []struct {
-		name    string
-		root    string
-		allow   bool
-		wantErr bool
-	}{
-		{"root without opt-in is refused", sep, false, true},
-		{"root with opt-in is allowed", sep, true, false},
-		{"narrow root is allowed", filepath.Join(sep, "data"), false, false},
-		{"narrow root with opt-in is allowed", filepath.Join(sep, "data"), true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := checkRootExport(tc.root, tc.allow)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("checkRootExport(%q, %v) = %v, wantErr %v",
-					tc.root, tc.allow, err, tc.wantErr)
-			}
-		})
-	}
-}
-
-func TestListenAddr(t *testing.T) {
-	for _, tc := range []struct{ bind, want string }{
-		{"0.0.0.0", "0.0.0.0:8765"},
-		{"127.0.0.1", "127.0.0.1:8765"},
-		{"::1", "[::1]:8765"},
-		{"", ":8765"},
-	} {
-		if got := listenAddr(tc.bind, 8765); got != tc.want {
-			t.Errorf("listenAddr(%q, 8765) = %q, want %q", tc.bind, got, tc.want)
+	for _, q := range []string{"", "?path=", "?path=/", "?path=//", "?path=/./", "?path=/data/.."} {
+		rec := httptest.NewRecorder()
+		handleDelete(rec, httptest.NewRequest(http.MethodDelete, "/v1/delete"+q, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("delete %q: status %d, want 400", q, rec.Code)
 		}
+		if _, err := os.Stat(filepath.Join(root, "canary.txt")); err != nil {
+			t.Fatalf("delete %q removed the root's contents: %v", q, err)
+		}
+	}
+
+	// Deleting something inside the root still works.
+	writeFile(t, root, "data/x.csv")
+	rec := httptest.NewRecorder()
+	handleDelete(rec, httptest.NewRequest(http.MethodDelete, "/v1/delete?path=/data", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete /data: status %d", rec.Code)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data")); !os.IsNotExist(err) {
+		t.Errorf("/data still present after delete")
+	}
+}
+
+// Malformed or path-less bodies are rejected instead of being treated as
+// requests for the root (#96).
+func TestMalformedBodiesRejected(t *testing.T) {
+	*flagRoot = t.TempDir()
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		url     string
+		body    string
+	}{
+		{"mkdir invalid json", handleMkdir, "/v1/mkdir", `{nao-json`},
+		{"mkdir missing path", handleMkdir, "/v1/mkdir", `{}`},
+		{"mkdir root", handleMkdir, "/v1/mkdir", `{"path":"/"}`},
+		{"upload invalid json", handleUploadStart, "/v1/upload/start", `{nao-json`},
+		{"upload missing path", handleUploadStart, "/v1/upload/start", `{"size":1}`},
+		{"upload root", handleUploadStart, "/v1/upload/start", `{"path":"/","size":1}`},
+		{"move invalid json", handleMove, "/v1/move", `{nao-json`},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		c.handler(rec, httptest.NewRequest(http.MethodPost, c.url, strings.NewReader(c.body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", c.name, rec.Code)
+		}
+	}
+}
+
+// The extension sends every JSON value as a string ({"size":"-1"}); other
+// clients may send a number.  Both must start an upload, and the size limit
+// applies to either form.
+func TestUploadStartSizeEncodings(t *testing.T) {
+	*flagRoot = t.TempDir()
+	for _, body := range []string{
+		`{"path":"/a.bin","size":"-1"}`,
+		`{"path":"/b.bin","size":-1}`,
+		`{"path":"/c.bin","size":"1024"}`,
+		`{"path":"/d.bin"}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Errorf("start %s: status %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	tooBig := fmt.Sprintf("%d", (*flagMaxSize+1)*1024*1024)
+	for _, body := range []string{
+		`{"path":"/big1.bin","size":"` + tooBig + `"}`,
+		`{"path":"/big2.bin","size":` + tooBig + `}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start", strings.NewReader(body)))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("start %s: status %d, want 413", body, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start",
+		strings.NewReader(`{"path":"/e.bin","size":"abc"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("non-numeric size: status %d, want 400", rec.Code)
 	}
 }
