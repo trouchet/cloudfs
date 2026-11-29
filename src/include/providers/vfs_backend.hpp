@@ -47,6 +47,18 @@ class VFSBackend : public ICloudBackend {
     std::string SecretType() const override { return "vfs"; }
     std::string Name() const override { return "VFS Agent"; }
 
+    // This backend answers to two schemes: vfs:// and vfs+tls://. The default
+    // CanHandle() matches only Scheme() + "://", so the TLS form has to be
+    // claimed explicitly — ParseUrl() has always understood it.
+    static bool IsVFSUrl(const std::string& path) {
+        auto claims = [&](const char* pfx) {
+            const std::string p = pfx;
+            return path.size() > p.size() && path.compare(0, p.size(), p) == 0;
+        };
+        return claims("vfs://") || claims("vfs+tls://");
+    }
+    bool CanHandle(const std::string& path) const override { return IsVFSUrl(path); }
+
     ProviderCapabilities Capabilities() const override {
         ProviderCapabilities caps;
         caps.supports_range_reads = true;
