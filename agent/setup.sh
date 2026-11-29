@@ -23,6 +23,9 @@ if [ ! -f /etc/cloudfs/env ]; then
     TOKEN=$(openssl rand -hex 32)
     echo "CLOUDFS_TOKEN=$TOKEN" > /etc/cloudfs/env
     echo "CLOUDFS_ROOT=/data"  >> /etc/cloudfs/env
+    # Listens on every interface by default; set to 127.0.0.1 when the
+    # agent only serves clients on this host.
+    echo "CLOUDFS_BIND=0.0.0.0" >> /etc/cloudfs/env
     chmod 600 /etc/cloudfs/env
     chown cloudfs:cloudfs /etc/cloudfs/env
     echo ""

@@ -290,13 +290,25 @@ it:
 
 ```bash
 (cd agent && go build -o ../cloudfs-agent .)
-./cloudfs-agent --token your-agent-token --port 8765 --root /data
+./cloudfs-agent --token your-agent-token --bind 127.0.0.1 --port 8765 --root /data
 ```
 
 ```sql
 CREATE SECRET v (TYPE vfs, PROVIDER token, TOKEN 'your-agent-token');
 SELECT * FROM ls('vfs://localhost:8765/');
 ```
+
+The agent serves whatever `--root` points at to anyone holding the token, so
+scope both the root and the listen address:
+
+| Flag          | Default   | Notes                                                              |
+| ------------- | --------- | ------------------------------------------------------------------ |
+| `--token`     | —         | Required. `openssl rand -hex 32`                                   |
+| `--bind`      | `0.0.0.0` | Every interface. Use `127.0.0.1` when the client is local          |
+| `--port`      | `8765`    |                                                                    |
+| `--root`      | `/`       | Exporting `/` requires `--allow-root-export`                       |
+| `--tls`       | off       | With `--cert` and `--key`. Plain HTTP sends the token in the clear |
+| `--read-only` | off       | Rejects every write operation                                      |
 
 ## 🤝 Contributing
 
