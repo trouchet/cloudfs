@@ -12,10 +12,13 @@ User=cloudfs
 Group=cloudfs
 
 # Token stored in /etc/cloudfs/token (chmod 600, owned by cloudfs user)
+# Set CLOUDFS_BIND=127.0.0.1 in that file when the agent only serves
+# clients on this host.
 EnvironmentFile=/etc/cloudfs/env
 
 ExecStart=/usr/local/bin/cloudfs-agent \
     --token ${CLOUDFS_TOKEN} \
+    --bind ${CLOUDFS_BIND:-0.0.0.0} \
     --port ${CLOUDFS_PORT:-8765} \
     --root ${CLOUDFS_ROOT:-/data} \
     --tls \

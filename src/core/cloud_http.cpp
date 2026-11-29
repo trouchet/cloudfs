@@ -412,6 +412,113 @@ int64_t JsonUtil::GetInt64(const std::string& json, const std::string& key) {
     return 0;
 }
 
+// Days since 1970-01-01 for a proleptic Gregorian date.  Pure arithmetic, so
+// it is free of the locale, timezone-database and thread-safety problems that
+// come with timegm()/mktime(), and it behaves the same on every platform.
+// (Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms".)
+static int64_t DaysFromCivil(int64_t y, int m, int d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;                                  // [0, 399]
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; // [0, 365]
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;          // [0, 146096]
+    return era * 146097 + doe - 719468;
+}
+
+// Read exactly `n` digits starting at `i`, advancing `i`.  False if there are
+// not that many digits, which keeps the parser strict about field widths.
+static bool ReadDigits(const std::string& s, size_t& i, int n, int& out) {
+    if (i + (size_t)n > s.size())
+        return false;
+    int v = 0;
+    for (int k = 0; k < n; ++k) {
+        const char c = s[i + (size_t)k];
+        if (c < '0' || c > '9')
+            return false;
+        v = v * 10 + (c - '0');
+    }
+    i += (size_t)n;
+    out = v;
+    return true;
+}
+
+int64_t JsonUtil::ParseIso8601Ms(const std::string& s) {
+    size_t i = 0;
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (!ReadDigits(s, i, 4, year) || i >= s.size() || s[i++] != '-')
+        return 0;
+    if (!ReadDigits(s, i, 2, month) || i >= s.size() || s[i++] != '-')
+        return 0;
+    if (!ReadDigits(s, i, 2, day))
+        return 0;
+    if (i >= s.size() || (s[i] != 'T' && s[i] != 't' && s[i] != ' '))
+        return 0;
+    ++i;
+    if (!ReadDigits(s, i, 2, hour) || i >= s.size() || s[i++] != ':')
+        return 0;
+    if (!ReadDigits(s, i, 2, minute) || i >= s.size() || s[i++] != ':')
+        return 0;
+    if (!ReadDigits(s, i, 2, second))
+        return 0;
+
+    // Fractional seconds: keep milliseconds, ignore any further precision.
+    int64_t millis = 0;
+    if (i < s.size() && (s[i] == '.' || s[i] == ',')) {
+        ++i;
+        int digits = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            if (digits < 3)
+                millis = millis * 10 + (s[i] - '0');
+            ++digits;
+            ++i;
+        }
+        if (digits == 0)
+            return 0;
+        for (; digits < 3; ++digits)
+            millis *= 10;
+    }
+
+    // Zone.  Absent means UTC: every provider CloudFS talks to sends Z.
+    int64_t offset_minutes = 0;
+    if (i < s.size()) {
+        const char z = s[i];
+        if (z == 'Z' || z == 'z') {
+            ++i;
+        } else if (z == '+' || z == '-') {
+            ++i;
+            int oh = 0, om = 0;
+            if (!ReadDigits(s, i, 2, oh))
+                return 0;
+            if (i < s.size() && s[i] == ':')
+                ++i;
+            if (!ReadDigits(s, i, 2, om))
+                return 0;
+            offset_minutes = (int64_t)oh * 60 + om;
+            if (z == '-')
+                offset_minutes = -offset_minutes;
+        } else {
+            return 0;
+        }
+    }
+    if (i != s.size())
+        return 0;
+
+    // Range-check before converting, so nonsense dates do not silently roll
+    // over into a plausible-looking timestamp.
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60)
+        return 0;
+
+    const int64_t days = DaysFromCivil(year, month, day);
+    const int64_t secs =
+        days * 86400 + (int64_t)hour * 3600 + (int64_t)minute * 60 + second - offset_minutes * 60;
+    return secs * 1000 + millis;
+}
+
+int64_t JsonUtil::GetTimestampMs(const std::string& json, const std::string& key) {
+    const std::string raw = GetString(json, key);
+    return raw.empty() ? 0 : ParseIso8601Ms(raw);
+}
+
 bool JsonUtil::GetBool(const std::string& json, const std::string& key) {
     JsonDoc doc(json);
     yyjson_val* val = doc.Get(key);

@@ -108,6 +108,11 @@ class ICloudBackend {
     // Refresh a pre-authenticated download URL (called when cached URL expires).
     // Providers without pre-auth URLs (GDrive) can return false; the framework
     // will fall back to ReadRange() via the API directly.
+    //
+    // The URL carries its own credential and is usually served by a CDN host,
+    // not the provider's API. It MUST be fetched with an empty access token:
+    // sending the bearer would disclose it to that host, and to every host in
+    // the redirect chain.
     virtual bool RefreshDownloadUrl(const CloudItem& item, const std::string& root,
                                     const std::string& access_token, std::string& out_url,
                                     std::string& err) {
