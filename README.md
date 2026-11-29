@@ -202,8 +202,6 @@ See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 
 - **[Getting Credentials](docs/CREDENTIALS.md)** - Where each provider's
   credentials come from
-- **[Setup Guide](docs/SETUP_GUIDE.md)** - Comprehensive setup instructions
-- **[Build Quickstart](docs/BUILD_QUICKSTART.md)** - Detailed build instructions
 - **[SharePoint Quickstart](docs/QUICKSTART_SHAREPOINT.md)** - SharePoint
   integration examples
 - **[Development Guide](docs/DEVELOPMENT.md)** - Contributing and development
