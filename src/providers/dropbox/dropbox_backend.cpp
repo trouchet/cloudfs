@@ -264,24 +264,6 @@ bool DropboxBackend::CreateFolder(const std::string&, const std::string& parent_
     return true;
 }
 
-bool DropboxBackend::CopyItem(const std::string&, const std::string& src_id,
-                              const std::string& dst_parent_id, const std::string& dst_name,
-                              const std::string& tok, std::string& err) {
-    HttpRequest req;
-    req.method = "POST";
-    req.SetBearerAuth(tok);
-    req.headers["Content-Type"] = "application/json";
-    req.url = std::string(kApiBase) + "/files/copy_v2";
-    req.body = "{\"from_path\":" + JsonUtil::Quote(src_id) +
-               ",\"to_path\":" + JsonUtil::Quote(dst_parent_id + "/" + dst_name) + "}";
-    auto resp = http_.Execute(req);
-    if (!resp.ok()) {
-        err = "copy failed " + std::to_string(resp.status);
-        return false;
-    }
-    return true;
-}
-
 bool DropboxBackend::MoveItem(const std::string&, const CloudItem& src_item,
                               const CloudItem& dst_parent, const std::string& dst_name,
                               const std::string& tok, std::string& err) {

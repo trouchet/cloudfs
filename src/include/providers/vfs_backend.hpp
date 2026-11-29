@@ -49,9 +49,6 @@ class VFSBackend : public ICloudBackend {
 
     ProviderCapabilities Capabilities() const override {
         ProviderCapabilities caps;
-        caps.supports_range_reads = true;
-        caps.supports_resumable_uploads = true;
-        caps.supports_server_side_copy = false;
         caps.supports_recursive_list = true; // via ?recursive=true agent endpoint
         caps.needs_total_size_upfront = false;
         caps.upload_chunk_alignment = 1; // agent accepts any chunk size
