@@ -104,6 +104,16 @@ SELECT * FROM du('odfs://me/Projects/');
 | `sftp://`  | SFTP         | `sftp://user@server:22/path/to/file.parquet`                |
 | `vfs://`   | VFS Agent    | `vfs://localhost:8765/data/file.csv`                        |
 
+The first path segment is not a folder for every scheme:
+
+- `odfs://` — the drive owner: `me`, or a user's UPN
+  (`odfs://alice@contoso.com/Documents/`)
+- `gdfs://` — `MyDrive` (one word, no space), `me`, or a shared drive ID
+- `spfs://` — the host, followed by `sites/`, `teams/` or `personal/`
+- `dbxfs://` — empty for the personal folder (`dbxfs:///work/file.csv`), or
+  `ns:<namespace-id>` to address a specific namespace
+  (`dbxfs://ns:1234567890/team/file.csv`)
+
 ### Secret Types
 
 | `TYPE`       | `PROVIDER`           | Parameters                                          |
