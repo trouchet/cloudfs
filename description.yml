@@ -1,11 +1,11 @@
 extension:
   name: cloudfs
   description: >
-    Query SharePoint, OneDrive, Google Drive, Dropbox, SFTP, and any VPS
-    (via cloudfs-agent) using spfs://, odfs://, gdfs://, dbxfs://,
-    sftp://, and vfs:// — with the same capabilities as s3://.
-    Supports Parquet, CSV, JSON, Delta Lake, Iceberg, glob patterns,
-    and COPY TO across all providers.
+    Query SharePoint, OneDrive, Google Drive, Dropbox, SFTP and any Linux
+    server (via cloudfs-agent) in place, using spfs://, odfs://, gdfs://,
+    dbxfs://, sftp:// and vfs:// URLs. Reads Parquet, CSV and JSON with HTTP
+    range requests, so only the bytes a query needs are downloaded. Adds
+    ls(), stat() and du() table functions for exploring remote filesystems.
   version: 0.2.0
   language: C++
   build: cmake
@@ -24,21 +24,24 @@ repo:
 
 docs:
   hello_world: |
-    -- Autenticar no SharePoint (Device Code Flow interativo)
-    CREATE PERSISTENT SECRET sp (
-        TYPE sharepoint, PROVIDER oauth,
+    -- Authenticate against OneDrive (interactive device-code flow).
+    CREATE PERSISTENT SECRET onedrive (
+        TYPE onedrive, PROVIDER oauth,
         TENANT_ID 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
     );
-    -- Ler Parquet direto do SharePoint (idêntico ao s3://)
+
+    -- Read Parquet straight out of OneDrive. Only the footer and the
+    -- projected columns are downloaded, not the whole file.
     SELECT year, sum(revenue)
-    FROM read_parquet('spfs://empresa.sharepoint.com/sites/Data/Docs/**/*.parquet',
-                      hive_partitioning := true)
+    FROM read_parquet('odfs://me/Data/sales/*.parquet')
     GROUP BY year;
 
-    -- VPS com cloudfs-agent (qualquer Linux/Mac)
-    CREATE SECRET servidor (TYPE vfs, PROVIDER token, TOKEN 'seu-token');
+    -- Explore a remote filesystem without downloading it.
+    SELECT name, size FROM ls('odfs://me/Data/');
+
+    -- Any Linux server, through the cloudfs-agent binary.
+    CREATE SECRET server (TYPE vfs, PROVIDER token, TOKEN 'your-token');
     SELECT * FROM ls('vfs://10.0.0.5:8765/data/', recursive := true);
-    COPY (SELECT ...) TO 'vfs://10.0.0.5:8765/exports/resultado.parquet';
 
   extended_description: |
     cloudfs registers six URL schemes with DuckDB's virtual filesystem:
@@ -52,8 +55,15 @@ docs:
     | sftp://  | Any VPS/server | SSH key / agent / password   |
     | vfs://   | cloudfs-agent  | Bearer token                 |
 
-    All formats that work with s3:// work here too: Parquet, CSV, JSON,
-    Delta Lake, Apache Iceberg, Hive partitioning, COPY TO, glob patterns.
+    DuckDB's own readers work over these schemes: Parquet, CSV and JSON,
+    with glob patterns and COPY TO. Delta Lake and Iceberg are not
+    supported.
+
+    Writes are sequential: a file is uploaded as it is written and becomes
+    visible when it is closed; random-access writes are rejected. Only the
+    vfs:// backend is covered by end-to-end tests — the cloud backends are
+    covered by unit tests of their shared code paths, not by tests against
+    the live services.
 
     cloudfs-agent is an ~8 MB static Go binary that turns any Linux server
     into a vfs:// endpoint with HTTP range reads and bearer-token auth.
