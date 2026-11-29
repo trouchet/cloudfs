@@ -34,8 +34,9 @@ static std::string ListUrl(const std::string& q, const std::string& fields,
     return kApiBase + "/files?" + UrlUtil::BuildQuery(params);
 }
 
-static const char* const kItemFields = "files(id,name,size,mimeType,md5Checksum)";
-static const char* const kPageFields = "nextPageToken,files(id,name,size,mimeType,md5Checksum)";
+static const char* const kItemFields = "files(id,name,size,mimeType,md5Checksum,modifiedTime)";
+static const char* const kPageFields =
+    "nextPageToken,files(id,name,size,mimeType,md5Checksum,modifiedTime)";
 
 // URL: gdfs://MyDrive/path/to/file.parquet  or  gdfs://drive/DriveId/path
 bool GDriveBackend::ParseUrl(const std::string& url, std::string& out_root, std::string& out_path,
@@ -99,6 +100,7 @@ bool GDriveBackend::ResolvePathWalk(const std::string& start_folder_id,
             out.name = seg;
             out.size = JsonUtil::GetInt64(files[0], "size");
             out.etag = JsonUtil::GetString(files[0], "md5Checksum");
+            out.modified_time_ms = JsonUtil::GetTimestampMs(files[0], "modifiedTime");
             out.mime_type = mime;
             out.is_folder = is_folder;
         }
@@ -153,6 +155,7 @@ bool GDriveBackend::ListFolder(const std::string& root, const std::string& folde
         c.name = JsonUtil::GetString(j, "name");
         c.size = JsonUtil::GetInt64(j, "size");
         c.etag = JsonUtil::GetString(j, "md5Checksum");
+        c.modified_time_ms = JsonUtil::GetTimestampMs(j, "modifiedTime");
         c.mime_type = JsonUtil::GetString(j, "mimeType");
         c.is_folder = (c.mime_type == "application/vnd.google-apps.folder");
         cb(c);
@@ -319,6 +322,7 @@ bool GDriveBackend::ListFolderRecursive(const std::string&, const std::string& f
             c.name = JsonUtil::GetString(j, "name");
             c.size = JsonUtil::GetInt64(j, "size");
             c.etag = JsonUtil::GetString(j, "md5Checksum");
+            c.modified_time_ms = JsonUtil::GetTimestampMs(j, "modifiedTime");
             c.mime_type = JsonUtil::GetString(j, "mimeType");
             c.is_folder = (c.mime_type == "application/vnd.google-apps.folder");
             cb(c);
