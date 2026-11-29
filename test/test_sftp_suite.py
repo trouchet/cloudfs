@@ -115,8 +115,9 @@ class SSHServer:
         self.start()
 
     def start(self):
-        self.proc = subprocess.Popen([SSHD, "-D", "-e", "-f", self.config],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(
+            [SSHD, "-D", "-e", "-f", self.config], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -181,15 +182,29 @@ def run_isolated(statements, threads=0, timeout=120):
     """Run statements in a child process, so a crash cannot take the suite down.
 
     Returns the rows of the last statement; raises AssertionError on any failure."""
-    p = subprocess.run([sys.executable, "-c", CHILD, EXTENSION, str(threads), json.dumps(statements)],
-                       capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(
+        [sys.executable, "-c", CHILD, EXTENSION, str(threads), json.dumps(statements)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
     if p.returncode != 0:
         raise AssertionError(f"exit {p.returncode}: {p.stderr.strip()[-400:]}")
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
-SPECIAL_NAMES = ["with space.csv", "quote'single.csv", 'quote"double.csv', "unicode_çãé_日本.csv",
-                 "pct%41.csv", "hash#1.csv", "amp&x.csv", "q?mark.csv", "plus+x.csv", "bracket[1].csv"]
+SPECIAL_NAMES = [
+    "with space.csv",
+    "quote'single.csv",
+    'quote"double.csv',
+    "unicode_çãé_日本.csv",
+    "pct%41.csv",
+    "hash#1.csv",
+    "amp&x.csv",
+    "q?mark.csv",
+    "plus+x.csv",
+    "bracket[1].csv",
+]
 
 
 class SFTPTest(unittest.TestCase):
@@ -263,9 +278,25 @@ class AuthTest(SFTPTest):
                 env[key] = value
         try:
             subprocess.run(["ssh-add", "-q", self.server.client_key], env=env, check=True, capture_output=True)
-            p = subprocess.run([sys.executable, "-c", CHILD, EXTENSION, "1", json.dumps([
-                "CREATE SECRET s (TYPE sftp, PROVIDER agent)", f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')"])],
-                env=env, capture_output=True, text=True, timeout=60)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    CHILD,
+                    EXTENSION,
+                    "1",
+                    json.dumps(
+                        [
+                            "CREATE SECRET s (TYPE sftp, PROVIDER agent)",
+                            f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')",
+                        ]
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout.strip().splitlines()[-1]), [[3]])
         finally:
@@ -312,11 +343,16 @@ class ExploreTest(SFTPTest):
         self.assertEqual(self.q(f"SELECT count(*) FROM ls('{self.url('nested')}', recursive := true)"), [(5,)])
 
     def test_stat(self):
-        size, kind, has_mtime = self.q(f"SELECT size, type, modified IS NOT NULL FROM stat('{self.url('nested/x.csv')}')")[0]
+        size, kind, has_mtime = self.q(
+            f"SELECT size, type, modified IS NOT NULL FROM stat('{self.url('nested/x.csv')}')"
+        )[0]
         self.assertEqual((size, kind, has_mtime), (4, "file", True))
 
     def test_du_is_cumulative(self):
-        self.assertEqual(self.q(f"SELECT file_count FROM du('{self.url('nested')}') WHERE directory = '{self.url('nested')}'"), [(3,)])
+        self.assertEqual(
+            self.q(f"SELECT file_count FROM du('{self.url('nested')}') WHERE directory = '{self.url('nested')}'"),
+            [(3,)],
+        )
 
     def test_glob(self):
         self.assertEqual(self.q(f"SELECT count(*) FROM glob('{self.url('many')}/*.csv')"), [(1500,)])
@@ -330,8 +366,10 @@ class ReadTest(SFTPTest):
         con = duckdb.connect()
         con.execute(f"COPY (SELECT i AS id, 'n' || i AS name FROM range(1000) t(i)) TO '{root}/t.csv'")
         con.execute(f"COPY (SELECT i AS id FROM range(500) t(i)) TO '{root}/t.json' (FORMAT JSON)")
-        con.execute(f"COPY (SELECT i AS id, i % 7 AS k, i * 2 AS d FROM range(1000000) t(i)) "
-                    f"TO '{root}/t.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)")
+        con.execute(
+            f"COPY (SELECT i AS id, i % 7 AS k, i * 2 AS d FROM range(1000000) t(i)) "
+            f"TO '{root}/t.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+        )
         rnd = random.Random(7)
         with open(os.path.join(root, "big.bin"), "wb") as f:
             for _ in range(16):
@@ -344,7 +382,9 @@ class ReadTest(SFTPTest):
     def test_csv_json_parquet(self):
         self.assertEqual(self.q(f"SELECT count(*), sum(id) FROM read_csv('{self.url('t.csv')}')"), [(1000, 499500)])
         self.assertEqual(self.q(f"SELECT count(*) FROM read_json('{self.url('t.json')}')"), [(500,)])
-        self.assertEqual(self.q(f"SELECT count(*) FROM read_parquet('{self.url('t.parquet')}') WHERE k = 3"), [(142857,)])
+        self.assertEqual(
+            self.q(f"SELECT count(*) FROM read_parquet('{self.url('t.parquet')}') WHERE k = 3"), [(142857,)]
+        )
 
     def test_large_file_checksum(self):
         expected = sha256(os.path.join(self.root, "big.bin"))
@@ -362,7 +402,9 @@ class ReadTest(SFTPTest):
     @unittest.expectedFailure  # trouchet/cloudfs#94: one libssh2 session shared by all threads
     def test_parquet_with_parallel_threads(self):
         for _ in range(3):
-            rows = run_isolated([self.secret, f"SELECT count(*), sum(d) FROM read_parquet('{self.url('t.parquet')}')"], threads=4)
+            rows = run_isolated(
+                [self.secret, f"SELECT count(*), sum(d) FROM read_parquet('{self.url('t.parquet')}')"], threads=4
+            )
             self.assertEqual(rows, [[1000000, 999999000000]])
 
 
@@ -389,7 +431,9 @@ class WriteTest(SFTPTest):
         self.assertEqual(os.path.getsize(os.path.join(self.root, "w/empty.csv")), 0)
 
     def test_partitioned_write_creates_directories(self):
-        self.q(f"COPY (SELECT i % 3 AS k, i FROM range(30) t(i)) TO '{self.url('w/part')}' (FORMAT PARQUET, PARTITION_BY (k))")
+        self.q(
+            f"COPY (SELECT i % 3 AS k, i FROM range(30) t(i)) TO '{self.url('w/part')}' (FORMAT PARQUET, PARTITION_BY (k))"
+        )
         self.assertEqual(sorted(os.listdir(os.path.join(self.root, "w/part"))), ["k=0", "k=1", "k=2"])
 
     def test_overwrite_without_tmp_file(self):
@@ -403,8 +447,10 @@ class WriteTest(SFTPTest):
         self.q(f"COPY (SELECT 2 AS x) TO '{self.url('w/ow2.csv')}'")
         self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow2.csv')}')"), [(2,)])
 
-    FAILING_QUERY = ("SELECT CASE WHEN i < 2000000 THEN repeat('z', 50) ELSE error('deliberate failure') END AS c "
-                     "FROM range(3000000) t(i)")
+    FAILING_QUERY = (
+        "SELECT CASE WHEN i < 2000000 THEN repeat('z', 50) ELSE error('deliberate failure') END AS c "
+        "FROM range(3000000) t(i)"
+    )
 
     def test_failed_copy_keeps_existing_file(self):
         path = os.path.join(self.root, "w/keep.csv")
@@ -419,7 +465,9 @@ class WriteTest(SFTPTest):
         path = os.path.join(self.root, "w/gone.csv")
         with open(path, "w") as f:
             f.write("x\nORIGINAL\n")
-        self.assertFails(f"COPY ({self.FAILING_QUERY}) TO '{self.url('w/gone.csv')}' (USE_TMP_FILE false)", "deliberate failure")
+        self.assertFails(
+            f"COPY ({self.FAILING_QUERY}) TO '{self.url('w/gone.csv')}' (USE_TMP_FILE false)", "deliberate failure"
+        )
         self.assertFalse(os.path.exists(path), "the local filesystem removes the partial file; sftp:// should too")
 
 
