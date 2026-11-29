@@ -328,6 +328,17 @@ CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '/home/me/.ssh/id_ed25519
 SELECT * FROM 'sftp://me@server.example.com/data/file.parquet';
 ```
 
+Two constraints worth knowing before you debug a failure:
+
+- **`KEY_PATH` needs its `.pub` beside it.** libssh2 reads the public key from
+  `<KEY_PATH>.pub`, so `/home/me/.ssh/id_ed25519` must have
+  `/home/me/.ssh/id_ed25519.pub` next to it. `ssh-keygen` writes both; if you
+  copied only the private key, regenerate the public one with
+  `ssh-keygen -y -f <key> > <key>.pub`.
+- **The user goes in the URL, not the secret.** `sftp://user@host[:port]/path`.
+  The `USER` and `HOST` options on the secret are accepted but not yet read
+  ([#103](https://github.com/trouchet/cloudfs/issues/103)).
+
 ## VFS agent
 
 The token is whatever you start `cloudfs-agent` with:

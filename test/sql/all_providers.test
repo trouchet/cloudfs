@@ -30,6 +30,26 @@ SELECT cloudfs_providers() LIKE '%spfs%'
 ----
 true
 
+# SFTP URLs are rejected with a message that names the problem, not with a
+# bare "Error: stoi" from an unguarded std::stoi on the port.
+statement ok
+CREATE OR REPLACE SECRET sftp_url (TYPE sftp, PROVIDER password, PASSWORD 'x', SCOPE 'sftp://');
+
+statement error
+SELECT * FROM 'sftp://me@example.com:notaport/f.csv';
+----
+sftp port 'notaport' is not a number
+
+statement error
+SELECT * FROM 'sftp://me@example.com:99999/f.csv';
+----
+out of range 1-65535
+
+statement error
+SELECT * FROM 'sftp://example.com/f.csv';
+----
+sftp URL must carry the user
+
 # SharePoint token secret
 statement ok
 CREATE OR REPLACE SECRET sp (TYPE sharepoint, PROVIDER token, TOKEN 'tok');
