@@ -564,7 +564,10 @@ void CloudFileSystem::CreateDirectory(const string& path, optional_ptr<FileOpene
         parent_path = "/";
 
     CloudItem parent;
-    Throw(!b.Stat(root_id, parent_path, tok, parent, err) ? "parent not found: " + err : "");
+    if (!b.Stat(root_id, parent_path, tok, parent, err)) {
+        Throw(CloudError::IsNotFound(err) ? "cloudfs: parent folder does not exist: " + parent_path
+                                          : "cloudfs: cannot create '" + path + "': " + err);
+    }
 
     CloudItem created;
     Throw(!b.CreateFolder(root_id, parent.id, name, tok, created, err) ? err : "");
@@ -634,9 +637,11 @@ void CloudFileSystem::MoveFile(const string& src_url, const string& dst_url,
 
     // Stat the destination parent folder
     CloudItem dst_parent;
-    Throw(!b.Stat(root_id, dst_parent_path, tok, dst_parent, err)
-              ? "destination parent not found: " + err
-              : "");
+    if (!b.Stat(root_id, dst_parent_path, tok, dst_parent, err)) {
+        Throw(CloudError::IsNotFound(err)
+                  ? "cloudfs: destination folder does not exist: " + dst_parent_path
+                  : "cloudfs: cannot move to '" + dst_url + "': " + err);
+    }
 
     // Perform server-side move
     Throw(!b.MoveItem(root_id, src_item, dst_parent, dst_name, tok, err) ? err : "");
