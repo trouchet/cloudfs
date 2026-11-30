@@ -30,9 +30,6 @@ class OneDriveBackend : public ICloudBackend {
 
     ProviderCapabilities Capabilities() const override {
         ProviderCapabilities caps;
-        caps.supports_range_reads = true;
-        caps.supports_resumable_uploads = true;
-        caps.supports_server_side_copy = true;
         caps.supports_recursive_list = false;
         caps.needs_total_size_upfront = true;     // Content-Range carries the total
         caps.upload_chunk_alignment = 320 * 1024; // same Graph API rules
@@ -75,18 +72,8 @@ class OneDriveBackend : public ICloudBackend {
                       const std::string& name, const std::string& token, CloudItem& out,
                       std::string& err) override;
 
-    bool CopyItem(const std::string& root, const std::string& src_id,
-                  const std::string& dst_parent_id, const std::string& dst_name,
-                  const std::string& token, std::string& err) override;
-
     bool MoveItem(const std::string& root, const CloudItem& src_item, const CloudItem& dst_parent,
                   const std::string& dst_name, const std::string& token, std::string& err) override;
-
-    // Microsoft Graph has no recursive-list API; override with BFS for explicit control.
-    bool ListFolderRecursive(const std::string& root, const std::string& folder_id,
-                             const std::string& token,
-                             const std::function<void(const CloudItem&)>& cb,
-                             std::string& err) override;
 
     bool AbortUpload(const CloudUploadSession& session, const std::string& token,
                      std::string& err) override;

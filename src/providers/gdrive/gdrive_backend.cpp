@@ -317,20 +317,6 @@ bool GDriveBackend::CreateFolder(const std::string&, const std::string& parent_i
     return true;
 }
 
-bool GDriveBackend::CopyItem(const std::string&, const std::string& src_id,
-                             const std::string& dst_parent_id, const std::string& dst_name,
-                             const std::string& tok, std::string& err) {
-    std::string url = kApiBase + "/files/" + src_id + "/copy?supportsAllDrives=true";
-    std::string body = "{\"name\":" + JsonUtil::Quote(dst_name) + ",\"parents\":[" +
-                       JsonUtil::Quote(dst_parent_id) + "]}";
-    auto resp = http_.Post(url, tok, body);
-    if (!resp.ok()) {
-        err = "copy failed " + std::to_string(resp.status);
-        return false;
-    }
-    return true;
-}
-
 bool GDriveBackend::MoveItem(const std::string&, const CloudItem& src_item,
                              const CloudItem& dst_parent, const std::string& dst_name,
                              const std::string& tok, std::string& err) {
@@ -374,35 +360,4 @@ bool GDriveBackend::AbortUpload(const CloudUploadSession& session, const std::st
     return true;
 }
 
-bool GDriveBackend::ListFolderRecursive(const std::string&, const std::string& folder_id,
-                                        const std::string& tok,
-                                        const std::function<void(const CloudItem&)>& cb,
-                                        std::string& err) {
-    // Use Google Drive's `in ancestors` query: returns ALL descendants in a single paged call
-    // This is O(1) API calls regardless of folder depth vs O(depth) for the default fallback.
-    std::string page_token;
-    do {
-        std::string url = ListUrl(DriveLiteral(folder_id) + " in ancestors and trashed = false",
-                                  kPageFields, page_token);
-
-        auto resp = http_.Get(url, tok);
-        if (!resp.ok()) {
-            err = "list recursive failed (" + std::to_string(resp.status) + ")";
-            return false;
-        }
-        for (auto& j : JsonUtil::GetArray(resp.body, "files")) {
-            CloudItem c;
-            c.id = JsonUtil::GetString(j, "id");
-            c.name = JsonUtil::GetString(j, "name");
-            c.size = JsonUtil::GetInt64(j, "size");
-            c.etag = JsonUtil::GetString(j, "md5Checksum");
-            c.modified_time_ms = JsonUtil::GetTimestampMs(j, "modifiedTime");
-            c.mime_type = JsonUtil::GetString(j, "mimeType");
-            c.is_folder = (c.mime_type == "application/vnd.google-apps.folder");
-            cb(c);
-        }
-        page_token = JsonUtil::GetString(resp.body, "nextPageToken");
-    } while (!page_token.empty());
-    return true;
-}
 } // namespace duckdb

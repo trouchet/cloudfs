@@ -168,46 +168,6 @@ bool OneDriveBackend::CreateFolder(const std::string& root, const std::string& p
     return true;
 }
 
-bool OneDriveBackend::CopyItem(const std::string& root, const std::string& src_id,
-                               const std::string& dst_parent_id, const std::string& dst_name,
-                               const std::string& tok, std::string& err) {
-    std::string url =
-        "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + src_id + "/copy";
-    std::string body = "{\"parentReference\":{\"id\":\"" +
-                       JsonUtil::EscapeJsonString(dst_parent_id) + "\"},\"name\":\"" +
-                       JsonUtil::EscapeJsonString(dst_name) + "\"}";
-    auto resp = http_.Post(url, tok, body);
-    if (resp.status != 202) {
-        err = "copy failed (" + std::to_string(resp.status) + ")";
-        return false;
-    }
-    return true;
-}
-
-bool OneDriveBackend::ListFolderRecursive(const std::string& root, const std::string& folder_id,
-                                          const std::string& tok,
-                                          const std::function<void(const CloudItem&)>& cb,
-                                          std::string& err) {
-    // Microsoft Graph has no recursive-list API; use BFS (breadth-first order).
-    std::vector<std::string> queue;
-    queue.push_back(folder_id);
-    for (size_t i = 0; i < queue.size(); ++i) {
-        std::string cursor;
-        do {
-            if (!ListFolder(
-                    root, queue[i], tok,
-                    [&](const CloudItem& item) {
-                        cb(item);
-                        if (item.is_folder)
-                            queue.push_back(item.id);
-                    },
-                    cursor, err))
-                return false;
-        } while (!cursor.empty());
-    }
-    return true;
-}
-
 bool OneDriveBackend::MoveItem(const std::string& root, const CloudItem& src_item,
                                const CloudItem& dst_parent, const std::string& dst_name,
                                const std::string& tok, std::string& err) {
