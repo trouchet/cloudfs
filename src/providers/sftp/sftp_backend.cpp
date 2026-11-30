@@ -80,22 +80,85 @@ bool SFTPBackend::ParseUrl(const std::string& url, std::string& out_root, std::s
 
 // ─── Connection management ────────────────────────────────────────────────────
 // Parse root: "user@host" or "user@host:port"
+// libssh2 reports SFTP failures as a numeric status. "(sftp error 3)" tells a
+// user nothing; the common ones are worth spelling out, and permission denied
+// in particular was being reported as if the server had not explained itself.
+static std::string SftpErrorText(unsigned long code) {
+    switch (code) {
+    case LIBSSH2_FX_NO_SUCH_FILE:
+        return "no such file";
+    case LIBSSH2_FX_NO_SUCH_PATH:
+        return "no such path";
+    case LIBSSH2_FX_PERMISSION_DENIED:
+        return "permission denied";
+    case LIBSSH2_FX_FAILURE:
+        return "the server rejected the operation";
+    case LIBSSH2_FX_OP_UNSUPPORTED:
+        return "operation not supported by the server";
+    case LIBSSH2_FX_FILE_ALREADY_EXISTS:
+        return "already exists";
+    case LIBSSH2_FX_WRITE_PROTECT:
+        return "write protected";
+    case LIBSSH2_FX_NO_SPACE_ON_FILESYSTEM:
+        return "no space left on the server";
+    case LIBSSH2_FX_QUOTA_EXCEEDED:
+        return "quota exceeded";
+    case LIBSSH2_FX_DIR_NOT_EMPTY:
+        return "directory not empty";
+    case LIBSSH2_FX_NOT_A_DIRECTORY:
+        return "not a directory";
+    case LIBSSH2_FX_INVALID_FILENAME:
+        return "invalid file name";
+    default:
+        return "sftp status " + std::to_string(code);
+    }
+}
+
 static bool ParseRoot(const std::string& root, std::string& out_user, std::string& out_host,
                       int& out_port, std::string& err) {
     out_port = 22;
     auto at = root.rfind('@');
     if (at == std::string::npos) {
-        err = "sftp root must be user@host[:port]";
+        err = "sftp URL must carry the user: sftp://user@host[:port]/path (got '" + root +
+              "'). USER and HOST on the secret are not read yet; see issue #103.";
         return false;
     }
     out_user = root.substr(0, at);
     std::string hostport = root.substr(at + 1);
-    auto colon = hostport.rfind(':');
-    if (colon != std::string::npos) {
-        out_host = hostport.substr(0, colon);
-        out_port = std::stoi(hostport.substr(colon + 1));
-    } else {
+
+    // A bracketed IPv6 literal keeps its own colons: [::1]:2222.
+    size_t search_from = 0;
+    if (!hostport.empty() && hostport.front() == '[') {
+        auto close = hostport.find(']');
+        if (close == std::string::npos) {
+            err = "sftp host '" + hostport + "' opens '[' without a closing ']'";
+            return false;
+        }
+        search_from = close + 1;
+    }
+
+    auto colon = hostport.find(':', search_from);
+    if (colon == std::string::npos) {
         out_host = hostport;
+    } else {
+        out_host = hostport.substr(0, colon);
+        const std::string port_text = hostport.substr(colon + 1);
+        // std::stoi throws on anything non-numeric, which surfaced as a bare
+        // "Error: stoi" with no hint of which part of the URL was wrong.
+        if (port_text.empty() || port_text.find_first_not_of("0123456789") != std::string::npos) {
+            err = "sftp port '" + port_text + "' is not a number (in '" + root + "')";
+            return false;
+        }
+        const long port = strtol(port_text.c_str(), nullptr, 10);
+        if (port < 1 || port > 65535) {
+            err = "sftp port " + port_text + " is out of range 1-65535 (in '" + root + "')";
+            return false;
+        }
+        out_port = (int)port;
+    }
+    if (out_host.empty()) {
+        err = "sftp root '" + root + "' has no host";
+        return false;
     }
     return true;
 }
@@ -169,7 +232,10 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     int rc = -1;
     if (token.substr(0, 8) == "keyfile:") {
         std::string rest = token.substr(8);
-        auto colon = rest.find(':');
+        // Split at the LAST colon: a Windows key path carries one of its own
+        // ("C:\\Users\\me\\id_rsa"), and splitting at the first turned the
+        // drive letter into the key path and the rest into a passphrase.
+        auto colon = rest.rfind(':');
         std::string keyfile = (colon == std::string::npos) ? rest : rest.substr(0, colon);
         std::string passphrase = (colon == std::string::npos) ? "" : rest.substr(colon + 1);
         // derive public key path: keyfile + ".pub"
@@ -229,7 +295,7 @@ bool SFTPBackend::Stat(const std::string& root, const std::string& path, const s
         if (sftp_err == LIBSSH2_FX_NO_SUCH_FILE || sftp_err == LIBSSH2_FX_NO_SUCH_PATH)
             err = CloudError::NotFound(path);
         else
-            err = "sftp stat failed: " + path + " (sftp error " + std::to_string(sftp_err) + ")";
+            err = "sftp stat failed: " + path + " (" + SftpErrorText(sftp_err) + ")";
         return false;
     }
     out.id = path; // SFTP uses paths as IDs
@@ -251,7 +317,8 @@ int64_t SFTPBackend::ReadRange(const CloudItem& item, const std::string& root,
 
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, item.path.c_str(), LIBSSH2_FXF_READ, 0);
     if (!fh) {
-        err = "sftp open failed: " + item.path;
+        err = "sftp open failed: " + item.path + " (" +
+              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return -1;
     }
 
@@ -289,7 +356,8 @@ bool SFTPBackend::ListFolder(const std::string& root, const std::string& folder_
 
     LIBSSH2_SFTP_HANDLE* dh = libssh2_sftp_opendir(conn.sftp, folder_id.c_str());
     if (!dh) {
-        err = "sftp opendir failed: " + folder_id;
+        err = "sftp opendir failed: " + folder_id + " (" +
+              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return false;
     }
 
@@ -347,7 +415,8 @@ bool SFTPBackend::UploadChunk(const CloudUploadSession& s, const char* data, int
         open_flags |= LIBSSH2_FXF_TRUNC;
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, s.upload_url.c_str(), open_flags, 0644);
     if (!fh) {
-        err = "sftp open for write failed: " + s.upload_url;
+        err = "sftp open for write failed: " + s.upload_url + " (" +
+              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return false;
     }
 
@@ -377,7 +446,8 @@ bool SFTPBackend::DeleteItem(const std::string& root, const std::string& id,
         return true;
     if (libssh2_sftp_rmdir(conn.sftp, id.c_str()) == 0)
         return true;
-    err = "sftp delete failed: " + id;
+    err = "sftp delete failed: " + id + " (" + SftpErrorText(libssh2_sftp_last_error(conn.sftp)) +
+          ")";
     return false;
 }
 
@@ -391,7 +461,8 @@ bool SFTPBackend::CreateFolder(const std::string& root, const std::string& paren
     if (libssh2_sftp_mkdir(conn.sftp, path.c_str(),
                            LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IXGRP) !=
         0) {
-        err = "sftp mkdir failed: " + path;
+        err = "sftp mkdir failed: " + path + " (" +
+              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return false;
     }
     out.id = path;
@@ -414,7 +485,8 @@ bool SFTPBackend::MoveItem(const std::string& root, const CloudItem& src_item,
         (unsigned int)dst_path.size(),
         LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE);
     if (rc != 0) {
-        err = "sftp rename failed: " + src_item.id + " -> " + dst_path;
+        err = "sftp rename failed: " + src_item.id + " -> " + dst_path + " (" +
+              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return false;
     }
     return true;
@@ -431,79 +503,6 @@ bool SFTPBackend::AbortUpload(const CloudUploadSession& session, const std::stri
         return true; // best effort — connection unavailable
     libssh2_sftp_unlink(conn.sftp, session.upload_url.c_str()); // delete partial file
     return true; // non-fatal if unlink fails (file may not exist yet)
-}
-
-bool SFTPBackend::CopyItem(const std::string& root, const std::string& src_id,
-                           const std::string& dst_parent_id, const std::string& dst_name,
-                           const std::string& token, std::string& err) {
-    // SFTP has no server-side copy command; transfer bytes through the client.
-    auto& conn = GetConnection(root, token, err);
-    if (!conn.IsValid())
-        return false;
-    std::string dst_path = dst_parent_id + "/" + dst_name;
-    LIBSSH2_SFTP_HANDLE* rfh = libssh2_sftp_open(conn.sftp, src_id.c_str(), LIBSSH2_FXF_READ, 0);
-    if (!rfh) {
-        err = "sftp copy: cannot open source: " + src_id;
-        return false;
-    }
-    unsigned long wflags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC;
-    LIBSSH2_SFTP_HANDLE* wfh = libssh2_sftp_open(conn.sftp, dst_path.c_str(), wflags, 0644);
-    if (!wfh) {
-        libssh2_sftp_close(rfh);
-        err = "sftp copy: cannot create destination: " + dst_path;
-        return false;
-    }
-    char buf[256 * 1024]; // 256 KiB transfer chunks
-    bool ok = true;
-    while (ok) {
-        int n = libssh2_sftp_read(rfh, buf, sizeof(buf));
-        if (n == 0)
-            break; // EOF
-        if (n < 0) {
-            err = "sftp copy: read error";
-            ok = false;
-            break;
-        }
-        int64_t written = 0;
-        while (written < n) {
-            int w = libssh2_sftp_write(wfh, buf + written, (size_t)(n - written));
-            if (w < 0) {
-                err = "sftp copy: write error";
-                ok = false;
-                break;
-            }
-            written += w;
-        }
-    }
-    libssh2_sftp_close(rfh);
-    libssh2_sftp_close(wfh);
-    if (!ok)
-        libssh2_sftp_unlink(conn.sftp, dst_path.c_str()); // clean up partial write
-    return ok;
-}
-
-bool SFTPBackend::ListFolderRecursive(const std::string& root, const std::string& folder_id,
-                                      const std::string& token,
-                                      const std::function<void(const CloudItem&)>& cb,
-                                      std::string& err) {
-    // SFTP has no recursive-list command; iterate with BFS using ListFolder.
-    std::vector<std::string> queue;
-    queue.push_back(folder_id);
-    for (size_t i = 0; i < queue.size(); ++i) {
-        std::string cursor;
-        do {
-            if (!ListFolder(
-                    root, queue[i], token,
-                    [&](const CloudItem& item) {
-                        cb(item);
-                        if (item.is_folder)
-                            queue.push_back(item.id);
-                    },
-                    cursor, err))
-                return false;
-        } while (!cursor.empty());
-    }
-    return true;
 }
 
 } // namespace duckdb

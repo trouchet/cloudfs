@@ -38,9 +38,6 @@ class DropboxBackend : public ICloudBackend {
 
     ProviderCapabilities Capabilities() const override {
         ProviderCapabilities caps;
-        caps.supports_range_reads = true;
-        caps.supports_resumable_uploads = true;
-        caps.supports_server_side_copy = true; // /files/copy_v2
         caps.supports_recursive_list = true;   // recursive=true in list_folder
         caps.needs_total_size_upfront = false; // only needed at finish step
         caps.upload_chunk_alignment = 1;       // any size accepted
@@ -90,10 +87,6 @@ class DropboxBackend : public ICloudBackend {
     bool CreateFolder(const std::string& root, const std::string& parent_id,
                       const std::string& name, const std::string& token, CloudItem& out,
                       std::string& err) override;
-
-    bool CopyItem(const std::string& root, const std::string& src_id,
-                  const std::string& dst_parent_id, const std::string& dst_name,
-                  const std::string& token, std::string& err) override;
 
     bool MoveItem(const std::string& root, const CloudItem& src_item, const CloudItem& dst_parent,
                   const std::string& dst_name, const std::string& token, std::string& err) override;

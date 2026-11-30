@@ -273,7 +273,12 @@ void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc)
 
     auto try_read = [&]() -> int64_t {
         if (!h.item.download_url.empty())
-            return http_.ReadRange(h.item.download_url, tok, (int64_t)loc, nr,
+            // Pre-authenticated URL: the credential is in the URL itself, and it
+            // points at a CDN host rather than the provider's API. Sending the
+            // bearer token would hand it to that host — and, because the HTTP
+            // client follows redirects, to every host in the chain. The backends
+            // that produce these URLs already read them with an empty token.
+            return http_.ReadRange(h.item.download_url, "", (int64_t)loc, nr,
                                    static_cast<char*>(buf), err);
         return h.backend.ReadRange(h.item, h.root_id, tok, (int64_t)loc, nr,
                                    static_cast<char*>(buf), err);

@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""
+cloudfs SFTP integration tests.
+
+Runs the extension end to end against a real OpenSSH server that this script
+starts itself, unprivileged, on a free loopback port: a temporary host key, a
+temporary client key authorized for the current user, and a temporary data
+directory.  Nothing outside that directory is read or written, and no global
+SSH configuration is touched.
+
+Run:
+    make release
+    python3 test/test_sftp_suite.py            # all tests
+    python3 test/test_sftp_suite.py -k overwrite
+
+Requirements:
+    - the DuckDB Python package, same version as the extension was built for
+    - OpenSSH: sshd and ssh-keygen (Debian/Ubuntu: apt-get install openssh-server)
+    - ssh-agent / ssh-add, for the agent test (skipped when missing)
+
+Environment:
+    CLOUDFS_EXTENSION   path to cloudfs.duckdb_extension
+                        (default: build/release/extension/cloudfs/...)
+    CLOUDFS_SSHD        path to sshd (default: found on PATH or /usr/sbin/sshd)
+
+Tests of known defects are marked expectedFailure with the issue that tracks
+them; an unexpected success fails the run, so the marker is removed with the fix.
+"""
+
+import getpass
+import hashlib
+import json
+import os
+import random
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import duckdb
+
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def find_extension():
+    candidates = [
+        os.environ.get("CLOUDFS_EXTENSION"),
+        os.path.join(PROJ, "build", "release", "extension", "cloudfs", "cloudfs.duckdb_extension"),
+        os.path.join(PROJ, "build", "debug", "extension", "cloudfs", "cloudfs.duckdb_extension"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    sys.exit("cloudfs.duckdb_extension not found: run `make release` or set CLOUDFS_EXTENSION")
+
+
+def find_sshd():
+    for path in (os.environ.get("CLOUDFS_SSHD"), shutil.which("sshd"), "/usr/sbin/sshd"):
+        if path and os.path.exists(path):
+            return path
+    sys.exit("sshd not found: install openssh-server or set CLOUDFS_SSHD")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def keygen(path):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], check=True)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+EXTENSION = find_extension()
+SSHD = find_sshd()
+WORKDIR = tempfile.mkdtemp(prefix="cloudfs-sftp-test-")
+USER = getpass.getuser()
+
+
+class SSHServer:
+    """An unprivileged sshd that only accepts the current user's test key."""
+
+    def __init__(self, workdir, port=None, host_key=None):
+        self.workdir = workdir
+        self.port = port or free_port()
+        self.host_key = host_key or os.path.join(workdir, "host_ed25519")
+        if not os.path.exists(self.host_key):
+            keygen(self.host_key)
+        self.client_key = os.path.join(workdir, "client_ed25519")
+        if not os.path.exists(self.client_key):
+            keygen(self.client_key)
+        authorized = os.path.join(workdir, "authorized_keys")
+        shutil.copy(self.client_key + ".pub", authorized)
+        os.chmod(authorized, 0o600)
+        self.config = os.path.join(workdir, f"sshd_config_{self.port}")
+        with open(self.config, "w") as f:
+            f.write(
+                f"ListenAddress 127.0.0.1\nPort {self.port}\nHostKey {self.host_key}\n"
+                f"AuthorizedKeysFile {authorized}\nPidFile {workdir}/sshd_{self.port}.pid\n"
+                "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n"
+                "UsePAM no\nStrictModes no\nSubsystem sftp internal-sftp\nLogLevel ERROR\n"
+            )
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [SSHD, "-D", "-e", "-f", self.config], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return
+            except OSError:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("sshd exited during startup")
+                time.sleep(0.05)
+        raise RuntimeError("sshd did not start listening")
+
+    def stop(self):
+        # sshd -D forks one process per connection; stopping only the listener
+        # would leave established sessions alive.  Terminate them too, so a stop
+        # really drops every client connection.
+        sessions = subprocess.run(["pgrep", "-P", str(self.proc.pid)], capture_output=True, text=True).stdout.split()
+        for pid in sessions:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+
+    def restart(self, host_key=None):
+        self.stop()
+        if host_key:
+            with open(self.config) as f:
+                cfg = f.read().replace(self.host_key, host_key)
+            with open(self.config, "w") as f:
+                f.write(cfg)
+            self.host_key = host_key
+        self.start()
+
+    def url(self, path):
+        return f"sftp://{USER}@127.0.0.1:{self.port}{path}"
+
+
+def connect(threads=None):
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    con.execute(f"LOAD '{EXTENSION}'")
+    if threads:
+        con.execute(f"SET threads={threads}")
+    return con
+
+
+CHILD = r"""
+import duckdb, json, sys
+ext, threads, stmts = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute(f"LOAD '{ext}'")
+if threads:
+    con.execute(f"SET threads={threads}")
+rows = None
+for s in stmts:
+    rows = con.execute(s).fetchall()
+print(json.dumps(rows, default=str))
+"""
+
+
+def run_isolated(statements, threads=0, timeout=120):
+    """Run statements in a child process, so a crash cannot take the suite down.
+
+    Returns the rows of the last statement; raises AssertionError on any failure."""
+    p = subprocess.run(
+        [sys.executable, "-c", CHILD, EXTENSION, str(threads), json.dumps(statements)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if p.returncode != 0:
+        raise AssertionError(f"exit {p.returncode}: {p.stderr.strip()[-400:]}")
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+SPECIAL_NAMES = [
+    "with space.csv",
+    "quote'single.csv",
+    'quote"double.csv',
+    "unicode_çãé_日本.csv",
+    "pct%41.csv",
+    "hash#1.csv",
+    "amp&x.csv",
+    "q?mark.csv",
+    "plus+x.csv",
+    "bracket[1].csv",
+]
+
+
+class SFTPTest(unittest.TestCase):
+    """Base class: one sshd over a fresh data tree, one connection with a key secret."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(dir=WORKDIR)
+        cls.root = os.path.join(cls.dir, "data")
+        os.makedirs(cls.root)
+        cls.populate(cls.root)
+        cls.server = SSHServer(cls.dir)
+        cls.secret = f"CREATE SECRET sftp_main (TYPE sftp, PROVIDER keyfile, KEY_PATH '{cls.server.client_key}')"
+        cls.con = connect(threads=1)
+        cls.con.execute(cls.secret)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        cls.server.stop()
+
+    @classmethod
+    def populate(cls, root):
+        pass
+
+    def url(self, rel):
+        return self.server.url(os.path.join(self.root, rel) if rel else self.root)
+
+    def q(self, sql):
+        return self.con.execute(sql).fetchall()
+
+    def assertFails(self, sql, *fragments, con=None):
+        with self.assertRaises(duckdb.Error) as ctx:
+            (con or self.con).execute(sql).fetchall()
+        message = str(ctx.exception)
+        for fragment in fragments:
+            self.assertIn(fragment, message)
+        return message
+
+
+class AuthTest(SFTPTest):
+    @classmethod
+    def populate(cls, root):
+        with open(os.path.join(root, "t.csv"), "w") as f:
+            f.write("x\n1\n2\n")
+
+    def test_key_file(self):
+        self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')"), [(3,)])
+
+    def test_unauthorized_key_is_rejected(self):
+        wrong = os.path.join(self.dir, "wrong_ed25519")
+        keygen(wrong)
+        con = connect()
+        con.execute(f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{wrong}')")
+        self.assertFails(f"SELECT * FROM read_csv('{self.url('t.csv')}')", "SSH auth failed", con=con)
+
+    def test_missing_secret(self):
+        self.assertFails(f"SELECT * FROM read_csv('{self.url('t.csv')}')", "no secret matches", con=connect())
+
+    def test_closed_port(self):
+        self.assertFails(f"SELECT * FROM read_csv('sftp://{USER}@127.0.0.1:{free_port()}/x.csv')", "TCP connect failed")
+
+    @unittest.skipUnless(shutil.which("ssh-agent") and shutil.which("ssh-add"), "ssh-agent not installed")
+    def test_ssh_agent(self):
+        out = subprocess.run(["ssh-agent", "-s"], capture_output=True, text=True, check=True).stdout
+        env = dict(os.environ)
+        for part in out.split(";"):
+            part = part.strip()
+            if part.startswith("SSH_") and "=" in part:
+                key, value = part.split("=", 1)
+                env[key] = value
+        try:
+            subprocess.run(["ssh-add", "-q", self.server.client_key], env=env, check=True, capture_output=True)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    CHILD,
+                    EXTENSION,
+                    "1",
+                    json.dumps(
+                        [
+                            "CREATE SECRET s (TYPE sftp, PROVIDER agent)",
+                            f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')",
+                        ]
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout.strip().splitlines()[-1]), [[3]])
+        finally:
+            subprocess.run(["ssh-agent", "-k"], env=env, capture_output=True)
+
+
+class HostKeyTest(SFTPTest):
+    @classmethod
+    def populate(cls, root):
+        with open(os.path.join(root, "t.csv"), "w") as f:
+            f.write("x\n1\n")
+
+    @unittest.expectedFailure  # trouchet/cloudfs#95: host keys are never verified
+    def test_changed_host_key_is_rejected(self):
+        new_key = os.path.join(self.dir, "host2_ed25519")
+        keygen(new_key)
+        self.server.restart(host_key=new_key)
+        # A new process has no cached connection: it must notice the different key.
+        with self.assertRaises(AssertionError):
+            run_isolated([self.secret, f"SELECT count(*) FROM read_csv('{self.url('t.csv')}')"])
+
+
+class ExploreTest(SFTPTest):
+    @classmethod
+    def populate(cls, root):
+        for d in ("nested", "nested/a", "nested/a/b"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+            with open(os.path.join(root, d, "x.csv"), "w") as f:
+                f.write("x\n1\n")
+        os.makedirs(os.path.join(root, "empty"))
+        os.makedirs(os.path.join(root, "many"))
+        for i in range(1500):
+            with open(os.path.join(root, "many", f"f{i:05d}.csv"), "w") as f:
+                f.write("x\n1\n")
+
+    def test_ls_and_count(self):
+        self.assertEqual(self.q(f"SELECT count(*), count(DISTINCT name) FROM ls('{self.url('many')}')"), [(1500, 1500)])
+
+    def test_ls_empty_and_missing(self):
+        self.assertEqual(self.q(f"SELECT count(*) FROM ls('{self.url('empty')}')"), [(0,)])
+        self.assertFails(f"SELECT * FROM ls('{self.url('nope')}')", "not found")
+
+    def test_ls_recursive(self):
+        self.assertEqual(self.q(f"SELECT count(*) FROM ls('{self.url('nested')}', recursive := true)"), [(5,)])
+
+    def test_stat(self):
+        size, kind, has_mtime = self.q(
+            f"SELECT size, type, modified IS NOT NULL FROM stat('{self.url('nested/x.csv')}')"
+        )[0]
+        self.assertEqual((size, kind, has_mtime), (4, "file", True))
+
+    def test_du_is_cumulative(self):
+        self.assertEqual(
+            self.q(f"SELECT file_count FROM du('{self.url('nested')}') WHERE directory = '{self.url('nested')}'"),
+            [(3,)],
+        )
+
+    def test_glob(self):
+        self.assertEqual(self.q(f"SELECT count(*) FROM glob('{self.url('many')}/*.csv')"), [(1500,)])
+        self.assertEqual(self.q(f"SELECT count(*) FROM glob('{self.url('nested')}/**/*.csv')"), [(3,)])
+        self.assertEqual(self.q(f"SELECT count(*) FROM glob('{self.url('many')}/*.parquet')"), [(0,)])
+
+
+class ReadTest(SFTPTest):
+    @classmethod
+    def populate(cls, root):
+        con = duckdb.connect()
+        con.execute(f"COPY (SELECT i AS id, 'n' || i AS name FROM range(1000) t(i)) TO '{root}/t.csv'")
+        con.execute(f"COPY (SELECT i AS id FROM range(500) t(i)) TO '{root}/t.json' (FORMAT JSON)")
+        con.execute(
+            f"COPY (SELECT i AS id, i % 7 AS k, i * 2 AS d FROM range(1000000) t(i)) "
+            f"TO '{root}/t.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+        )
+        rnd = random.Random(7)
+        with open(os.path.join(root, "big.bin"), "wb") as f:
+            for _ in range(16):
+                f.write(rnd.randbytes(4 << 20))  # 64 MiB
+        open(os.path.join(root, "empty.csv"), "w").close()
+        for name in SPECIAL_NAMES:
+            with open(os.path.join(root, name), "w") as f:
+                f.write("x\n42\n")
+
+    def test_csv_json_parquet(self):
+        self.assertEqual(self.q(f"SELECT count(*), sum(id) FROM read_csv('{self.url('t.csv')}')"), [(1000, 499500)])
+        self.assertEqual(self.q(f"SELECT count(*) FROM read_json('{self.url('t.json')}')"), [(500,)])
+        self.assertEqual(
+            self.q(f"SELECT count(*) FROM read_parquet('{self.url('t.parquet')}') WHERE k = 3"), [(142857,)]
+        )
+
+    def test_large_file_checksum(self):
+        expected = sha256(os.path.join(self.root, "big.bin"))
+        self.assertEqual(self.q(f"SELECT sha256(content) FROM read_blob('{self.url('big.bin')}')"), [(expected,)])
+
+    def test_empty_file(self):
+        self.assertEqual(self.q(f"SELECT length(content) FROM read_text('{self.url('empty.csv')}')"), [(0,)])
+
+    def test_special_names(self):
+        for name in SPECIAL_NAMES:
+            with self.subTest(name=name):
+                url = self.url(name).replace("'", "''")
+                self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(42,)])
+
+    @unittest.expectedFailure  # trouchet/cloudfs#94: one libssh2 session shared by all threads
+    def test_parquet_with_parallel_threads(self):
+        for _ in range(3):
+            rows = run_isolated(
+                [self.secret, f"SELECT count(*), sum(d) FROM read_parquet('{self.url('t.parquet')}')"], threads=4
+            )
+            self.assertEqual(rows, [[1000000, 999999000000]])
+
+
+class WriteTest(SFTPTest):
+    @classmethod
+    def populate(cls, root):
+        os.makedirs(os.path.join(root, "w"))
+
+    def test_copy_and_read_back(self):
+        self.q(f"COPY (SELECT i FROM range(100) t(i)) TO '{self.url('w/small.csv')}'")
+        self.assertEqual(self.q(f"SELECT sum(i) FROM read_csv('{self.url('w/small.csv')}')"), [(4950,)])
+
+    def test_large_copy_checksum(self):
+        query = "SELECT i, md5(i::VARCHAR) AS h FROM range(1000000) t(i) ORDER BY i"
+        local = os.path.join(self.dir, "local.csv")
+        con = duckdb.connect()
+        con.execute("SET threads=1")
+        con.execute(f"COPY ({query}) TO '{local}'")
+        self.q(f"COPY ({query}) TO '{self.url('w/big.csv')}'")  # > 4 MiB: several chunks
+        self.assertEqual(sha256(os.path.join(self.root, "w/big.csv")), sha256(local))
+
+    def test_empty_file(self):
+        self.q(f"COPY (SELECT 1 AS x WHERE false) TO '{self.url('w/empty.csv')}' (HEADER false)")
+        self.assertEqual(os.path.getsize(os.path.join(self.root, "w/empty.csv")), 0)
+
+    def test_partitioned_write_creates_directories(self):
+        self.q(
+            f"COPY (SELECT i % 3 AS k, i FROM range(30) t(i)) TO '{self.url('w/part')}' (FORMAT PARQUET, PARTITION_BY (k))"
+        )
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "w/part"))), ["k=0", "k=1", "k=2"])
+
+    def test_overwrite_without_tmp_file(self):
+        self.q(f"COPY (SELECT 1 AS x) TO '{self.url('w/ow1.csv')}'")
+        self.q(f"COPY (SELECT 2 AS x) TO '{self.url('w/ow1.csv')}' (USE_TMP_FILE false)")
+        self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow1.csv')}')"), [(2,)])
+
+    @unittest.expectedFailure  # trouchet/cloudfs#100: OpenSSH refuses rename onto an existing file
+    def test_overwrite_existing_file(self):
+        self.q(f"COPY (SELECT 1 AS x) TO '{self.url('w/ow2.csv')}'")
+        self.q(f"COPY (SELECT 2 AS x) TO '{self.url('w/ow2.csv')}'")
+        self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow2.csv')}')"), [(2,)])
+
+    FAILING_QUERY = (
+        "SELECT CASE WHEN i < 2000000 THEN repeat('z', 50) ELSE error('deliberate failure') END AS c "
+        "FROM range(3000000) t(i)"
+    )
+
+    def test_failed_copy_keeps_existing_file(self):
+        path = os.path.join(self.root, "w/keep.csv")
+        with open(path, "w") as f:
+            f.write("x\nORIGINAL\n")
+        self.assertFails(f"COPY ({self.FAILING_QUERY}) TO '{self.url('w/keep.csv')}'", "deliberate failure")
+        with open(path) as f:
+            self.assertEqual(f.read(), "x\nORIGINAL\n")
+
+    @unittest.expectedFailure  # trouchet/cloudfs#102: leaves a NUL-filled file behind
+    def test_failed_copy_without_tmp_file_leaves_nothing(self):
+        path = os.path.join(self.root, "w/gone.csv")
+        with open(path, "w") as f:
+            f.write("x\nORIGINAL\n")
+        self.assertFails(
+            f"COPY ({self.FAILING_QUERY}) TO '{self.url('w/gone.csv')}' (USE_TMP_FILE false)", "deliberate failure"
+        )
+        self.assertFalse(os.path.exists(path), "the local filesystem removes the partial file; sftp:// should too")
+
+
+class ReconnectTest(SFTPTest):
+    @classmethod
+    def populate(cls, root):
+        with open(os.path.join(root, "t.csv"), "w") as f:
+            f.write("x\n1\n")
+
+    @unittest.expectedFailure  # trouchet/cloudfs#101: the cached connection is never re-established
+    def test_query_after_server_restart(self):
+        url = self.url("t.csv")
+        self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(1,)])
+        self.server.restart()
+        self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(1,)])
+
+
+if __name__ == "__main__":
+    print(f"extension: {EXTENSION}\nsshd:      {SSHD}\nduckdb:    {duckdb.__version__}\n")
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        shutil.rmtree(WORKDIR, ignore_errors=True)

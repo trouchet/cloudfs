@@ -3,6 +3,32 @@
 All notable changes to CloudFS are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Removed
+
+- `CopyItem` from `ICloudBackend` and all five backends that implemented it.
+  Nothing ever called it, so no server-side copy was reachable from SQL; the
+  implementations are in the git history if a caller is written.
+- The `ProviderCapabilities` flags `supports_range_reads`,
+  `supports_resumable_uploads` and `supports_server_side_copy`. No code read
+  them.
+- The `ListFolderRecursive` overrides for SharePoint, OneDrive, Google Drive and
+  SFTP. All four declare `supports_recursive_list = false`, which is the only
+  thing that routes to the method, so none of them ran.
+
+### Added
+
+- [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
+  evidence level per cell.
+
+### Note on v0.2.0
+
+The v0.2.0 notes below announce server-side `CopyItem` across providers and
+native recursive listing for Google Drive. Both shipped as code, but neither was
+reachable from any SQL or filesystem path. The entries are left as published;
+see the capability matrix for what is actually exposed.
+
 ## v0.2.0 - 2026-11-27
 
 The issues behind this release are in the

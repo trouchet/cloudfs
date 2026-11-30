@@ -28,14 +28,20 @@ static std::string ListUrl(const std::string& q, const std::string& fields,
         {"fields", fields},
         {"supportsAllDrives", "true"},
         {"includeItemsFromAllDrives", "true"},
+        // Drive lets one folder hold several children with the same name, and
+        // files.list has no defined order without orderBy. Fixing the order
+        // makes "the file at this path" mean the same thing on every call, and
+        // in particular makes a write land on the file a read would return.
+        {"orderBy", "createdTime,name"},
         {"pageSize", "1000"}};
     if (!page_token.empty())
         params.push_back({"pageToken", page_token});
     return kApiBase + "/files?" + UrlUtil::BuildQuery(params);
 }
 
-static const char* const kItemFields = "files(id,name,size,mimeType,md5Checksum)";
-static const char* const kPageFields = "nextPageToken,files(id,name,size,mimeType,md5Checksum)";
+static const char* const kItemFields = "files(id,name,size,mimeType,md5Checksum,modifiedTime)";
+static const char* const kPageFields =
+    "nextPageToken,files(id,name,size,mimeType,md5Checksum,modifiedTime)";
 
 // URL: gdfs://MyDrive/path/to/file.parquet  or  gdfs://drive/DriveId/path
 bool GDriveBackend::ParseUrl(const std::string& url, std::string& out_root, std::string& out_path,
@@ -99,6 +105,7 @@ bool GDriveBackend::ResolvePathWalk(const std::string& start_folder_id,
             out.name = seg;
             out.size = JsonUtil::GetInt64(files[0], "size");
             out.etag = JsonUtil::GetString(files[0], "md5Checksum");
+            out.modified_time_ms = JsonUtil::GetTimestampMs(files[0], "modifiedTime");
             out.mime_type = mime;
             out.is_folder = is_folder;
         }
@@ -153,6 +160,7 @@ bool GDriveBackend::ListFolder(const std::string& root, const std::string& folde
         c.name = JsonUtil::GetString(j, "name");
         c.size = JsonUtil::GetInt64(j, "size");
         c.etag = JsonUtil::GetString(j, "md5Checksum");
+        c.modified_time_ms = JsonUtil::GetTimestampMs(j, "modifiedTime");
         c.mime_type = JsonUtil::GetString(j, "mimeType");
         c.is_folder = (c.mime_type == "application/vnd.google-apps.folder");
         cb(c);
@@ -161,18 +169,70 @@ bool GDriveBackend::ListFolder(const std::string& root, const std::string& folde
     return true;
 }
 
+bool GDriveBackend::FindChildByName(const std::string& parent_id, const std::string& name,
+                                    const std::string& tok, CloudItem& out, bool& found,
+                                    std::string& err) {
+    found = false;
+    const std::string q_url =
+        ListUrl(DriveLiteral(parent_id) + " in parents and name = " + DriveLiteral(name) +
+                    " and trashed = false",
+                kItemFields);
+    auto resp = http_.Get(q_url, tok);
+    if (!resp.ok()) {
+        err = "lookup of '" + name + "' failed (" + resp.StatusLine() + ")";
+        return false;
+    }
+    auto files = JsonUtil::GetArray(resp.body, "files");
+    if (files.empty())
+        return true; // no such child; the caller creates one
+
+    out.id = JsonUtil::GetString(files[0], "id");
+    out.name = name;
+    out.size = JsonUtil::GetInt64(files[0], "size");
+    out.etag = JsonUtil::GetString(files[0], "md5Checksum");
+    out.mime_type = JsonUtil::GetString(files[0], "mimeType");
+    out.is_folder = (out.mime_type == "application/vnd.google-apps.folder");
+    found = true;
+    return true;
+}
+
 bool GDriveBackend::CreateUploadSession(const std::string& root, const std::string& parent_id,
                                         const std::string& name, int64_t total_size,
                                         const std::string& tok, CloudUploadSession& out,
                                         std::string& err) {
+    // Writing to a path that already exists must replace that file, the way
+    // SharePoint and OneDrive do with conflictBehavior=replace and Dropbox
+    // does with mode=overwrite. Drive has no such flag: POST /files always
+    // creates, and a folder may hold several children with the same name, so
+    // an unconditional POST leaves a duplicate behind and later reads may
+    // return either copy. Look first, then update in place if it is there.
+    CloudItem existing;
+    bool exists = false;
+    if (!FindChildByName(parent_id, name, tok, existing, exists, err))
+        return false;
+    if (exists && existing.is_folder) {
+        err = "cannot write to '" + name + "': a folder of that name already exists";
+        return false;
+    }
+
     // Google resumable upload: initiation request
-    std::string url = "https://www.googleapis.com/upload/drive/v3/files"
-                      "?uploadType=resumable&supportsAllDrives=true";
-    std::string body =
-        "{\"name\":" + JsonUtil::Quote(name) + ",\"parents\":[" + JsonUtil::Quote(parent_id) + "]}";
+    const std::string kUploadBase = "https://www.googleapis.com/upload/drive/v3/files";
+    std::string url;
+    std::string body;
+    if (exists) {
+        // PATCH keeps the file id, so shared links and permissions survive the
+        // overwrite. parents must not be sent on an update.
+        url = kUploadBase + "/" + UrlUtil::Encode(existing.id) +
+              "?uploadType=resumable&supportsAllDrives=true";
+        body = "{\"name\":" + JsonUtil::Quote(name) + "}";
+    } else {
+        url = kUploadBase + "?uploadType=resumable&supportsAllDrives=true";
+        body = "{\"name\":" + JsonUtil::Quote(name) + ",\"parents\":[" +
+               JsonUtil::Quote(parent_id) + "]}";
+    }
 
     HttpRequest req;
-    req.method = "POST";
+    req.method = exists ? "PATCH" : "POST";
     req.url = url;
     req.body = body;
     req.SetBearerAuth(tok);
@@ -182,7 +242,8 @@ bool GDriveBackend::CreateUploadSession(const std::string& root, const std::stri
     }
     auto resp = http_.Execute(req);
     if (resp.status != 200) {
-        err = "initiate upload failed " + std::to_string(resp.status);
+        err = std::string(exists ? "initiate overwrite failed (" : "initiate upload failed (") +
+              resp.StatusLine() + ")";
         return false;
     }
 
@@ -225,32 +286,34 @@ bool GDriveBackend::DeleteItem(const std::string&, const std::string& id, const 
 bool GDriveBackend::CreateFolder(const std::string&, const std::string& parent_id,
                                  const std::string& name, const std::string& tok, CloudItem& out,
                                  std::string& err) {
+    // Same conflict blindness as the upload path: POST /files would happily
+    // create a second folder with the same name. mkdir on an existing
+    // directory should be a no-op, so hand back the one that is there.
+    CloudItem existing;
+    bool exists = false;
+    if (!FindChildByName(parent_id, name, tok, existing, exists, err))
+        return false;
+    if (exists) {
+        if (!existing.is_folder) {
+            err = "cannot create folder '" + name + "': a file of that name already exists";
+            return false;
+        }
+        out = existing;
+        return true;
+    }
+
     std::string url = kApiBase + "/files?supportsAllDrives=true";
     std::string body = "{\"name\":" + JsonUtil::Quote(name) +
                        ",\"mimeType\":\"application/vnd.google-apps.folder\",\"parents\":[" +
                        JsonUtil::Quote(parent_id) + "]}";
     auto resp = http_.Post(url, tok, body);
     if (!resp.ok()) {
-        err = "createFolder failed";
+        err = "createFolder failed (" + resp.StatusLine() + ")";
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");
     out.name = name;
     out.is_folder = true;
-    return true;
-}
-
-bool GDriveBackend::CopyItem(const std::string&, const std::string& src_id,
-                             const std::string& dst_parent_id, const std::string& dst_name,
-                             const std::string& tok, std::string& err) {
-    std::string url = kApiBase + "/files/" + src_id + "/copy?supportsAllDrives=true";
-    std::string body = "{\"name\":" + JsonUtil::Quote(dst_name) + ",\"parents\":[" +
-                       JsonUtil::Quote(dst_parent_id) + "]}";
-    auto resp = http_.Post(url, tok, body);
-    if (!resp.ok()) {
-        err = "copy failed " + std::to_string(resp.status);
-        return false;
-    }
     return true;
 }
 
@@ -297,34 +360,4 @@ bool GDriveBackend::AbortUpload(const CloudUploadSession& session, const std::st
     return true;
 }
 
-bool GDriveBackend::ListFolderRecursive(const std::string&, const std::string& folder_id,
-                                        const std::string& tok,
-                                        const std::function<void(const CloudItem&)>& cb,
-                                        std::string& err) {
-    // Use Google Drive's `in ancestors` query: returns ALL descendants in a single paged call
-    // This is O(1) API calls regardless of folder depth vs O(depth) for the default fallback.
-    std::string page_token;
-    do {
-        std::string url = ListUrl(DriveLiteral(folder_id) + " in ancestors and trashed = false",
-                                  kPageFields, page_token);
-
-        auto resp = http_.Get(url, tok);
-        if (!resp.ok()) {
-            err = "list recursive failed (" + std::to_string(resp.status) + ")";
-            return false;
-        }
-        for (auto& j : JsonUtil::GetArray(resp.body, "files")) {
-            CloudItem c;
-            c.id = JsonUtil::GetString(j, "id");
-            c.name = JsonUtil::GetString(j, "name");
-            c.size = JsonUtil::GetInt64(j, "size");
-            c.etag = JsonUtil::GetString(j, "md5Checksum");
-            c.mime_type = JsonUtil::GetString(j, "mimeType");
-            c.is_folder = (c.mime_type == "application/vnd.google-apps.folder");
-            cb(c);
-        }
-        page_token = JsonUtil::GetString(resp.body, "nextPageToken");
-    } while (!page_token.empty());
-    return true;
-}
 } // namespace duckdb

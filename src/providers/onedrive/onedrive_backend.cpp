@@ -41,7 +41,8 @@ bool OneDriveBackend::Stat(const std::string& root, const std::string& path, con
                            CloudItem& out, std::string& err) {
     std::string url = "https://graph.microsoft.com/v1.0/drives/" + root +
                       "/root:" + UrlUtil::EncodePath(path) +
-                      "?$select=id,name,size,eTag,folder,file,@microsoft.graph.downloadUrl";
+                      "?$select=id,name,size,eTag,folder,file,lastModifiedDateTime,"
+                      "@microsoft.graph.downloadUrl";
     auto resp = http_.Get(url, tok);
     if (resp.status == 404) {
         err = CloudError::NotFound(path);
@@ -56,6 +57,7 @@ bool OneDriveBackend::Stat(const std::string& root, const std::string& path, con
     out.size = JsonUtil::GetInt64(resp.body, "size");
     out.etag = JsonUtil::GetString(resp.body, "eTag");
     out.download_url = JsonUtil::GetString(resp.body, "@microsoft.graph.downloadUrl");
+    out.modified_time_ms = JsonUtil::GetTimestampMs(resp.body, "lastModifiedDateTime");
     out.path = path;
     out.is_folder = JsonUtil::HasObject(resp.body, "folder");
     return true;
@@ -85,10 +87,11 @@ bool OneDriveBackend::ListFolder(const std::string& root, const std::string& fol
                                  const std::string& tok,
                                  const std::function<void(const CloudItem&)>& cb,
                                  std::string& cursor, std::string& err) {
-    std::string url =
-        cursor.empty() ? "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + folder_id +
-                             "/children?$select=id,name,size,eTag,folder,file&$top=1000"
-                       : cursor;
+    std::string url = cursor.empty() ? "https://graph.microsoft.com/v1.0/drives/" + root +
+                                           "/items/" + folder_id +
+                                           "/children?$select=id,name,size,eTag,folder,file,"
+                                           "lastModifiedDateTime&$top=1000"
+                                     : cursor;
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
         err = "onedrive list failed (" + resp.Describe() + ")";
@@ -100,6 +103,7 @@ bool OneDriveBackend::ListFolder(const std::string& root, const std::string& fol
         c.name = JsonUtil::GetString(j, "name");
         c.size = JsonUtil::GetInt64(j, "size");
         c.etag = JsonUtil::GetString(j, "eTag");
+        c.modified_time_ms = JsonUtil::GetTimestampMs(j, "lastModifiedDateTime");
         c.is_folder = JsonUtil::HasObject(j, "folder");
         cb(c);
     }
@@ -161,46 +165,6 @@ bool OneDriveBackend::CreateFolder(const std::string& root, const std::string& p
     out.id = JsonUtil::GetString(resp.body, "id");
     out.name = name;
     out.is_folder = true;
-    return true;
-}
-
-bool OneDriveBackend::CopyItem(const std::string& root, const std::string& src_id,
-                               const std::string& dst_parent_id, const std::string& dst_name,
-                               const std::string& tok, std::string& err) {
-    std::string url =
-        "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + src_id + "/copy";
-    std::string body = "{\"parentReference\":{\"id\":\"" +
-                       JsonUtil::EscapeJsonString(dst_parent_id) + "\"},\"name\":\"" +
-                       JsonUtil::EscapeJsonString(dst_name) + "\"}";
-    auto resp = http_.Post(url, tok, body);
-    if (resp.status != 202) {
-        err = "copy failed (" + std::to_string(resp.status) + ")";
-        return false;
-    }
-    return true;
-}
-
-bool OneDriveBackend::ListFolderRecursive(const std::string& root, const std::string& folder_id,
-                                          const std::string& tok,
-                                          const std::function<void(const CloudItem&)>& cb,
-                                          std::string& err) {
-    // Microsoft Graph has no recursive-list API; use BFS (breadth-first order).
-    std::vector<std::string> queue;
-    queue.push_back(folder_id);
-    for (size_t i = 0; i < queue.size(); ++i) {
-        std::string cursor;
-        do {
-            if (!ListFolder(
-                    root, queue[i], tok,
-                    [&](const CloudItem& item) {
-                        cb(item);
-                        if (item.is_folder)
-                            queue.push_back(item.id);
-                    },
-                    cursor, err))
-                return false;
-        } while (!cursor.empty());
-    }
     return true;
 }
 

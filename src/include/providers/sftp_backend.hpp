@@ -55,9 +55,6 @@ class SFTPBackend : public ICloudBackend {
 
     ProviderCapabilities Capabilities() const override {
         ProviderCapabilities caps;
-        caps.supports_range_reads = true;        // via sftp_seek64
-        caps.supports_resumable_uploads = false; // simple streaming write
-        caps.supports_server_side_copy = false;
         caps.supports_recursive_list = false;
         caps.needs_total_size_upfront = false;
         caps.upload_chunk_alignment = 1;
@@ -104,16 +101,6 @@ class SFTPBackend : public ICloudBackend {
     bool MoveItem(const std::string& root, const CloudItem& src_item, const CloudItem& dst_parent,
                   const std::string& dst_name, const std::string& token, std::string& err) override;
 
-    // SFTP protocol has no server-side copy; implement as client-side read+write.
-    bool CopyItem(const std::string& root, const std::string& src_id,
-                  const std::string& dst_parent_id, const std::string& dst_name,
-                  const std::string& token, std::string& err) override;
-
-    // SFTP has no recursive-list command; override with explicit BFS.
-    bool ListFolderRecursive(const std::string& root, const std::string& folder_id,
-                             const std::string& token,
-                             const std::function<void(const CloudItem&)>& cb,
-                             std::string& err) override;
     bool AbortUpload(const CloudUploadSession& session, const std::string& token,
                      std::string& err) override;
 

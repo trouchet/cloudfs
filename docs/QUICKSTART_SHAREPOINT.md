@@ -1,202 +1,154 @@
-# CloudFS + SharePoint - Guia Rápido 🚀
+# CloudFS + SharePoint — Guia Rápido
 
-## 1️⃣ Instalar a Extensão
-
-### Opção A: Build local (Recomendado para desenvolvimento)
+## 1. Compilar e carregar a extensão
 
 ```bash
-cd /home/pingu/github/cloudfs
+git submodule update --init --recursive
 make release
-
-# Criar diretório de extensões
-mkdir -p ~/.duckdb/extensions/v1.5.1/linux_amd64/
-
-# Copiar extensão compilada
-cp build/release/repository/cloudfs.duckdb_extension ~/.duckdb/extensions/v1.5.1/linux_amd64/
 ```
 
-### Opção B: Usar a extensão do repositório (quando disponível)
+A extensão não é assinada, então o DuckDB precisa ser iniciado com `-unsigned`:
 
 ```bash
-duckdb
-> INSTALL cloudfs FROM repository;
-> LOAD cloudfs;
+duckdb -unsigned
 ```
+
+```sql
+LOAD 'build/release/extension/cloudfs/cloudfs.duckdb_extension';
+SELECT cloudfs_version();
+```
+
+Uma extensão carregável só funciona com a versão exata do DuckDB contra a qual
+foi compilada (atualmente v1.5.4).
 
 ______________________________________________________________________
 
-## 2️⃣ Configurar SharePoint
+## 2. Criar o secret do SharePoint
 
-### Criar Secret com Credenciais
+As credenciais chegam ao CloudFS **apenas** pelo gerenciador de secrets do
+DuckDB. Não há leitura de variáveis de ambiente.
+
+Três providers estão registrados para `TYPE sharepoint`:
+
+| `PROVIDER`           | Parâmetros                                         | Quando usar                    |
+| -------------------- | -------------------------------------------------- | ------------------------------ |
+| `oauth` (padrão)     | `TENANT_ID`, `CLIENT_ID`, `SCOPE`, `PERSIST_TOKEN` | Login interativo (device code) |
+| `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE` | Servidor, sem interação        |
+| `token`              | `TOKEN`                                            | Access token já obtido         |
 
 ```sql
--- No DuckDB
-LOAD cloudfs;
-
--- Criar secret do SharePoint
-CREATE SECRET sharepoint_secret (
+-- Interativo: abre o fluxo de device code no primeiro acesso.
+-- PERSISTENT + PERSIST_TOKEN (padrão true) guarda o refresh token,
+-- para que o próximo processo não precise autenticar de novo.
+CREATE PERSISTENT SECRET sharepoint_oauth (
     TYPE sharepoint,
-    PROVIDER config,
-    TENANT_ID 'seu-tenant-id',
-    CLIENT_ID 'seu-client-id',
+    PROVIDER oauth,
+    TENANT_ID 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+);
+```
+
+```sql
+-- Headless (app-only).
+-- Atenção: o comando fica no histórico da CLI em texto claro.
+CREATE SECRET sharepoint_app (
+    TYPE sharepoint,
+    PROVIDER client_credentials,
+    TENANT_ID 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
+    CLIENT_ID 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
     CLIENT_SECRET 'seu-client-secret'
 );
-
--- ⚠️ IMPORTANTE: Não use CREATE SECRET em produção!
--- Em produção, use variáveis de ambiente:
--- CLOUDFS_SHAREPOINT_TENANT_ID
--- CLOUDFS_SHAREPOINT_CLIENT_ID  
--- CLOUDFS_SHAREPOINT_CLIENT_SECRET
 ```
+
+De onde tirar cada credencial: [CREDENTIALS.md](CREDENTIALS.md).
 
 ______________________________________________________________________
 
-## 3️⃣ Usar Protocolos SharePoint
+## 3. Formato das URLs `spfs://`
 
-### Listar Arquivos
-
-```sql
--- Listar arquivos em um site SharePoint
-SELECT * FROM ls('spfs://sites/team-name/Shared Documents/');
-
--- Com filtro
-SELECT * FROM ls('spfs://sites/team-name/Shared Documents/*.csv');
+```
+spfs://<host>/<sites|teams|personal>/<Nome>/<caminho>
 ```
 
-### Ler Dados Diretamente
+O **host é obrigatório**. O primeiro segmento depois dele precisa ser `sites`,
+`teams` ou `personal` — é assim que o parser separa o site do caminho dentro
+dele (`src/providers/sharepoint/sharepoint_backend.cpp:11-45`).
 
-```sql
--- Ler um Parquet
-SELECT * FROM 'spfs://sites/team-name/Shared Documents/data.parquet';
-
--- Ler um CSV
-SELECT * FROM read_csv('spfs://sites/team-name/Shared Documents/report.csv');
-
--- Ler um JSON
-SELECT * FROM read_json('spfs://sites/team-name/Shared Documents/data.json');
-```
-
-### Informações de Arquivo
-
-```sql
--- Metadados de arquivo
-SELECT name, size, modified FROM stat('spfs://sites/team-name/Shared Documents/file.csv');
-
--- Uso de diretório
-SELECT * FROM du('spfs://sites/team-name/Shared Documents/');
-```
-
-### Escrever Dados
-
-```sql
--- Exportar para SharePoint
-COPY (
-    SELECT * FROM my_table
-) TO 'spfs://sites/team-name/Shared Documents/output.parquet' (FORMAT PARQUET);
-```
+| URL                                                           | Válida             |
+| ------------------------------------------------------------- | ------------------ |
+| `spfs://contoso.sharepoint.com/sites/Vendas/Documentos/a.csv` | sim                |
+| `spfs://contoso.sharepoint.com/teams/Eng/Docs/a.parquet`      | sim                |
+| `spfs://sites/Vendas/Documentos/a.csv`                        | não — sem host     |
+| `spfs://contoso.sharepoint.com/Vendas/a.csv`                  | não — sem `sites/` |
 
 ______________________________________________________________________
 
-## 4️⃣ Exemplos Práticos
-
-### Exemplo 1: Ler múltiplos CSVs do SharePoint
+## 4. Consultar
 
 ```sql
-LOAD cloudfs;
+-- Listar
+SELECT * FROM ls('spfs://contoso.sharepoint.com/sites/Vendas/Documentos/');
 
--- Criar tabela a partir de múltiplos arquivos
+-- Ler Parquet direto; só o footer e as colunas projetadas são baixados
+SELECT * FROM 'spfs://contoso.sharepoint.com/sites/Vendas/Dados/vendas.parquet';
+
+-- CSV e JSON
+SELECT * FROM read_csv('spfs://contoso.sharepoint.com/sites/Vendas/Dados/relatorio.csv');
+SELECT * FROM read_json('spfs://contoso.sharepoint.com/sites/Vendas/Dados/dados.json');
+
+-- Metadados e uso de espaço
+SELECT name, size FROM stat('spfs://contoso.sharepoint.com/sites/Vendas/Dados/relatorio.csv');
+SELECT * FROM du('spfs://contoso.sharepoint.com/sites/Vendas/Dados/');
+
+-- Vários arquivos
 CREATE TABLE consolidado AS
-SELECT * FROM read_csv('spfs://sites/marketing/Shared Documents/*.csv');
-
--- Análise
-SELECT COUNT(*) as total, COUNT(DISTINCT id) as unique_ids FROM consolidado;
+SELECT * FROM read_csv('spfs://contoso.sharepoint.com/sites/Marketing/Dados/*.csv');
 ```
 
-### Exemplo 2: Cópia entre SharePoint e OneDrive
+Escrita é sequencial: o arquivo sobe conforme é escrito e só fica visível ao ser
+fechado.
 
 ```sql
--- Copiar de SharePoint para OneDrive
+COPY (SELECT * FROM minha_tabela)
+TO 'spfs://contoso.sharepoint.com/sites/Vendas/Documentos/saida.parquet'
+(FORMAT PARQUET);
+```
+
+Copiar do SharePoint para o OneDrive — note que em `odfs://` o **primeiro
+segmento é o dono do drive** (`me` ou o UPN do usuário), não uma pasta:
+
+```sql
 COPY (
-    SELECT * FROM 'spfs://sites/finance/Reports/sales.parquet'
-) TO 'odfs://Reports/sales_backup.parquet' (FORMAT PARQUET);
-```
-
-### Exemplo 3: Query com cache inteligente
-
-```sql
--- Primeira query: busca do SharePoint + cache
-SELECT customer_id, SUM(amount) as total
-FROM 'spfs://sites/sales/Data/transactions.parquet'
-GROUP BY customer_id
-ORDER BY total DESC
-LIMIT 10;
-
--- Próximas queries: usa cache (mais rápido!)
-SELECT * FROM 'spfs://sites/sales/Data/transactions.parquet'
-WHERE customer_id = 123;
+    SELECT * FROM 'spfs://contoso.sharepoint.com/sites/Financeiro/Relatorios/vendas.parquet'
+) TO 'odfs://me/Backups/vendas.parquet' (FORMAT PARQUET);
 ```
 
 ______________________________________________________________________
 
-## 🔧 Troubleshooting
+## 5. Problemas comuns
 
-### Erro: "Extension not found"
+**`cloudfs: no secret matches '<url>'`** — nenhum secret cobre essa URL. Crie um
+com `CREATE SECRET` (seção 2). Se o secret existe mas não casa, confira o
+`SCOPE`.
 
-```bash
-# Verifique o diretório correto
-ls -la ~/.duckdb/extensions/v1.5.1/linux_amd64/
+**`No files found`** — quase sempre a URL está sem host ou sem o segmento
+`sites/`. Compare com a tabela da seção 3.
 
-# Copie novamente
-cp build/release/repository/cloudfs.duckdb_extension ~/.duckdb/extensions/v1.5.1/linux_amd64/
-```
-
-### Erro: "Authentication failed"
-
-```bash
-# Verifique as credenciais
-echo $CLOUDFS_SHAREPOINT_TENANT_ID
-echo $CLOUDFS_SHAREPOINT_CLIENT_ID
-
-# Teste com CREATE SECRET em vez de variáveis de ambiente
-CREATE SECRET test_secret (
-    TYPE sharepoint,
-    PROVIDER config,
-    TENANT_ID 'seu-tenant',
-    CLIENT_ID 'seu-id',
-    CLIENT_SECRET 'seu-secret'
-);
-```
-
-### Erro: "File not found"
-
-```bash
-# Liste os arquivos disponíveis
-SELECT * FROM ls('spfs://sites/your-site/');
-
-# Verifique o caminho
-SELECT * FROM stat('spfs://sites/your-site/Shared Documents/');
-```
+**Extensão não carrega** — a versão do DuckDB precisa bater exatamente com a
+usada no build. Confira com `SELECT version();` e recompile se necessário.
 
 ______________________________________________________________________
 
-## 📚 Referências Rápidas
+## Referência rápida
 
-| Função           | Uso                    |
-| ---------------- | ---------------------- |
-| `ls()`           | Listar arquivos        |
-| `stat()`         | Metadados de arquivo   |
-| `du()`           | Uso de espaço em disco |
-| `read_csv()`     | Ler CSV                |
-| `read_json()`    | Ler JSON               |
-| `read_parquet()` | Ler Parquet            |
-| `COPY ... TO`    | Exportar dados         |
+| Função           | Uso                  |
+| ---------------- | -------------------- |
+| `ls()`           | Listar arquivos      |
+| `stat()`         | Metadados de arquivo |
+| `du()`           | Uso de espaço        |
+| `read_csv()`     | Ler CSV              |
+| `read_json()`    | Ler JSON             |
+| `read_parquet()` | Ler Parquet          |
+| `COPY ... TO`    | Escrever             |
 
-______________________________________________________________________
-
-## 🎯 Próximos Passos
-
-1. ✅ Compilar extensão
-1. ✅ Instalar em DuckDB
-1. ✅ Configurar autenticação SharePoint
-1. ✅ Testar queries
-1. 📖 Ver [DEVELOPMENT.md](docs/DEVELOPMENT.md) para mais detalhes
+Próximos passos: [CREDENTIALS.md](CREDENTIALS.md) para as credenciais,
+[DEVELOPMENT.md](DEVELOPMENT.md) para o fluxo de desenvolvimento.

@@ -215,3 +215,96 @@ func TestMove(t *testing.T) {
 		t.Errorf("'/../escaped.csv' should resolve inside the root: %v", err)
 	}
 }
+
+// A missing, empty or root path must never reach os.RemoveAll: it would wipe
+// everything the agent exports (#96).
+func TestDeleteRejectsRoot(t *testing.T) {
+	root := t.TempDir()
+	*flagRoot = root
+	writeFile(t, root, "canary.txt")
+
+	for _, q := range []string{"", "?path=", "?path=/", "?path=//", "?path=/./", "?path=/data/.."} {
+		rec := httptest.NewRecorder()
+		handleDelete(rec, httptest.NewRequest(http.MethodDelete, "/v1/delete"+q, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("delete %q: status %d, want 400", q, rec.Code)
+		}
+		if _, err := os.Stat(filepath.Join(root, "canary.txt")); err != nil {
+			t.Fatalf("delete %q removed the root's contents: %v", q, err)
+		}
+	}
+
+	// Deleting something inside the root still works.
+	writeFile(t, root, "data/x.csv")
+	rec := httptest.NewRecorder()
+	handleDelete(rec, httptest.NewRequest(http.MethodDelete, "/v1/delete?path=/data", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete /data: status %d", rec.Code)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data")); !os.IsNotExist(err) {
+		t.Errorf("/data still present after delete")
+	}
+}
+
+// Malformed or path-less bodies are rejected instead of being treated as
+// requests for the root (#96).
+func TestMalformedBodiesRejected(t *testing.T) {
+	*flagRoot = t.TempDir()
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		url     string
+		body    string
+	}{
+		{"mkdir invalid json", handleMkdir, "/v1/mkdir", `{nao-json`},
+		{"mkdir missing path", handleMkdir, "/v1/mkdir", `{}`},
+		{"mkdir root", handleMkdir, "/v1/mkdir", `{"path":"/"}`},
+		{"upload invalid json", handleUploadStart, "/v1/upload/start", `{nao-json`},
+		{"upload missing path", handleUploadStart, "/v1/upload/start", `{"size":1}`},
+		{"upload root", handleUploadStart, "/v1/upload/start", `{"path":"/","size":1}`},
+		{"move invalid json", handleMove, "/v1/move", `{nao-json`},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		c.handler(rec, httptest.NewRequest(http.MethodPost, c.url, strings.NewReader(c.body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", c.name, rec.Code)
+		}
+	}
+}
+
+// The extension sends every JSON value as a string ({"size":"-1"}); other
+// clients may send a number.  Both must start an upload, and the size limit
+// applies to either form.
+func TestUploadStartSizeEncodings(t *testing.T) {
+	*flagRoot = t.TempDir()
+	for _, body := range []string{
+		`{"path":"/a.bin","size":"-1"}`,
+		`{"path":"/b.bin","size":-1}`,
+		`{"path":"/c.bin","size":"1024"}`,
+		`{"path":"/d.bin"}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Errorf("start %s: status %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	tooBig := fmt.Sprintf("%d", (*flagMaxSize+1)*1024*1024)
+	for _, body := range []string{
+		`{"path":"/big1.bin","size":"` + tooBig + `"}`,
+		`{"path":"/big2.bin","size":` + tooBig + `}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start", strings.NewReader(body)))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("start %s: status %d, want 413", body, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handleUploadStart(rec, httptest.NewRequest(http.MethodPost, "/v1/upload/start",
+		strings.NewReader(`{"path":"/e.bin","size":"abc"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("non-numeric size: status %d, want 400", rec.Code)
+	}
+}

@@ -42,6 +42,11 @@ CloudItem DropboxBackend::ParseMetadata(const std::string& json) const {
     c.size = JsonUtil::GetInt64(json, "size");
     c.etag = JsonUtil::GetString(json, "content_hash");
     c.mime_type = JsonUtil::GetString(json, "mime_type");
+    // server_modified is when Dropbox accepted the upload; client_modified is
+    // what the uploading client claimed. Prefer the server's own clock.
+    c.modified_time_ms = JsonUtil::GetTimestampMs(json, "server_modified");
+    if (c.modified_time_ms == 0)
+        c.modified_time_ms = JsonUtil::GetTimestampMs(json, "client_modified");
     auto tag = JsonUtil::GetString(json, ".tag");
     c.is_folder = (tag == "folder");
     return c;
@@ -261,24 +266,6 @@ bool DropboxBackend::CreateFolder(const std::string&, const std::string& parent_
     out.id = parent_id + "/" + name;
     out.name = name;
     out.is_folder = true;
-    return true;
-}
-
-bool DropboxBackend::CopyItem(const std::string&, const std::string& src_id,
-                              const std::string& dst_parent_id, const std::string& dst_name,
-                              const std::string& tok, std::string& err) {
-    HttpRequest req;
-    req.method = "POST";
-    req.SetBearerAuth(tok);
-    req.headers["Content-Type"] = "application/json";
-    req.url = std::string(kApiBase) + "/files/copy_v2";
-    req.body = "{\"from_path\":" + JsonUtil::Quote(src_id) +
-               ",\"to_path\":" + JsonUtil::Quote(dst_parent_id + "/" + dst_name) + "}";
-    auto resp = http_.Execute(req);
-    if (!resp.ok()) {
-        err = "copy failed " + std::to_string(resp.status);
-        return false;
-    }
     return true;
 }
 

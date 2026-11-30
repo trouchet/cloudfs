@@ -4,6 +4,19 @@
 
 namespace duckdb {
 
+// "<what> failed (<status>): <agent message>".  The agent answers errors with a
+// one-line plain-text reason (http.Error), which is what the user needs to see.
+static std::string AgentError(const std::string& what, const HttpResponse& resp) {
+    std::string msg = what + " failed (" + resp.StatusLine() + ")";
+    std::string reason = resp.body.substr(0, 200);
+    while (!reason.empty() &&
+           (reason.back() == '\n' || reason.back() == '\r' || reason.back() == ' '))
+        reason.pop_back();
+    if (!reason.empty())
+        msg += ": " + reason;
+    return msg;
+}
+
 // ─── URL parsing ──────────────────────────────────────────────────────────────
 bool VFSBackend::ParseUrl(const std::string& url, std::string& out_root, std::string& out_path,
                           std::string& err) const {
@@ -91,7 +104,7 @@ bool VFSBackend::CreateUploadSession(const std::string& root, const std::string&
     std::string body = JsonUtil::MakeObject({{"path", path}, {"size", std::to_string(total_size)}});
     auto resp = http_.Post(root + "/v1/upload/start", token, body);
     if (!resp.ok()) {
-        err = "vfs upload start failed (" + resp.Describe() + ")";
+        err = AgentError("upload start", resp);
         return false;
     }
     out.upload_url = root; // agent base URL
@@ -114,7 +127,7 @@ bool VFSBackend::UploadChunk(const CloudUploadSession& s, const char* data, int6
     auto resp = http_.Put(endpoint, data, size, {{"Authorization", "Bearer " + token}});
     if (resp.status == 202 || resp.status == 201 || resp.status == 200)
         return true;
-    err = "upload chunk failed " + std::to_string(resp.status);
+    err = AgentError("upload chunk", resp);
     return false;
 }
 
@@ -125,7 +138,7 @@ bool VFSBackend::DeleteItem(const std::string& root, const std::string& id,
     auto resp = http_.Delete(url, token);
     if (resp.status == 204 || resp.status == 200)
         return true;
-    err = "delete failed " + std::to_string(resp.status);
+    err = AgentError("delete", resp);
     return false;
 }
 
@@ -136,7 +149,7 @@ bool VFSBackend::CreateFolder(const std::string& root, const std::string& parent
     std::string body = JsonUtil::MakeObject({{"path", path}});
     auto resp = http_.Post(root + "/v1/mkdir", token, body);
     if (!resp.ok()) {
-        err = "vfs mkdir failed (" + resp.Describe() + ")";
+        err = AgentError("mkdir", resp);
         return false;
     }
     out.id = path;

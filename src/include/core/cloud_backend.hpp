@@ -13,13 +13,19 @@ namespace duckdb {
 // ProviderCapabilities
 // Declares what a backend supports so CloudFileSystem can adapt.
 // ─────────────────────────────────────────────────────────────────────────────
+// Every field here has a reader in CloudFileSystem, named beside it.  A flag
+// with no reader describes nothing and goes stale unnoticed, so do not add one
+// before the code that acts on it exists.
 struct ProviderCapabilities {
-    bool supports_range_reads = true;       // HTTP 206 Partial Content
-    bool supports_resumable_uploads = true; // chunked upload sessions
-    bool supports_server_side_copy = false; // atomic copy without re-upload
-    bool supports_recursive_list = false;   // single API call for deep listing
-    bool needs_total_size_upfront = false;  // upload requires Content-Length at start
-    int64_t upload_chunk_alignment = 1;     // bytes (e.g. 320*1024 for SharePoint)
+    // Glob takes a single deep-listing call instead of walking the tree.
+    // Read by CloudFileSystem::Glob.
+    bool supports_recursive_list = false;
+    // The upload must declare its length up front, so writes are spooled to a
+    // temporary file first.  Read by CloudFileSystem::OpenFile.
+    bool needs_total_size_upfront = false;
+    // Chunk sizing for resumable uploads.  Read by
+    // CloudFileSystem::AlignedChunkSize.
+    int64_t upload_chunk_alignment = 1; // bytes (e.g. 320*1024 for SharePoint)
     int64_t min_upload_chunk = 1;
     int64_t max_upload_chunk = 100 * 1024 * 1024; // 100 MiB default
 };
@@ -99,7 +105,6 @@ class ICloudBackend {
     // ── Read ──────────────────────────────────────────────────────────────────
 
     // Read bytes [offset, offset+length) into buffer.
-    // Must honour ProviderCapabilities::supports_range_reads.
     // Returns bytes read, or -1 on error.
     virtual int64_t ReadRange(const CloudItem& item, const std::string& root,
                               const std::string& access_token, int64_t offset, int64_t length,
@@ -108,6 +113,11 @@ class ICloudBackend {
     // Refresh a pre-authenticated download URL (called when cached URL expires).
     // Providers without pre-auth URLs (GDrive) can return false; the framework
     // will fall back to ReadRange() via the API directly.
+    //
+    // The URL carries its own credential and is usually served by a CDN host,
+    // not the provider's API. It MUST be fetched with an empty access token:
+    // sending the bearer would disclose it to that host, and to every host in
+    // the redirect chain.
     virtual bool RefreshDownloadUrl(const CloudItem& item, const std::string& root,
                                     const std::string& access_token, std::string& out_url,
                                     std::string& err) {
@@ -161,14 +171,6 @@ class ICloudBackend {
     virtual bool CreateFolder(const std::string& root, const std::string& parent_id,
                               const std::string& folder_name, const std::string& access_token,
                               CloudItem& out_item, std::string& err) = 0;
-
-    // Optional server-side copy (avoids re-upload for large files).
-    virtual bool CopyItem(const std::string& root, const std::string& src_item_id,
-                          const std::string& dst_parent_id, const std::string& dst_name,
-                          const std::string& access_token, std::string& err) {
-        err = Name() + ": server-side copy not supported";
-        return false;
-    }
 
     // Optional server-side move/rename (avoids delete+re-upload for large files).
     virtual bool MoveItem(const std::string& root, const CloudItem& src_item,

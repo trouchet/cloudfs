@@ -458,6 +458,39 @@ class ErrorsTest(CloudfsTest):
         self.assertNotIn("No files found", message)
 
 
+class RootProtectionTest(CloudfsTest):
+    """The export root can never be deleted, created over or overwritten (#96)."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "data/a.csv", "n\n1\n")
+        write_file(root, "canary.txt", "still here")
+
+    def assertRootIntact(self):
+        self.assertTrue(os.path.exists(os.path.join(self.root, "canary.txt")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "data/a.csv")))
+
+    def test_copy_onto_the_root_fails_clearly(self):
+        for url in (f"{self.base}/", self.base):
+            with self.subTest(url=url):
+                message = self.assertFails(f"COPY (SELECT 1 AS x) TO '{url}' (FORMAT CSV)", "upload start failed")
+                self.assertIn("400", message)
+                self.assertIn("root", message)
+                self.assertRootIntact()
+
+    def test_delete_without_a_path_is_rejected(self):
+        import http.client
+
+        for query in ("", "?path=", "?path=/"):
+            with self.subTest(query=query):
+                conn = http.client.HTTPConnection("127.0.0.1", self.agent.port, timeout=10)
+                conn.request("DELETE", "/v1/delete" + query, headers={"Authorization": f"Bearer {TOKEN}"})
+                status = conn.getresponse().status
+                conn.close()
+                self.assertEqual(status, 400)
+                self.assertRootIntact()
+
+
 class SecretLifecycleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

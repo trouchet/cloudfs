@@ -82,7 +82,8 @@ bool SharePointBackend::Stat(const std::string& root, const std::string& path,
                              const std::string& tok, CloudItem& out, std::string& err) {
     std::string url = "https://graph.microsoft.com/v1.0/drives/" + root +
                       "/root:" + UrlUtil::EncodePath(path) +
-                      "?$select=id,name,size,eTag,folder,file,@microsoft.graph.downloadUrl";
+                      "?$select=id,name,size,eTag,folder,file,lastModifiedDateTime,"
+                      "@microsoft.graph.downloadUrl";
     auto resp = http_.Get(url, tok);
     if (resp.status == 404) {
         err = CloudError::NotFound(path);
@@ -97,6 +98,7 @@ bool SharePointBackend::Stat(const std::string& root, const std::string& path,
     out.size = JsonUtil::GetInt64(resp.body, "size");
     out.etag = JsonUtil::GetString(resp.body, "eTag");
     out.download_url = JsonUtil::GetString(resp.body, "@microsoft.graph.downloadUrl");
+    out.modified_time_ms = JsonUtil::GetTimestampMs(resp.body, "lastModifiedDateTime");
     out.path = path;
     out.is_folder = JsonUtil::HasObject(resp.body, "folder");
     return true;
@@ -129,10 +131,11 @@ bool SharePointBackend::ListFolder(const std::string& root, const std::string& f
                                    const std::string& tok,
                                    const std::function<void(const CloudItem&)>& cb,
                                    std::string& cursor, std::string& err) {
-    std::string url =
-        cursor.empty() ? "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + folder_id +
-                             "/children?$select=id,name,size,eTag,folder,file&$top=1000"
-                       : cursor;
+    std::string url = cursor.empty() ? "https://graph.microsoft.com/v1.0/drives/" + root +
+                                           "/items/" + folder_id +
+                                           "/children?$select=id,name,size,eTag,folder,file,"
+                                           "lastModifiedDateTime&$top=1000"
+                                     : cursor;
 
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
@@ -146,6 +149,7 @@ bool SharePointBackend::ListFolder(const std::string& root, const std::string& f
         c.name = JsonUtil::GetString(j, "name");
         c.size = JsonUtil::GetInt64(j, "size");
         c.etag = JsonUtil::GetString(j, "eTag");
+        c.modified_time_ms = JsonUtil::GetTimestampMs(j, "lastModifiedDateTime");
         c.is_folder = JsonUtil::HasObject(j, "folder");
         cb(c);
     }
@@ -216,21 +220,6 @@ bool SharePointBackend::CreateFolder(const std::string& root, const std::string&
     return true;
 }
 
-bool SharePointBackend::CopyItem(const std::string& root, const std::string& src_id,
-                                 const std::string& dst_parent_id, const std::string& dst_name,
-                                 const std::string& tok, std::string& err) {
-    std::string url =
-        "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + src_id + "/copy";
-    std::string body = "{\"parentReference\":{\"id\":" + JsonUtil::Quote(dst_parent_id) +
-                       "},\"name\":" + JsonUtil::Quote(dst_name) + "}";
-    auto resp = http_.Post(url, tok, body);
-    if (resp.status != 202) {
-        err = "copy failed (" + resp.StatusLine() + ")";
-        return false;
-    }
-    return true;
-}
-
 bool SharePointBackend::MoveItem(const std::string& root, const CloudItem& src_item,
                                  const CloudItem& dst_parent, const std::string& dst_name,
                                  const std::string& tok, std::string& err) {
@@ -242,31 +231,6 @@ bool SharePointBackend::MoveItem(const std::string& root, const CloudItem& src_i
     if (!resp.ok()) {
         err = "move failed (" + resp.StatusLine() + ")";
         return false;
-    }
-    return true;
-}
-
-bool SharePointBackend::ListFolderRecursive(const std::string& root, const std::string& folder_id,
-                                            const std::string& tok,
-                                            const std::function<void(const CloudItem&)>& cb,
-                                            std::string& err) {
-    // Microsoft Graph has no recursive-list API; use BFS so callers see parent
-    // items before children, which is friendlier for progressive rendering.
-    std::vector<std::string> queue;
-    queue.push_back(folder_id);
-    for (size_t i = 0; i < queue.size(); ++i) {
-        std::string cursor;
-        do {
-            if (!ListFolder(
-                    root, queue[i], tok,
-                    [&](const CloudItem& item) {
-                        cb(item);
-                        if (item.is_folder)
-                            queue.push_back(item.id);
-                    },
-                    cursor, err))
-                return false;
-        } while (!cursor.empty());
     }
     return true;
 }
