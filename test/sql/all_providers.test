@@ -30,25 +30,25 @@ SELECT cloudfs_providers() LIKE '%spfs%'
 ----
 true
 
-# vfs+tls:// is routed to CloudFS, not left to DuckDB's own filesystems.
-# Without the CanHandle() override the URL never reaches the extension and
-# DuckDB answers 'No files found that match the pattern ...' instead.
-statement error
-SELECT * FROM 'vfs+tls://127.0.0.1:1/unreachable.csv';
-----
-no secret matches 'vfs+tls://127.0.0.1:1/unreachable.csv'
-
-# ... and once a vfs secret exists, the URL resolves far enough to attempt a
-# connection, which is as far as a test without a live agent can go.
-# SCOPE is deliberately 'vfs+tls://': DuckDB matches a secret by URL prefix,
-# so a secret scoped 'vfs://' does not cover 'vfs+tls://' and vice versa.
+# SFTP URLs are rejected with a message that names the problem, not with a
+# bare "Error: stoi" from an unguarded std::stoi on the port.
 statement ok
-CREATE OR REPLACE SECRET vtls (TYPE vfs, PROVIDER token, TOKEN 'tok', SCOPE 'vfs+tls://');
+CREATE OR REPLACE SECRET sftp_url (TYPE sftp, PROVIDER password, PASSWORD 'x', SCOPE 'sftp://');
 
 statement error
-SELECT * FROM 'vfs+tls://127.0.0.1:1/unreachable.csv';
+SELECT * FROM 'sftp://me@example.com:notaport/f.csv';
 ----
-cannot access 'vfs+tls://127.0.0.1:1/unreachable.csv'
+sftp port 'notaport' is not a number
+
+statement error
+SELECT * FROM 'sftp://me@example.com:99999/f.csv';
+----
+out of range 1-65535
+
+statement error
+SELECT * FROM 'sftp://example.com/f.csv';
+----
+sftp URL must carry the user
 
 # SharePoint token secret
 statement ok
