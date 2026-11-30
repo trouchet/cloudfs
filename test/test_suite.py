@@ -533,6 +533,36 @@ class SymlinkTest(CloudfsTest):
         self.assertOutsideIntact()
 
 
+@unittest.skipIf(os.geteuid() == 0, "root reads folders regardless of their permissions")
+class UnreadableFolderTest(CloudfsTest):
+    """A folder the agent cannot read fails the listing instead of being skipped (#106)."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "partial/ok/a.csv", "n\n1\n")
+        write_file(root, "partial/secret/b.csv", "n\n2\n")
+        cls.secret = os.path.join(root, "partial", "secret")
+        os.chmod(cls.secret, 0)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.chmod(cls.secret, 0o755)
+        super().tearDownClass()
+
+    def test_recursive_glob_fails_and_names_the_folder(self):
+        message = self.assertFails(f"SELECT * FROM glob('{self.base}/partial/**/*.csv')", "403")
+        self.assertIn("/partial/secret", message)
+        self.assertNotIn(self.root, message)
+
+    def test_recursive_ls_fails_like_glob(self):
+        message = self.assertFails(f"SELECT * FROM ls('{self.base}/partial/', recursive := true)", "403")
+        self.assertIn("/partial/secret", message)
+
+    def test_readable_folders_still_list(self):
+        rows = self.q(f"SELECT count(*) FROM glob('{self.base}/partial/ok/*.csv')")
+        self.assertEqual(rows, [(1,)])
+
+
 class SecretLifecycleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

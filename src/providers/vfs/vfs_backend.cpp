@@ -85,7 +85,7 @@ bool VFSBackend::ListFolder(const std::string& root, const std::string& folder_i
 
     auto resp = http_.Get(url, token);
     if (!resp.ok()) {
-        err = "list failed " + std::to_string(resp.status);
+        err = AgentError("list", resp);
         return false;
     }
 
@@ -187,7 +187,7 @@ bool VFSBackend::ListFolderRecursive(const std::string& root, const std::string&
             params.push_back({"cursor", cursor});
         auto resp = http_.Get(root + "/v1/list?" + UrlUtil::BuildQuery(params), token);
         if (!resp.ok()) {
-            err = "list recursive failed (" + resp.StatusLine() + ")";
+            err = AgentError("list recursive", resp);
             return false;
         }
         // Agents older than the recursive listing ignore the parameter and

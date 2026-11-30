@@ -536,3 +536,48 @@ func TestUploadStartSizeEncodings(t *testing.T) {
 		t.Errorf("non-numeric size: status %d, want 400", rec.Code)
 	}
 }
+
+// A folder the agent cannot read makes the listing fail with a 403 that names
+// it, instead of being skipped: a recursive glob must never return a partial
+// result as if it were complete (#106).
+func TestListUnreadableFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads folders regardless of their permissions")
+	}
+	root := t.TempDir()
+	*flagRoot = root
+	writeFile(t, root, "partial/ok/a.csv")
+	writeFile(t, root, "partial/secret/b.csv")
+	secret := filepath.Join(root, "partial/secret")
+	if err := os.Chmod(secret, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(secret, 0o755) })
+
+	for _, c := range []struct {
+		query string
+		code  int
+	}{
+		{"path=/partial&recursive=true", http.StatusForbidden},
+		{"path=/&recursive=true", http.StatusForbidden},
+		{"path=/partial/secret", http.StatusForbidden},
+		{"path=/partial/secret&recursive=true", http.StatusForbidden},
+		// The unreadable folder is only an entry here, which can be listed.
+		{"path=/partial", http.StatusOK},
+	} {
+		rec := get(handleList, "/v1/list?"+c.query)
+		if rec.Code != c.code {
+			t.Errorf("list %s: status %d, want %d (%s)", c.query, rec.Code, c.code, rec.Body.String())
+			continue
+		}
+		if c.code != http.StatusOK {
+			body := rec.Body.String()
+			if !strings.Contains(body, "/partial/secret") {
+				t.Errorf("list %s: error %q does not name the unreadable folder", c.query, body)
+			}
+			if strings.Contains(body, root) {
+				t.Errorf("list %s: error %q reveals the export root", c.query, body)
+			}
+		}
+	}
+}
