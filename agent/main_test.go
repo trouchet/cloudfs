@@ -308,3 +308,45 @@ func TestUploadStartSizeEncodings(t *testing.T) {
 		t.Errorf("non-numeric size: status %d, want 400", rec.Code)
 	}
 }
+
+// Paths are confined to the root whatever their spelling (#109).
+func TestTraversalIsConfined(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	writeFile(t, root, "data/a.csv")
+	if err := os.WriteFile(filepath.Join(base, "secret.txt"), []byte("do not serve"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	*flagRoot = root
+	for _, p := range []string{"../secret.txt", "/../secret.txt", "data/../../secret.txt", "//secret.txt", "/./../secret.txt"} {
+		for name, handler := range map[string]http.HandlerFunc{"read": handleRead, "stat": handleStat} {
+			rec := httptest.NewRecorder()
+			handler(rec, httptest.NewRequest(http.MethodGet, "/v1/"+name+"?"+url.Values{"path": {p}}.Encode(), nil))
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s %q: status %d, want 404", name, p, rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), "do not serve") {
+				t.Errorf("%s %q served a file outside the root", name, p)
+			}
+		}
+	}
+}
+
+func TestListRejectsInvalidCursor(t *testing.T) {
+	root := t.TempDir()
+	*flagRoot = root
+	writeFile(t, root, "data/a.csv")
+	for _, c := range []string{"-1", "abc", "1.5"} {
+		rec := httptest.NewRecorder()
+		handleList(rec, httptest.NewRequest(http.MethodGet, "/v1/list?path=/data&cursor="+url.QueryEscape(c), nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("cursor %q: status %d, want 400", c, rec.Code)
+		}
+	}
+	// A cursor past the end is an empty last page, not an error.
+	rec := httptest.NewRecorder()
+	handleList(rec, httptest.NewRequest(http.MethodGet, "/v1/list?path=/data&cursor=99", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("cursor past the end: status %d, want 200", rec.Code)
+	}
+}
