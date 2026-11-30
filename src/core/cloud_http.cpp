@@ -396,6 +396,34 @@ std::string JsonUtil::GetString(const std::string& json, const std::string& key)
     return ToText(doc.Get(key));
 }
 
+std::string HttpResponse::Describe(size_t max_body) const {
+    std::string out = StatusLine();
+    if (body.empty())
+        return out;
+
+    std::string excerpt;
+    excerpt.reserve(std::min(body.size(), max_body) + 1);
+    bool in_space = false;
+    for (char c : body) {
+        const bool is_space = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+        if (is_space) {
+            in_space = true;
+            continue;
+        }
+        if (in_space && !excerpt.empty())
+            excerpt += ' ';
+        in_space = false;
+        excerpt += c;
+        if (excerpt.size() >= max_body)
+            break;
+    }
+    if (excerpt.empty())
+        return out;
+    if (excerpt.size() >= max_body)
+        excerpt += "…";
+    return out + ": " + excerpt;
+}
+
 int64_t JsonUtil::GetInt64(const std::string& json, const std::string& key) {
     JsonDoc doc(json);
     yyjson_val* val = doc.Get(key);

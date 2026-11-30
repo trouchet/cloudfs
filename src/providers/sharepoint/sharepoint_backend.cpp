@@ -70,7 +70,7 @@ bool SharePointBackend::ResolveRoot(const std::string& root, const std::string& 
     auto drive_resp =
         http_.Get("https://graph.microsoft.com/v1.0/sites/" + site_id + "/drive", tok);
     if (!drive_resp.ok()) {
-        err = "get drive failed";
+        err = "sharepoint get drive failed (" + resp.Describe() + ")";
         return false;
     }
     out_id = JsonUtil::GetString(drive_resp.body, "id");
@@ -167,7 +167,7 @@ bool SharePointBackend::CreateUploadSession(const std::string& root, const std::
     std::string body = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}";
     auto resp = http_.Post(url, tok, body);
     if (!resp.ok()) {
-        err = "createUploadSession failed";
+        err = "sharepoint createUploadSession failed (" + resp.Describe() + ")";
         return false;
     }
     out.upload_url = JsonUtil::GetString(resp.body, "uploadUrl");
@@ -211,7 +211,7 @@ bool SharePointBackend::CreateFolder(const std::string& root, const std::string&
                        ",\"folder\":{},\"@microsoft.graph.conflictBehavior\":\"replace\"}";
     auto resp = http_.Post(url, tok, body);
     if (!resp.ok()) {
-        err = "createFolder failed";
+        err = "sharepoint createFolder failed (" + resp.Describe() + ")";
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");

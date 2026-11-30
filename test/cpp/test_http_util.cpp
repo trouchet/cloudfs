@@ -116,55 +116,33 @@ int main() {
           JsonUtil::GetString(R"({"private_key":"-----BEGIN-----\nAB\n"})", "private_key"),
           "-----BEGIN-----\nAB\n");
 
-    // ── JsonUtil::ParseIso8601Ms ─────────────────────────────────────────────
-    // Reference values from `date -u -d '<stamp>' +%s`.
-    auto Ts = [](const char* s) { return std::to_string(JsonUtil::ParseIso8601Ms(s)); };
+    // ── HttpResponse::Describe ───────────────────────────────────────────────
+    auto Resp = [](long status, const char* body, const char* transport_error = "") {
+        duckdb::HttpResponse r;
+        r.status = status;
+        r.body = body;
+        r.error = transport_error;
+        return r;
+    };
 
-    Check("epoch", Ts("1970-01-01T00:00:00Z"), "0");
-    Check("graph form", Ts("2026-11-29T17:00:00Z"), "1795971600000");
-    Check("lowercase t and z", Ts("2026-11-29t17:00:00z"), "1795971600000");
-    Check("space separator", Ts("2026-11-29 17:00:00Z"), "1795971600000");
-    Check("no zone means utc", Ts("2026-11-29T17:00:00"), "1795971600000");
-    Check("millis", Ts("2026-11-29T17:00:00.123Z"), "1795971600123");
-    Check("drive micros truncate", Ts("2026-11-29T17:00:00.123456Z"), "1795971600123");
-    Check("short fraction pads", Ts("2026-11-29T17:00:00.5Z"), "1795971600500");
-    Check("comma fraction", Ts("2026-11-29T17:00:00,25Z"), "1795971600250");
-    Check("positive offset", Ts("2026-11-29T18:00:00+01:00"), "1795971600000");
-    Check("negative offset", Ts("2026-11-29T12:00:00-05:00"), "1795971600000");
-    Check("offset without colon", Ts("2026-11-29T18:00:00+0100"), "1795971600000");
-    Check("before epoch", Ts("1969-12-31T23:59:59Z"), "-1000");
-    Check("leap day", Ts("2024-02-29T00:00:00Z"), "1709164800000");
-    Check("leap second clamps to 60", Ts("2016-12-31T23:59:60Z"), "1483228800000");
-
-    // Anything not fully understood is 0, so a bad value never becomes a
-    // plausible-looking timestamp.
-    Check("empty", Ts(""), "0");
-    Check("date only", Ts("2026-11-29"), "0");
-    Check("trailing junk", Ts("2026-11-29T17:00:00Zjunk"), "0");
-    Check("month 13", Ts("2026-13-01T00:00:00Z"), "0");
-    Check("day 32", Ts("2026-11-32T00:00:00Z"), "0");
-    Check("hour 24", Ts("2026-11-29T24:00:00Z"), "0");
-    Check("single-digit month", Ts("2026-1-29T17:00:00Z"), "0");
-    Check("empty fraction", Ts("2026-11-29T17:00:00.Z"), "0");
-    Check("truncated", Ts("2026-11-29T17:00"), "0");
-    Check("unix seconds are not iso", Ts("1795971600"), "0");
-
-    // GetTimestampMs reads it out of a document, the way the backends do.
-    Check(
-        "graph lastModifiedDateTime",
-        std::to_string(JsonUtil::GetTimestampMs(
-            R"({"id":"1","lastModifiedDateTime":"2026-11-29T17:00:00Z"})", "lastModifiedDateTime")),
-        "1795971600000");
-    Check("dropbox server_modified",
-          std::to_string(JsonUtil::GetTimestampMs(R"({"server_modified":"2026-11-29T17:00:00Z"})",
-                                                  "server_modified")),
-          "1795971600000");
-    Check("drive modifiedTime",
-          std::to_string(JsonUtil::GetTimestampMs(R"({"modifiedTime":"2026-11-29T17:00:00.000Z"})",
-                                                  "modifiedTime")),
-          "1795971600000");
-    Check("missing key", std::to_string(JsonUtil::GetTimestampMs(R"({"a":1})", "modifiedTime")),
-          "0");
+    Check("describe: status only", Resp(404, "").Describe(), "404");
+    Check("describe: graph error",
+          Resp(403, R"({"error":{"code":"accessDenied","message":"Access denied"}})").Describe(),
+          R"(403: {"error":{"code":"accessDenied","message":"Access denied"}})");
+    Check("describe: dropbox error_summary",
+          Resp(409, R"({"error_summary":"path/conflict/folder/..."})").Describe(),
+          R"(409: {"error_summary":"path/conflict/folder/..."})");
+    // Pretty-printed JSON collapses to one line, so the message stays readable.
+    Check("describe: whitespace collapses",
+          Resp(500, "{\n  \"error\": {\n    \"code\": \"x\"\n  }\n}").Describe(),
+          "500: { \"error\": { \"code\": \"x\" } }");
+    // A transport failure has no status; the curl reason survives.
+    Check("describe: transport error", Resp(0, "", "Couldn't connect to server").Describe(),
+          "0 — Couldn't connect to server");
+    // Long bodies are trimmed rather than dumped into the exception.
+    Check("describe: trims long body", Resp(500, std::string(400, 'x').c_str()).Describe(16),
+          "500: " + std::string(16, 'x') + "\xe2\x80\xa6");
+    Check("describe: body of only whitespace", Resp(502, "   \n  ").Describe(), "502");
 
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

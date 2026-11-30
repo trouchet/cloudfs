@@ -107,7 +107,7 @@ bool DropboxBackend::RefreshDownloadUrl(const CloudItem& item, const std::string
     req.body = "{\"path\":" + JsonUtil::Quote(item.path) + "}";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "get_temporary_link failed";
+        err = "dropbox get_temporary_link failed (" + resp.Describe() + ")";
         return false;
     }
     out_url = JsonUtil::GetString(resp.body, "link");
@@ -164,7 +164,7 @@ bool DropboxBackend::ListFolderRecursive(const std::string& root, const std::str
     do {
         auto resp = http_.Execute(req);
         if (!resp.ok()) {
-            err = "list_folder recursive failed";
+            err = "dropbox list_folder recursive failed (" + resp.Describe() + ")";
             return false;
         }
         for (auto& j : JsonUtil::GetArray(resp.body, "entries"))
@@ -190,7 +190,7 @@ bool DropboxBackend::CreateUploadSession(const std::string&, const std::string& 
     req.body = "";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "upload_session/start failed";
+        err = "dropbox upload_session/start failed (" + resp.Describe() + ")";
         return false;
     }
     out.upload_url = JsonUtil::GetString(resp.body, "session_id"); // store session_id here
@@ -260,7 +260,7 @@ bool DropboxBackend::CreateFolder(const std::string&, const std::string& parent_
     req.body = "{\"path\":" + JsonUtil::Quote(parent_id + "/" + name) + ",\"autorename\":false}";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "create_folder failed";
+        err = "dropbox create_folder failed (" + resp.Describe() + ")";
         return false;
     }
     out.id = parent_id + "/" + name;

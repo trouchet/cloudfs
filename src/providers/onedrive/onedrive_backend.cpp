@@ -94,7 +94,7 @@ bool OneDriveBackend::ListFolder(const std::string& root, const std::string& fol
                                      : cursor;
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
-        err = "list failed";
+        err = "onedrive list failed (" + resp.Describe() + ")";
         return false;
     }
     for (auto& j : JsonUtil::GetArray(resp.body, "value")) {
@@ -119,7 +119,7 @@ bool OneDriveBackend::CreateUploadSession(const std::string& root, const std::st
     auto resp =
         http_.Post(url, tok, "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}");
     if (!resp.ok()) {
-        err = "createUploadSession failed";
+        err = "onedrive createUploadSession failed (" + resp.Describe() + ")";
         return false;
     }
     out.upload_url = JsonUtil::GetString(resp.body, "uploadUrl");
@@ -159,7 +159,7 @@ bool OneDriveBackend::CreateFolder(const std::string& root, const std::string& p
         "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + parent_id + "/children";
     auto resp = http_.Post(url, tok, "{\"name\":" + JsonUtil::Quote(name) + ",\"folder\":{}}");
     if (!resp.ok()) {
-        err = "createFolder failed";
+        err = "onedrive createFolder failed (" + resp.Describe() + ")";
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");

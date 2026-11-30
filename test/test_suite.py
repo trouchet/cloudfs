@@ -386,7 +386,21 @@ class WriteTest(CloudfsTest):
         self.assertEqual(self.q(f"SELECT sum(n) FROM read_csv('{url}')"), [(5,)])
 
     def test_missing_parent_folder(self):
-        self.assertFails(f"COPY (SELECT 1 AS n) TO '{self.base}/no/such/dir/x.csv'", "parent not found")
+        self.assertFails(
+            f"COPY (SELECT 1 AS n) TO '{self.base}/no/such/dir/x.csv'",
+            "parent folder does not exist",
+            "/no/such/dir",
+        )
+
+    def test_write_failure_is_not_reported_as_a_missing_folder(self):
+        """The parent folder is there; the token is wrong. Say so."""
+        con = connect()
+        try:
+            con.execute("CREATE SECRET wrong (TYPE vfs, TOKEN 'not-the-token')")
+            message = self.assertFails(f"COPY (SELECT 1 AS n) TO '{self.base}/out/denied.csv'", "403", con=con)
+            self.assertNotIn("does not exist", message)
+        finally:
+            con.close()
 
 
 class UploadLimitTest(unittest.TestCase):
