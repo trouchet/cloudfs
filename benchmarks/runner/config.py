@@ -2,8 +2,10 @@
 
 A *profile* says how many iterations to run (``warmup`` discarded, ``samples``
 measured).  A *scenario* says under which conditions (``concurrency``,
-``threads``, ``cache_state``) and with which workload parameters
-(``[scenarios.<name>.params]``, passed to the workload as they are).  A run
+``threads``, ``cache_state``), through which ``topology`` (``none``,
+``vfs-local`` or ``vfs-remote``, see ``scenarios.py``), on which ``dataset``
+and with which workload parameters (``[scenarios.<name>.params]``, passed to
+the workload as they are).  A run
 selects one of each; ``[defaults]`` names the ones used when the command line
 does not.  See ``default.toml`` next to this module.
 
@@ -22,7 +24,19 @@ CACHE_STATES = ("cold", "warm")
 _TOP_LEVEL = {"defaults", "profiles", "scenarios"}
 _DEFAULTS_KEYS = {"scenario", "profile"}
 _PROFILE_KEYS = {"warmup", "samples"}
-_SCENARIO_KEYS = {"concurrency", "threads", "cache_state", "params"}
+_SCENARIO_KEYS = {
+    "concurrency",
+    "threads",
+    "cache_state",
+    "params",
+    "topology",
+    "dataset",
+    "endpoint",
+    "token_env",
+    "rtt_pings",
+}
+TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
+DEFAULT_TOKEN_ENV = "CLOUDFS_VFS_TOKEN"
 
 
 class ConfigError(Exception):
@@ -46,6 +60,11 @@ class RunConfig:
     cache_state: str
     params: dict
     source: str
+    topology: str = "none"
+    dataset: str = None
+    endpoint: str = None
+    token_env: str = DEFAULT_TOKEN_ENV
+    rtt_pings: int = 10
 
 
 def _table(value, key):
@@ -114,6 +133,19 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         if cache_state not in CACHE_STATES:
             raise ConfigError(f"{prefix}.cache_state", f"must be one of {', '.join(CACHE_STATES)}, got {cache_state!r}")
         _table(table.get("params", {}), f"{prefix}.params")
+        topology = table.get("topology", "none")
+        if topology not in TOPOLOGIES:
+            raise ConfigError(f"{prefix}.topology", f"must be one of {', '.join(TOPOLOGIES)}, got {topology!r}")
+        for key in ("dataset", "endpoint", "token_env"):
+            if key in table and not (isinstance(table[key], str) and table[key]):
+                raise ConfigError(f"{prefix}.{key}", f"must be a non-empty string, got {table[key]!r}")
+        endpoint = table.get("endpoint")
+        if topology == "vfs-remote":
+            if endpoint is not None and not endpoint.startswith(("http://", "https://")):
+                raise ConfigError(f"{prefix}.endpoint", f"must start with http:// or https://, got {endpoint!r}")
+        elif endpoint is not None:
+            raise ConfigError(f"{prefix}.endpoint", f"only applies to topology 'vfs-remote', not {topology!r}")
+        _int(table, "rtt_pings", prefix, 1, default=10)
 
     profile, p = _select(data, "profiles", profile, "profile")
     scenario, s = _select(data, "scenarios", scenario, "scenario")
@@ -127,6 +159,11 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         cache_state=s.get("cache_state", "cold"),
         params=dict(s.get("params", {})),
         source=source,
+        topology=s.get("topology", "none"),
+        dataset=s.get("dataset"),
+        endpoint=s.get("endpoint"),
+        token_env=s.get("token_env", DEFAULT_TOKEN_ENV),
+        rtt_pings=s.get("rtt_pings", 10),
     )
 
 
