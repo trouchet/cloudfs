@@ -24,9 +24,11 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net"
@@ -81,7 +83,8 @@ type ListResponse struct {
 // ─── Upload sessions ──────────────────────────────────────────────────────────
 type UploadSession struct {
 	ID           string
-	Path         string
+	Path         string // file being written (a link's target, if p is a link)
+	Requested    string // path the client asked for
 	CreatedAt    time.Time
 	File         *os.File
 	BytesWritten int64
@@ -171,6 +174,106 @@ func targetPath(p string) (string, error) {
 	return abs, nil
 }
 
+// ─── Symbolic links ───────────────────────────────────────────────────────────
+//
+// safePath only confines a path lexically; the filesystem may still lead out
+// of the root through a symbolic link (#97).  The policy: a link is followed
+// only when its target, with every link resolved, is inside the root.  Links
+// that lead outside answer 403, are left out of listings, and are never
+// written through.  Stat, read and list all report the target, so the size a
+// client is told matches the bytes it can read.
+
+var errOutsideRoot = errors.New("symbolic link leads outside the root")
+
+// insideRoot reports whether the fully resolved path p is root or below it.
+func insideRoot(root, p string) bool {
+	if root == string(filepath.Separator) {
+		return true
+	}
+	return p == root || strings.HasPrefix(p, root+string(filepath.Separator))
+}
+
+// realRoot is the root with every symbolic link resolved, so that a root
+// that is itself reached through a link (/data -> /mnt/data) still matches.
+func realRoot() (string, error) {
+	return filepath.EvalSymlinks(filepath.Clean(*flagRoot))
+}
+
+// resolveExisting follows every symbolic link in abs, which must exist, and
+// returns the real path, or the HTTP status and error to answer with.
+func resolveExisting(abs string) (string, int, error) {
+	real, err := filepath.EvalSymlinks(abs)
+	if os.IsNotExist(err) {
+		return "", http.StatusNotFound, errors.New("not found")
+	}
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	root, err := realRoot()
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	if !insideRoot(root, real) {
+		return "", http.StatusForbidden, errOutsideRoot
+	}
+	return real, http.StatusOK, nil
+}
+
+// resolveTarget checks a path that is about to be created, replaced or
+// removed: its deepest existing ancestor must resolve inside the root, or
+// the operation would land outside it.  With followFinal (the operation
+// writes through the path, like os.Create), a link at the path itself must
+// resolve inside the root too, and the resolved path is returned.  Without
+// it (rename and remove act on the link itself), abs is returned unchanged.
+func resolveTarget(abs string, followFinal bool) (string, int, error) {
+	dir := filepath.Dir(abs)
+	for {
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if _, status, err := resolveExisting(dir); err != nil {
+		return "", status, err
+	}
+	if !followFinal {
+		return abs, http.StatusOK, nil
+	}
+	fi, err := os.Lstat(abs)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return abs, http.StatusOK, nil
+	}
+	real, status, err := resolveExisting(abs)
+	if status == http.StatusNotFound {
+		// A dangling link: creating the file would create its target,
+		// wherever that is.
+		return "", http.StatusForbidden, errors.New("cannot write through a dangling symbolic link")
+	}
+	return real, status, err
+}
+
+// followEntry describes a directory entry for a listing.  A symbolic link is
+// described by its target; links that lead outside the root, or nowhere, are
+// left out (ok = false).
+func followEntry(abs string, info os.FileInfo) (os.FileInfo, bool) {
+	if info.Mode()&os.ModeSymlink == 0 {
+		return info, true
+	}
+	real, _, err := resolveExisting(abs)
+	if err != nil {
+		return nil, false
+	}
+	target, err := os.Stat(real)
+	if err != nil {
+		return nil, false
+	}
+	return target, true
+}
+
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 // GET /v1/ping
@@ -190,7 +293,12 @@ func handleStat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, err := os.Lstat(p)
+	real, status, err := resolveExisting(p)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	info, err := os.Stat(real)
 	if os.IsNotExist(err) {
 		http.Error(w, "not found", 404)
 		return
@@ -206,7 +314,7 @@ func handleStat(w http.ResponseWriter, r *http.Request) {
 	}
 	item := Item{
 		Path:    relPath,
-		Name:    info.Name(),
+		Name:    filepath.Base(p),
 		Size:    info.Size(),
 		IsDir:   info.IsDir(),
 		MtimeMs: info.ModTime().UnixMilli(),
@@ -224,7 +332,12 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f, err := os.Open(p)
+	real, status, err := resolveExisting(p)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	f, err := os.Open(real)
 	if os.IsNotExist(err) {
 		http.Error(w, "not found", 404)
 		return
@@ -250,6 +363,28 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
+// listError reports an entry a listing could not read, by the path the client
+// knows it under (never the absolute path on the host).
+type listError struct {
+	path string
+	err  error
+}
+
+func (e *listError) Error() string {
+	rel := strings.TrimPrefix(e.path, filepath.Clean(*flagRoot))
+	if !strings.HasPrefix(rel, "/") {
+		rel = "/" + rel
+	}
+	cause := e.err
+	var pe *fs.PathError
+	if errors.As(cause, &pe) {
+		cause = pe.Err // drop the absolute path PathError carries
+	}
+	return fmt.Sprintf("cannot list %s: %v", filepath.ToSlash(rel), cause)
+}
+
+func (e *listError) Unwrap() error { return e.err }
+
 // listEntry is one directory entry found by handleList.
 type listEntry struct {
 	abs  string
@@ -270,22 +405,39 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	recursive := r.URL.Query().Get("recursive") == "true"
 
+	// The folder itself may be, or sit below, a link: list its target, but
+	// report paths under the name the client asked for.
+	real, status, err := resolveExisting(p)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+
 	var entries []listEntry
 	if recursive {
 		// WalkDir visits in lexical order and does not follow symlinks, so
 		// the order is stable across pages and link cycles cannot loop.
-		err = filepath.WalkDir(p, func(abs string, d os.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(real, func(walked string, d os.DirEntry, walkErr error) error {
+			abs := p + strings.TrimPrefix(walked, real)
 			if walkErr != nil {
-				if abs == p {
-					return walkErr
-				}
-				return nil // unreadable subtree: skip it, keep the rest
+				// Skipping an unreadable folder would return a partial
+				// listing as if it were complete (#106): fail instead.
+				return &listError{path: abs, err: walkErr}
 			}
-			if abs == p {
+			if walked == real {
 				return nil
 			}
 			info, infoErr := d.Info()
+			if errors.Is(infoErr, fs.ErrNotExist) {
+				return nil // removed while the listing ran
+			}
 			if infoErr != nil {
+				return &listError{path: abs, err: infoErr}
+			}
+			// A link to a directory is reported as a directory but not
+			// descended into, so link cycles cannot loop.
+			info, ok := followEntry(walked, info)
+			if !ok {
 				return nil
 			}
 			entries = append(entries, listEntry{abs: abs, name: d.Name(), info: info})
@@ -293,21 +445,37 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 		})
 	} else {
 		var dirEntries []os.DirEntry
-		dirEntries, err = os.ReadDir(p)
+		dirEntries, err = os.ReadDir(real)
+		if err != nil {
+			err = &listError{path: p, err: err}
+		}
 		for _, e := range dirEntries {
+			abs := filepath.Join(p, e.Name())
 			info, infoErr := e.Info()
+			if errors.Is(infoErr, fs.ErrNotExist) {
+				continue // removed while the listing ran
+			}
 			if infoErr != nil {
+				err = &listError{path: abs, err: infoErr}
+				break
+			}
+			info, ok := followEntry(filepath.Join(real, e.Name()), info)
+			if !ok {
 				continue
 			}
-			entries = append(entries, listEntry{abs: filepath.Join(p, e.Name()), name: e.Name(), info: info})
+			entries = append(entries, listEntry{abs: abs, name: e.Name(), info: info})
 		}
 	}
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		http.Error(w, "not found", 404)
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		status := http.StatusInternalServerError
+		if errors.Is(err, fs.ErrPermission) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
@@ -373,6 +541,11 @@ func handleMkdir(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	p, status, err := resolveTarget(p, true)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
 	if err := os.MkdirAll(p, 0755); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -389,6 +562,11 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 	p, err := targetPath(r.URL.Query().Get("path"))
 	if err != nil {
 		http.Error(w, err.Error(), 400)
+		return
+	}
+	// RemoveAll removes a link at p itself, never its target.
+	if _, status, err := resolveTarget(p, false); err != nil {
+		http.Error(w, err.Error(), status)
 		return
 	}
 	if err := os.RemoveAll(p); err != nil {
@@ -430,6 +608,14 @@ func handleMove(w http.ResponseWriter, r *http.Request) {
 	if from == root || to == root {
 		http.Error(w, "cannot move the root", 400)
 		return
+	}
+	// Rename acts on links themselves, so only the folders on the way must
+	// stay inside the root.
+	for _, q := range []string{from, to} {
+		if _, status, err := resolveTarget(q, false); err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
 	}
 	if _, err := os.Lstat(from); os.IsNotExist(err) {
 		http.Error(w, "not found", 404)
@@ -473,9 +659,16 @@ func handleUploadStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	// os.Create writes through a link at p, so the file actually written is
+	// the link's target.  The client still knows it by p.
+	dest, status, err := resolveTarget(p, true)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
 
-	os.MkdirAll(filepath.Dir(p), 0755)
-	f, err := os.Create(p)
+	os.MkdirAll(filepath.Dir(dest), 0755)
+	f, err := os.Create(dest)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -484,7 +677,7 @@ func handleUploadStart(w http.ResponseWriter, r *http.Request) {
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
 
 	uploadMu.Lock()
-	uploadSessions[id] = &UploadSession{ID: id, Path: p, CreatedAt: time.Now(), File: f, BytesWritten: 0}
+	uploadSessions[id] = &UploadSession{ID: id, Path: dest, Requested: p, CreatedAt: time.Now(), File: f, BytesWritten: 0}
 	uploadMu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -565,11 +758,11 @@ func handleUploadFinish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	info, _ := os.Stat(sess.Path)
-	rel := strings.TrimPrefix(sess.Path, filepath.Clean(*flagRoot))
+	rel := strings.TrimPrefix(sess.Requested, filepath.Clean(*flagRoot))
 	if !strings.HasPrefix(rel, "/") {
 		rel = "/" + rel
 	}
-	item := Item{Path: rel, Name: filepath.Base(sess.Path), Size: info.Size()}
+	item := Item{Path: rel, Name: filepath.Base(sess.Requested), Size: info.Size()}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(201)
 	json.NewEncoder(w).Encode(item)

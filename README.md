@@ -164,6 +164,21 @@ SELECT cloudfs_clear_cache();       -- drop all cached metadata
 SELECT cloudfs_clear_cache('spfs'); -- drop cached metadata for one scheme
 ```
 
+### What Is Cached
+
+CloudFS caches metadata only, never file contents:
+
+| Entry                                    | Lifetime | Used by                                  |
+| ---------------------------------------- | -------- | ---------------------------------------- |
+| path → item (size, id, modified time)    | 15 min   | existence checks, `stat`, folder lookups |
+| pre-authenticated download URL           | 50 min   | reads on providers that issue them       |
+| site, drive or server → internal root ID | 24 h     | every request                            |
+
+Opening a file for reading always asks the server for its current size, so a
+file rewritten by another process is read in full by the next query. Existence
+checks and listings can lag behind an outside change for up to 15 minutes;
+`cloudfs_clear_cache()` drops everything immediately.
+
 ## ⚠️ Known Limitations
 
 - **Google service accounts can only write into shared drives.** They can read
@@ -209,7 +224,8 @@ cloudfs/
 - **ICloudAuthProvider**: authentication abstraction (OAuth2, token, key-based)
 - **CloudCache**: TTL cache for path → item (15 min), download URLs (50 min) and
   root IDs (24 h)
-- **CloudHttpClient**: libcurl wrapper with retry and exponential backoff
+- **CloudHttpClient**: libcurl wrapper that retries 429 and 5xx responses with
+  exponential backoff, honours `Retry-After`, and gives up after 2 minutes
 
 See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 
@@ -316,6 +332,17 @@ scope both the root and the listen address:
 | `--root`      | `/`       | Exporting `/` requires `--allow-root-export`                       |
 | `--tls`       | off       | With `--cert` and `--key`. Plain HTTP sends the token in the clear |
 | `--read-only` | off       | Rejects every write operation                                      |
+
+Symbolic links inside the root are followed only when their target, with every
+link resolved, is still inside the root. Such a link is served as its target:
+`stat`, `ls` and reads report the target's size and type, and writing to the
+link writes its target. A link that leads outside the root, or to nothing,
+answers `403` (or `404` when dangling), is left out of listings and is never
+written through. Deleting or moving a link acts on the link itself. Links to
+folders are listed as folders but not descended into by recursive listings, so
+link cycles cannot loop. This is a path check, not a sandbox: anything that can
+change the tree while the agent runs can still race it, so run the agent as a
+user that cannot read what it must not serve.
 
 ## 🤝 Contributing
 

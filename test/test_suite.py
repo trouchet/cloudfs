@@ -46,7 +46,10 @@ def find_extension():
     ]
     for path in candidates:
         if path and os.path.exists(path):
-            return path
+            # Absolute: tests that run a query in a child process start it in
+            # another directory, where a relative CLOUDFS_EXTENSION (as CI
+            # sets it) would not load.
+            return os.path.abspath(path)
     sys.exit("cloudfs.duckdb_extension not found: run `make release` or set CLOUDFS_EXTENSION")
 
 
@@ -425,6 +428,37 @@ class UploadLimitTest(unittest.TestCase):
             agent.stop()
 
 
+class ExternalChangeTest(CloudfsTest):
+    """A file rewritten on the server between two queries of one session (#105)."""
+
+    def rewrite(self, rel, content):
+        write_file(self.root, rel, content)
+
+    def total(self, rel):
+        return self.q(f"SELECT sum(x) FROM read_csv('{self.base}/{rel}')")[0][0]
+
+    def test_file_that_grows_is_read_in_full(self):
+        self.rewrite("grow.csv", "x\n1\n")
+        self.assertEqual(self.total("grow.csv"), 1)
+        self.rewrite("grow.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("grow.csv"), 55)
+
+    def test_file_that_shrinks_is_read_in_full(self):
+        self.rewrite("shrink.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("shrink.csv"), 55)
+        self.rewrite("shrink.csv", "x\n7\n")
+        self.assertEqual(self.total("shrink.csv"), 7)
+
+    def test_replaced_parquet_is_read_in_full(self):
+        path = os.path.join(self.root, "p.parquet")
+        local = duckdb.connect()
+        local.execute(f"COPY (SELECT i AS x FROM range(3) t(i)) TO '{path}' (FORMAT parquet)")
+        self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(3,)])
+        local.execute(f"COPY (SELECT i AS x FROM range(1000) t(i)) TO '{path}' (FORMAT parquet)")
+        local.close()
+        self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
+
+
 class ErrorsTest(CloudfsTest):
     @classmethod
     def populate(cls, root):
@@ -489,6 +523,78 @@ class RootProtectionTest(CloudfsTest):
                 conn.close()
                 self.assertEqual(status, 400)
                 self.assertRootIntact()
+
+
+class SymlinkTest(CloudfsTest):
+    """Links inside the export root never lead out of it (#97)."""
+
+    @classmethod
+    def populate(cls, root):
+        cls.outside = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(cls.outside, "secret.txt", "top secret")
+        write_file(root, "real.txt", "hello world")
+        os.symlink(os.path.join(root, "real.txt"), os.path.join(root, "link_in"))
+        os.symlink(os.path.join(cls.outside, "secret.txt"), os.path.join(root, "link_out"))
+        os.symlink(cls.outside, os.path.join(root, "dirlink_out"))
+
+    def assertOutsideIntact(self):
+        self.assertEqual(os.listdir(self.outside), ["secret.txt"])
+        with open(os.path.join(self.outside, "secret.txt")) as f:
+            self.assertEqual(f.read(), "top secret")
+
+    def test_links_to_outside_cannot_be_read(self):
+        for rel in ("link_out", "dirlink_out/secret.txt"):
+            with self.subTest(rel=rel):
+                message = self.assertFails(f"SELECT content FROM read_text('{self.base}/{rel}')", "403")
+                self.assertNotIn("top secret", message)
+                self.assertFails(f"SELECT * FROM stat('{self.base}/{rel}')", "403")
+
+    def test_link_inside_reports_the_size_it_serves(self):
+        content = self.q(f"SELECT content FROM read_text('{self.base}/link_in')")[0][0]
+        self.assertEqual(content, "hello world")
+        size = self.q(f"SELECT size FROM stat('{self.base}/link_in')")[0][0]
+        self.assertEqual(size, len(content))
+
+    def test_listings_leave_out_links_to_outside(self):
+        names = {row[0] for row in self.q(f"SELECT name FROM ls('{self.base}/')")}
+        self.assertIn("link_in", names)
+        self.assertNotIn("link_out", names)
+        self.assertNotIn("dirlink_out", names)
+
+    def test_writes_through_a_link_to_outside_fail(self):
+        self.assertFails(f"COPY (SELECT 1 AS x) TO '{self.base}/dirlink_out/planted.csv' (FORMAT CSV)", "403")
+        self.assertFails(f"COPY (SELECT 1 AS x) TO '{self.base}/link_out' (FORMAT CSV)", "403")
+        self.assertOutsideIntact()
+
+
+@unittest.skipIf(os.geteuid() == 0, "root reads folders regardless of their permissions")
+class UnreadableFolderTest(CloudfsTest):
+    """A folder the agent cannot read fails the listing instead of being skipped (#106)."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "partial/ok/a.csv", "n\n1\n")
+        write_file(root, "partial/secret/b.csv", "n\n2\n")
+        cls.secret = os.path.join(root, "partial", "secret")
+        os.chmod(cls.secret, 0)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.chmod(cls.secret, 0o755)
+        super().tearDownClass()
+
+    def test_recursive_glob_fails_and_names_the_folder(self):
+        message = self.assertFails(f"SELECT * FROM glob('{self.base}/partial/**/*.csv')", "403")
+        self.assertIn("/partial/secret", message)
+        self.assertNotIn(self.root, message)
+
+    def test_recursive_ls_fails_like_glob(self):
+        message = self.assertFails(f"SELECT * FROM ls('{self.base}/partial/', recursive := true)", "403")
+        self.assertIn("/partial/secret", message)
+
+    def test_readable_folders_still_list(self):
+        rows = self.q(f"SELECT count(*) FROM glob('{self.base}/partial/ok/*.csv')")
+        self.assertEqual(rows, [(1,)])
 
 
 class SecretLifecycleTest(unittest.TestCase):
@@ -694,7 +800,6 @@ class ExternalChangeTest(CloudfsTest):
     def populate(cls, root):
         write_file(root, "data/grow.csv", "n\n1\n")
 
-    @unittest.expectedFailure  # #105: the cached size is used for 15 minutes, so the new rows are cut off
     def test_grown_file_is_read_in_full(self):
         url = f"{self.base}/data/grow.csv"
         self.assertEqual(self.q(f"SELECT sum(n) FROM read_csv('{url}')"), [(1,)])
@@ -802,8 +907,13 @@ class AgentFailureTest(unittest.TestCase):
             listener.bind(("127.0.0.1", 0))
             listener.listen(8)
             port = listener.getsockname()[1]
-            finished, _, _ = self.run_query(f"SELECT * FROM read_csv('vfs://127.0.0.1:{port}/a.csv')", timeout=30)
+            url = f"vfs://127.0.0.1:{port}/a.csv"
+            finished, code, out = self.run_query(f"SELECT * FROM read_csv('{url}')", timeout=30)
         self.assertTrue(finished, "the query was still waiting after 30 s")
+        # It must fail because of the agent, not before reaching it (a child
+        # that cannot load the extension also finishes quickly).
+        self.assertNotEqual(code, 0)
+        self.assertIn(url, out)
 
 
 if __name__ == "__main__":
