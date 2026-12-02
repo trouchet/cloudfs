@@ -62,8 +62,12 @@ Each run writes `results/<run-id>/`:
   counts, start and end times, and `status`.
 
 - `samples.jsonl`: one line per measured iteration, with its duration in
-  nanoseconds, its integrity check and the workload's metrics. Warm-up
-  iterations are not written.
+  nanoseconds, its integrity check and the workload's metrics, plus the resource
+  metrics below. Warm-up iterations are not written.
+
+- `resources.json`: how resources were sampled (interval, number of readings,
+  mean cost of a reading, watched PIDs and temporary directory), what could not
+  be read and why, and the agent's exit status.
 
 - `environment.json`: where the run ran (RFC §7.1): topology, OS, kernel,
   architecture, CPU, memory, the data directory and its filesystem, the network
@@ -79,6 +83,25 @@ the run is interrupted or the workload raises. Exit status: 0 valid, 1 invalid,
 2 configuration or usage error, 130 interrupted. Anything that aggregates
 results must read runs through `benchmarks.runner.results.load_for_aggregation`,
 which refuses every run that is not `valid` and complete.
+
+### Resources
+
+During every measured iteration a background thread reads `/proc/<pid>/` of the
+client (the runner's Python and DuckDB process) and, for `vfs-local`, of the
+agent, every `resource_interval_ms` (scenario key, default 50). Each sample
+gets, per process, `resources.<client|agent>.rss_peak_bytes`, `rss_hwm_bytes`,
+`cpu_user_s`, `cpu_system_s`, `io_read_bytes`, `io_write_bytes`, `open_fds_peak`
+and `tcp_connections_peak`, plus `resources.temp_dir_peak_bytes`, the peak size
+of `ctx.temp_dir` (the scenario's `temp_dir`, or a folder of the run's working
+directory). CPU and I/O cover the iteration only; peaks are the highest values
+read during it. Being numeric metrics, they are aggregated like any other.
+
+Where a value cannot be read (no `/proc` outside Linux, an agent on another
+host), it is left out and `resources.json` says why; the run does not fail. One
+reading of a process costs about 1.2 ms on WSL2, almost all of it the TCP
+tables, which are read only for processes that hold sockets; that is about 5% of
+one core at 50 ms. `resources.json` records the cost measured in each run. The
+`resources.` metric prefix is reserved.
 
 ### Topologies
 

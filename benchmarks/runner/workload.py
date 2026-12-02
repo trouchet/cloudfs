@@ -46,6 +46,10 @@ class Context:
     endpoint: object = None
     # The scenario's dataset directory (validated against its manifest), or None.
     dataset: str = None
+    # Where the workload should put temporary files (e.g. DuckDB's
+    # temp_directory): its peak size is sampled.  The scenario's temp_dir, or a
+    # folder of workdir.
+    temp_dir: str = None
 
 
 class Workload:
