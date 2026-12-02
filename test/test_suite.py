@@ -22,14 +22,20 @@ Environment:
                         (default: built from agent/ into a temporary directory)
 """
 
+import hashlib
+import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import duckdb
 
@@ -454,6 +460,158 @@ class ExternalChangeTest(CloudfsTest):
         local.execute(f"COPY (SELECT i AS x FROM range(1000) t(i)) TO '{path}' (FORMAT parquet)")
         local.close()
         self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
+
+
+class MockAgent:
+    """A stand-in for cloudfs-agent that misbehaves on /v1/read in a scripted way.
+
+    /v1/stat reports `size` (default: the length of `data`); /v1/read answers
+    according to `mode`:
+      honest      206 with the requested bytes, like the real agent
+      chunked     206 with at most 1000 of the requested bytes (allowed by HTTP)
+      half        206 with half of the requested bytes, every time
+      empty       206 with no body
+      wrong-start 206 whose Content-Range starts 10 bytes after the request
+      416 / 404   that status
+    In every mode the requested range is clipped to `data`, and a range that
+    starts past its end gets 416, as from a file that shrank after its stat.
+    """
+
+    def __init__(self, data, mode, size=None):
+        self.data = data
+        self.mode = mode
+        self.size = len(data) if size is None else size
+        self.reads = 0
+        agent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body=b"", headers=()):
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                if url.path == "/v1/stat":
+                    path = parse_qs(url.query)["path"][0]
+                    item = {"path": path, "name": path.rsplit("/", 1)[-1], "size": agent.size, "is_dir": False}
+                    return self.reply(200, json.dumps(item).encode())
+                if url.path != "/v1/read":
+                    return self.reply(404)
+                agent.reads += 1
+                if agent.mode in ("416", "404"):
+                    return self.reply(int(agent.mode))
+                m = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                start, end = int(m.group(1)), min(int(m.group(2)), len(agent.data) - 1)
+                if start >= len(agent.data):
+                    return self.reply(416, headers=[("Content-Range", f"bytes */{len(agent.data)}")])
+                if agent.mode == "empty":
+                    return self.reply(206)
+                if agent.mode == "chunked":
+                    end = min(end, start + 999)
+                if agent.mode == "half":
+                    end = start + (end - start + 1) // 2 - 1
+                shown = start + 10 if agent.mode == "wrong-start" else start
+                body = agent.data[shown : end + 1]
+                if not body:  # no valid Content-Range for zero bytes
+                    return self.reply(206)
+                content_range = f"bytes {shown}-{shown + len(body) - 1}/{len(agent.data)}"
+                return self.reply(206, body, [("Content-Range", content_range)])
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"vfs://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ShortReadTest(unittest.TestCase):
+    """A read that gets fewer bytes than asked for is an error, never data (#58)."""
+
+    DATA = ("a,b\n" + "".join(f"{i},{i % 7}\n" for i in range(2000))).encode()
+    CSV = "read_csv('{url}', header=true, columns={{'a': 'BIGINT', 'b': 'BIGINT'}})"
+
+    def setUp(self):
+        self.agents = []
+
+    def tearDown(self):
+        for agent in self.agents:
+            agent.stop()
+
+    def agent(self, mode, size=None):
+        agent = MockAgent(self.DATA, mode, size)
+        self.agents.append(agent)
+        return agent
+
+    def run_query(self, sql, timeout=30):
+        """Runs `sql` in a child process, so a read that never ends fails the test instead of hanging it.
+
+        Returns {"rows": repr of the rows} or {"error": message}.
+        """
+        code = (
+            "import duckdb, json, sys\n"
+            "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+            f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+            "con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN 't')\")\n"
+            "try:\n"
+            "    print(json.dumps({'rows': repr(con.execute(sys.argv[1]).fetchall())}))\n"
+            "except duckdb.Error as e:\n"
+            "    print(json.dumps({'error': str(e)}))\n"
+        )
+        try:
+            proc = subprocess.run([sys.executable, "-c", code, sql], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.fail(f"query still running after {timeout} s: {sql}")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        return json.loads(proc.stdout)
+
+    def assertReadFails(self, agent, *fragments):
+        for query in ("SELECT md5(content) FROM read_text('{url}')", "SELECT sum(a) FROM " + self.CSV):
+            with self.subTest(query=query):
+                result = self.run_query(query.format(url=f"{agent.base}/f.csv"))
+                self.assertNotIn("rows", result, "a short read returned data")
+                for fragment in fragments:
+                    self.assertIn(fragment, result["error"])
+
+    def test_partial_responses_are_completed(self):
+        agent = self.agent("chunked")
+        url = f"{agent.base}/f.csv"
+        self.assertEqual(
+            self.run_query(f"SELECT sum(a), sum(b) FROM {self.CSV.format(url=url)}")["rows"], "[(1999000, 5995)]"
+        )
+        rows = self.run_query(f"SELECT md5(content) FROM read_text('{url}')")["rows"]
+        self.assertEqual(rows, repr([(hashlib.md5(self.DATA).hexdigest(),)]))
+
+    def test_half_response_is_an_error(self):
+        self.assertReadFails(self.agent("half"), "/f.csv", "changed while being read")
+
+    def test_empty_response_fails_fast(self):
+        agent = self.agent("empty")
+        self.assertReadFails(agent, "returned 0 of", "changed while being read")
+        self.assertLess(agent.reads, 20)
+
+    def test_file_shorter_than_its_stat(self):
+        agent = self.agent("honest", size=len(self.DATA) + 500)
+        self.assertReadFails(agent, "/f.csv", "changed while being read")
+        self.assertLess(agent.reads, 20)
+
+    def test_content_range_must_match_the_request(self):
+        self.assertReadFails(self.agent("wrong-start"), "/f.csv", "Content-Range")
+
+    def test_416_means_the_file_changed(self):
+        self.assertReadFails(self.agent("416"), "/f.csv", "changed while being read", "416")
+
+    def test_404_means_the_file_was_removed(self):
+        self.assertReadFails(self.agent("404"), "/f.csv", "was removed while being read", "404")
 
 
 class ErrorsTest(CloudfsTest):

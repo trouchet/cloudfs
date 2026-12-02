@@ -271,46 +271,87 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
 }
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
+// What a failed range read of an open file means for the user.  The file was
+// there, with the size the handle holds, when it was opened: a 416 (no bytes
+// at that offset) or a 404 now means it changed or went away since.
+static std::string DescribeReadError(const CloudFileHandle& h, int64_t off,
+                                     const std::string& err) {
+    const std::string file = "cloudfs read: '" + h.path + "' ";
+    if (err.find("HTTP 416") != std::string::npos)
+        return file + "changed while being read: the server has no bytes at offset " +
+               std::to_string(off) + " of a file that was " + std::to_string(h.file_size) +
+               " bytes when opened (" + err + ")";
+    if (err.find("HTTP 404") != std::string::npos)
+        return file + "was removed while being read (" + err + ")";
+    return "cloudfs read: '" + h.path + "': " + err;
+}
+
 void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc) {
     auto& h = dynamic_cast<CloudFileHandle&>(handle);
+    const int64_t off = (int64_t)loc;
+    // DuckDB expects exactly nr bytes.  The file has file_size bytes (asked
+    // of the server when it was opened), so a request past its end can never
+    // be met.
+    if (nr <= 0) {
+        h.position = off;
+        return;
+    }
+    if (off < 0 || nr > h.file_size - off)
+        Throw("cloudfs read: '" + h.path + "': cannot read " + std::to_string(nr) +
+              " bytes at offset " + std::to_string(off) + " of a " + std::to_string(h.file_size) +
+              "-byte file");
+
     std::string err, tok;
     Throw(!GetToken(h.path, tok, err) ? "cloudfs read: " + err : "");
 
-    auto try_read = [&]() -> int64_t {
+    auto try_read = [&](int64_t at, int64_t len, char* out) -> int64_t {
         if (!h.item.download_url.empty())
             // Pre-authenticated URL: the credential is in the URL itself, and it
             // points at a CDN host rather than the provider's API. Sending the
             // bearer token would hand it to that host — and, because the HTTP
             // client follows redirects, to every host in the chain. The backends
             // that produce these URLs already read them with an empty token.
-            return http_.ReadRange(h.item.download_url, "", (int64_t)loc, nr,
-                                   static_cast<char*>(buf), err);
-        return h.backend.ReadRange(h.item, h.root_id, tok, (int64_t)loc, nr,
-                                   static_cast<char*>(buf), err);
+            return http_.ReadRange(h.item.download_url, "", at, len, out, err);
+        return h.backend.ReadRange(h.item, h.root_id, tok, at, len, out, err);
     };
 
-    int64_t n = try_read();
-    if (n < 0) {
-        // Evict stale URL and retry once
-        cache_.PutDownloadUrl(h.backend.Scheme(), h.item.id, "");
-        h.item.download_url.clear();
-        if (GetToken(h.path, tok, err))
-            EnsureDownloadUrl(h.backend, h.root_id, h.item, tok, err);
-        n = try_read();
-        if (n < 0)
-            Throw("cloudfs read: " + err);
+    // A server may answer a range with fewer bytes than asked for (HTTP allows
+    // it; SFTP stops at end of file): ask again for the rest.  A response
+    // with no bytes means the file is shorter than when it was opened.
+    char* out = static_cast<char*>(buf);
+    int64_t got = 0;
+    while (got < nr) {
+        int64_t n = try_read(off + got, nr - got, out + got);
+        if (n < 0) {
+            // Evict stale URL and retry once
+            cache_.PutDownloadUrl(h.backend.Scheme(), h.item.id, "");
+            h.item.download_url.clear();
+            if (GetToken(h.path, tok, err))
+                EnsureDownloadUrl(h.backend, h.root_id, h.item, tok, err);
+            n = try_read(off + got, nr - got, out + got);
+            if (n < 0)
+                Throw(DescribeReadError(h, off + got, err));
+        }
+        if (n == 0)
+            break;
+        got += std::min(n, nr - got);
     }
-    h.position = (int64_t)loc + n;
+    if (got < nr)
+        Throw("cloudfs read: '" + h.path + "' returned " + std::to_string(got) + " of " +
+              std::to_string(nr) + " bytes at offset " + std::to_string(off) + " (file size " +
+              std::to_string(h.file_size) + "); the file changed while being read");
+    h.position = off + nr;
 }
 
 int64_t CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr) {
     auto& h = dynamic_cast<CloudFileHandle&>(handle);
-    int64_t rem = h.file_size - h.position;
+    const int64_t start = h.position;
+    int64_t rem = h.file_size - start;
     if (rem <= 0)
-        return 0;
-    int64_t to_read = std::min(nr, rem);
-    Read(handle, buf, to_read, (idx_t)h.position);
-    return to_read;
+        return 0; // end of file: DuckDB stops reading on 0
+    // Reads exactly this many bytes or throws, and moves position past them.
+    Read(handle, buf, std::min(nr, rem), (idx_t)start);
+    return h.position - start;
 }
 
 // ─── Write ────────────────────────────────────────────────────────────────────

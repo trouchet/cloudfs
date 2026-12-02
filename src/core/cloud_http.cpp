@@ -207,6 +207,26 @@ int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::t
     return std::max<int64_t>(0, at_s * 1000 - now_ms);
 }
 
+int64_t ParseContentRangeStart(const std::string& value) {
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string::npos || value.size() - first < 6)
+        return -1;
+    std::string unit = value.substr(first, 6);
+    std::transform(unit.begin(), unit.end(), unit.begin(), ::tolower);
+    if (unit != "bytes ")
+        return -1;
+    const auto dash = value.find('-', first + 6);
+    const auto slash = value.find('/', first + 6);
+    if (dash == std::string::npos || slash == std::string::npos || slash < dash)
+        return -1;
+    const std::string start = value.substr(first + 6, dash - first - 6);
+    const std::string last = value.substr(dash + 1, slash - dash - 1);
+    if (!AllDigits(start) || !AllDigits(last) || start.size() > 18 || last.size() > 18)
+        return -1;
+    const int64_t from = std::stoll(start);
+    return std::stoll(last) < from ? -1 : from;
+}
+
 // Paces the attempts of one call: how long to wait before the next one, and
 // when to stop.  Waits follow the server's Retry-After when it sends one and
 // exponential backoff with jitter otherwise.  Both the single wait and the
@@ -389,7 +409,16 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
 
         // Strict range read handling: we expect 206 Partial Content
         if (status == 206) {
-            return written; // ideal path: server honored Range header
+            // The server honoured Range, possibly with fewer bytes than asked
+            // for.  Content-Range says where they start: anything but the
+            // requested offset would put the wrong bytes in the buffer.
+            const std::string content_range = resp_hdr.header("content-range");
+            if (!content_range.empty() && ParseContentRangeStart(content_range) != offset) {
+                err = "ReadRange: asked for bytes from offset " + std::to_string(offset) +
+                      ", server sent Content-Range '" + content_range + "'";
+                return -1;
+            }
+            return written;
         }
 
         // Server returned 200 OK - it ignored the Range header

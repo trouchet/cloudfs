@@ -14,6 +14,7 @@
 
 using duckdb::FindCABundle;
 using duckdb::JsonUtil;
+using duckdb::ParseContentRangeStart;
 using duckdb::UrlUtil;
 
 static int g_failures = 0;
@@ -181,6 +182,21 @@ int main() {
         Check("ca: SSL_CERT_FILE wins over CURL_CA_BUNDLE", find(), "/opt/corp/ssl.pem");
         env["SSL_CERT_FILE"] = "/missing.pem";
         Check("ca: a missing env file is skipped", find(), "/opt/corp/ca.pem");
+    }
+
+    // ── ParseContentRangeStart ──────────────────────────────────────────────
+    {
+        auto start = [](const char* v) { return std::to_string(ParseContentRangeStart(v)); };
+        Check("content-range: start", start("bytes 10-19/100"), "10");
+        Check("content-range: unknown total", start("bytes 0-0/*"), "0");
+        Check("content-range: spaces and case", start("  Bytes 7-8/9 "), "7");
+        Check("content-range: large offset", start("bytes 5000000000-5000000009/*"), "5000000000");
+        Check("content-range: unsatisfied", start("bytes */100"), "-1");
+        Check("content-range: other unit", start("items 1-2/3"), "-1");
+        Check("content-range: no end", start("bytes 10/100"), "-1");
+        Check("content-range: end before start", start("bytes 10-9/100"), "-1");
+        Check("content-range: garbage", start("bytes x-9/100"), "-1");
+        Check("content-range: empty", start(""), "-1");
     }
 
     if (g_failures) {
