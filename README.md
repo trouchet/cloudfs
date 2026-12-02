@@ -209,7 +209,8 @@ cloudfs/
 - **ICloudAuthProvider**: authentication abstraction (OAuth2, token, key-based)
 - **CloudCache**: TTL cache for path → item (15 min), download URLs (50 min) and
   root IDs (24 h)
-- **CloudHttpClient**: libcurl wrapper with retry and exponential backoff
+- **CloudHttpClient**: libcurl wrapper that retries 429 and 5xx responses with
+  exponential backoff, honours `Retry-After`, and gives up after 2 minutes
 
 See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 
