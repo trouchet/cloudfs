@@ -106,3 +106,16 @@ jobs:
           export CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
           test -n "$CLOUDFS_EXTENSION"
           python test/test_sftp_suite.py
+
+  # Unit tests of the benchmark framework (RFC-BENCH-001). They use only the
+  # Python standard library and need neither DuckDB nor the extension.
+  bench-unit:
+    name: Benchmark framework unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run the tests
+        run: python -m unittest discover -s benchmarks/tests -t . -v
