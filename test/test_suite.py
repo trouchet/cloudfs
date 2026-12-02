@@ -321,6 +321,62 @@ class ReadTest(CloudfsTest):
         self.assertEqual(by_dir["/data"], (expected_files, expected_bytes))
 
 
+class GlobPatternTest(CloudfsTest):
+    """Wildcards outside the last segment and character classes (#49)."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "g/a/x.csv", "n\n1\n")
+        write_file(root, "g/b/x.csv", "n\n2\n")
+        write_file(root, "g/b/y.csv", "n\n4\n")
+        write_file(root, "g/a/sub/z.csv", "n\n8\n")
+        write_file(root, "g/ab1.csv", "n\n16\n")
+        write_file(root, "g/c1.csv", "n\n32\n")
+        write_file(root, "g/br[1].csv", "n\n64\n")
+        local = duckdb.connect()
+        for rel, rows in [("ano=2023/mes=01/p.parquet", 3), ("ano=2024/mes=02/p.parquet", 5)]:
+            path = os.path.join(root, "hive", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            local.execute(f"COPY (SELECT i FROM range({rows}) t(i)) TO '{path}' (FORMAT parquet)")
+        local.close()
+
+    def files(self, pattern):
+        rows = self.q(f"SELECT file FROM glob('{self.base}/{pattern}') ORDER BY 1")
+        return [r[0].replace(self.base + "/", "") for r in rows]
+
+    def test_wildcard_folder_segment(self):
+        self.assertEqual(self.files("g/*/x.csv"), ["g/a/x.csv", "g/b/x.csv"])
+        self.assertEqual(self.q(f"SELECT sum(n) FROM read_csv('{self.base}/g/*/x.csv')"), [(3,)])
+
+    def test_hive_partitions(self):
+        rows = self.q(
+            f"SELECT ano, mes, count(*) FROM read_parquet('{self.base}/hive/*/*/*.parquet', "
+            "hive_partitioning := true) GROUP BY ALL ORDER BY ALL"
+        )
+        # DuckDB keeps a zero-padded partition value ("01") as text.
+        self.assertEqual(rows, [(2023, "01", 3), (2024, "02", 5)])
+        self.assertEqual(
+            self.files("hive/ano=*/mes=*/*.parquet"),
+            ["hive/ano=2023/mes=01/p.parquet", "hive/ano=2024/mes=02/p.parquet"],
+        )
+
+    def test_double_star_then_folder(self):
+        self.assertEqual(self.files("g/**/sub/*.csv"), ["g/a/sub/z.csv"])
+
+    def test_character_class(self):
+        self.assertEqual(self.files("g/[ab]*.csv"), ["g/ab1.csv", "g/br[1].csv"])
+        self.assertEqual(self.files("g/[!ab]*.csv"), ["g/c1.csv"])
+
+    def test_name_with_brackets_is_read_by_its_own_name(self):
+        self.assertEqual(self.q(f"SELECT n FROM read_csv('{self.base}/g/br[1].csv')"), [(64,)])
+
+    def test_ls_pattern_character_class(self):
+        names = sorted(
+            r[0] for r in self.q(f"SELECT name FROM ls('{self.base}/g/', pattern := '[ab]*.csv') WHERE type = 'file'")
+        )
+        self.assertEqual(names, ["ab1.csv", "br[1].csv"])
+
+
 class NamesTest(CloudfsTest):
     """File names with characters that need escaping in URLs and JSON."""
 
