@@ -34,6 +34,8 @@ _SCENARIO_KEYS = {
     "endpoint",
     "token_env",
     "rtt_pings",
+    "resource_interval_ms",
+    "temp_dir",
 }
 TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
 DEFAULT_TOKEN_ENV = "CLOUDFS_VFS_TOKEN"
@@ -65,6 +67,8 @@ class RunConfig:
     endpoint: str = None
     token_env: str = DEFAULT_TOKEN_ENV
     rtt_pings: int = 10
+    resource_interval_ms: int = 50
+    temp_dir: str = None
 
 
 def _table(value, key):
@@ -136,7 +140,7 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         topology = table.get("topology", "none")
         if topology not in TOPOLOGIES:
             raise ConfigError(f"{prefix}.topology", f"must be one of {', '.join(TOPOLOGIES)}, got {topology!r}")
-        for key in ("dataset", "endpoint", "token_env"):
+        for key in ("dataset", "endpoint", "token_env", "temp_dir"):
             if key in table and not (isinstance(table[key], str) and table[key]):
                 raise ConfigError(f"{prefix}.{key}", f"must be a non-empty string, got {table[key]!r}")
         endpoint = table.get("endpoint")
@@ -146,6 +150,7 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         elif endpoint is not None:
             raise ConfigError(f"{prefix}.endpoint", f"only applies to topology 'vfs-remote', not {topology!r}")
         _int(table, "rtt_pings", prefix, 1, default=10)
+        _int(table, "resource_interval_ms", prefix, 1, default=50)
 
     profile, p = _select(data, "profiles", profile, "profile")
     scenario, s = _select(data, "scenarios", scenario, "scenario")
@@ -164,6 +169,8 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         endpoint=s.get("endpoint"),
         token_env=s.get("token_env", DEFAULT_TOKEN_ENV),
         rtt_pings=s.get("rtt_pings", 10),
+        resource_interval_ms=s.get("resource_interval_ms", 50),
+        temp_dir=s.get("temp_dir"),
     )
 
 
