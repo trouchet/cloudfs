@@ -1,0 +1,33 @@
+# Default runner configuration (BENCH-004A).
+#
+# A profile sets the iteration counts: `warmup` iterations are run and
+# discarded, `samples` iterations are measured and each one is recorded.
+# A scenario sets the conditions of the run; its `params` table is passed to
+# the workload unchanged.  `python -m benchmarks run` uses [defaults] for
+# whatever --scenario / --profile does not name.
+
+[defaults]
+scenario = "default"
+profile = "smoke"
+
+[profiles.smoke]
+warmup = 1
+samples = 5
+
+[profiles.standard]
+warmup = 3
+samples = 30
+
+[profiles.stress]
+warmup = 5
+samples = 100
+
+[scenarios.default]
+concurrency = 1
+threads = 1
+cache_state = "cold"
+
+[scenarios.warm]
+concurrency = 1
+threads = 1
+cache_state = "warm"

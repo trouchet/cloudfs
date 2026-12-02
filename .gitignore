@@ -4,6 +4,9 @@ build/
 cloudfs-agent
 !scripts/
 
+# Benchmark results (python -m benchmarks run, default --results-dir)
+/results/
+
 # Test artifacts
 test_extension.sh
 *.test.log
