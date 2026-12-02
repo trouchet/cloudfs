@@ -241,27 +241,27 @@ ______________________________________________________________________
 
 ## 📊 CI/CD Automático
 
-Quando você abre um PR, o GitHub automaticamente:
+Num PR, o CI roda só os jobs que os arquivos alterados precisam:
 
-✅ **Testa em múltiplas plataformas:**
+- uma mudança em `src/` compila a extensão para Linux e roda os testes unitários
+  e as suítes VFS e SFTP;
+- uma mudança só em `benchmarks/` roda os testes do benchmark;
+- uma mudança só de documentação roda apenas a checagem de formatação.
 
-- Linux (gcc/clang)
-- macOS (clang)
-- Windows (MSVC)
+As outras nove plataformas (Linux arm64, macOS, Windows e Wasm) são compiladas:
 
-✅ **Testa em múltiplas versões do DuckDB:**
+- em todo push no `main` e em tags;
+- quando o PR muda `.github/`, os arquivos de build ou os submódulos;
+- quando o PR tem o rótulo `ci:full`. O rótulo vale a partir do próximo push.
 
-- v1.5.4 (estável)
-- Outras versões conforme necessário
+Para rodar tudo no branch sem esperar um push:
+`gh workflow run "Main Extension Distribution Pipeline" --ref seu-branch`.
 
-✅ **Executa verificações:**
+As regras completas estão em
+[DEVELOPMENT.md](DEVELOPMENT.md#continuous-integration).
 
-- Code formatting (clang-format)
-- Linting (shellcheck, pylint, etc)
-- Testes unitários
-- Compatibilidade
-
-❌ Se algo falhar, você receberá feedback. Faça as correções e push novamente.
+❌ Se algo falhar, o check **CI result** fica vermelho e o log do job mostra o
+motivo. Faça as correções e envie de novo.
 
 ______________________________________________________________________
 

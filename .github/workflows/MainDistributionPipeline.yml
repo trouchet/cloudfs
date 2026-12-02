@@ -2,23 +2,78 @@
 # This workflow calls the main distribution pipeline from DuckDB to build, test and (optionally) release the extension
 #
 name: Main Extension Distribution Pipeline
+#
+# A pull request runs only the jobs its changed paths need (#165): the
+# `changes` job decides, see .github/scripts/ci_changes.py.  A push to main, a
+# v* tag and workflow_dispatch run everything.  Branches are not built on push:
+# open a pull request, or run the workflow by hand on the branch
+# (gh workflow run "Main Extension Distribution Pipeline" --ref <branch>),
+# which also builds every platform.
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request cancels the run it replaces; every commit on
+# main keeps its own run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' && github.sha || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: true
 
 jobs:
-  duckdb-stable-build:
-    name: Build extension binaries
+  changes:
+    name: Select jobs
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.select.outputs.build }}
+      ext_unit: ${{ steps.select.outputs.ext_unit }}
+      cpp_unit: ${{ steps.select.outputs.cpp_unit }}
+      agent_unit: ${{ steps.select.outputs.agent_unit }}
+      vfs: ${{ steps.select.outputs.vfs }}
+      sftp: ${{ steps.select.outputs.sftp }}
+      bench: ${{ steps.select.outputs.bench }}
+      full: ${{ steps.select.outputs.full }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The pull request's merge commit and its first parent, the base.
+          fetch-depth: 2
+      - name: Test the selection rules
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Select jobs from the changed paths
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 .github/scripts/ci_changes.py --event "$EVENT" --labels "$LABELS"
+
+  # The two calls below split DuckDB's build matrix: linux_amd64, which the
+  # integration tests need, and the other nine platforms, built only when
+  # `full` is set.  Keep duckdb_version equal in both and in the integration
+  # tests' DuckDB package.
+  build-linux:
+    name: Build extension binaries (linux_amd64)
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v1.5-variegata
     with:
       duckdb_version: v1.5.4
       ci_tools_version: v1.5-variegata
       extension_name: cloudfs
+      exclude_archs: 'linux_arm64;osx_amd64;osx_arm64;windows_amd64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+
+  build-platforms:
+    name: Build extension binaries (other platforms)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' }}
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v1.5-variegata
+    with:
+      duckdb_version: v1.5.4
+      ci_tools_version: v1.5-variegata
+      extension_name: cloudfs
+      exclude_archs: 'linux_amd64'
 
   code-quality-check:
     name: Code Quality Check
@@ -32,6 +87,8 @@ jobs:
   # Fast checks that need neither DuckDB nor a built extension.
   unit-tests:
     name: Unit tests (helpers and agent)
+    needs: changes
+    if: ${{ needs.changes.outputs.cpp_unit == 'true' || needs.changes.outputs.agent_unit == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -39,13 +96,17 @@ jobs:
           # The helper tests compile against the yyjson copy vendored by DuckDB.
           submodules: recursive
       - uses: actions/setup-go@v5
+        if: ${{ needs.changes.outputs.agent_unit == 'true' }}
         with:
           go-version: '1.22'
       - name: Install libcurl headers
+        if: ${{ needs.changes.outputs.cpp_unit == 'true' }}
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - name: Request/response helper tests
+        if: ${{ needs.changes.outputs.cpp_unit == 'true' }}
         run: make -C test/cpp
       - name: Agent tests
+        if: ${{ needs.changes.outputs.agent_unit == 'true' }}
         working-directory: agent
         run: |
           go vet ./...
@@ -54,10 +115,12 @@ jobs:
   # Tests that link the static extension and libduckdb: the chunked/spooled
   # upload path shared by every provider, and OAuth refresh-token persistence.
   # They need a release build of this tree (system curl, OpenSSL and libssh2),
-  # so they cannot reuse the loadable binary from duckdb-stable-build. ccache
+  # so they cannot reuse the loadable binary from build-linux. ccache
   # keeps rebuilds of the DuckDB sources cheap after the first run.
   extension-unit-tests:
     name: Unit tests (upload and OAuth persistence)
+    needs: changes
+    if: ${{ needs.changes.outputs.ext_unit == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -92,13 +155,11 @@ jobs:
 
   # End-to-end tests through vfs:// against a real cloudfs-agent, using the
   # extension binary built above and the released DuckDB Python package.
-  # The DuckDB version below must match duckdb_version in duckdb-stable-build.
+  # The DuckDB version below must match duckdb_version in build-linux.
   vfs-integration:
     name: VFS integration tests
-    needs: duckdb-stable-build
-    # Run even if another platform's build failed; the artifact download below
-    # fails on its own when the Linux build is missing.
-    if: ${{ !cancelled() }}
+    needs: [changes, build-linux]
+    if: ${{ !cancelled() && needs.changes.outputs.vfs == 'true' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -124,8 +185,8 @@ jobs:
   # the suite starts on a loopback port with throwaway keys (no credentials).
   sftp-integration:
     name: SFTP integration tests
-    needs: duckdb-stable-build
-    if: ${{ !cancelled() }}
+    needs: [changes, build-linux]
+    if: ${{ !cancelled() && needs.changes.outputs.sftp == 'true' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -150,6 +211,8 @@ jobs:
   # Python standard library and need neither DuckDB nor the extension.
   bench-unit:
     name: Benchmark framework unit tests
+    needs: changes
+    if: ${{ needs.changes.outputs.bench == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -162,3 +225,33 @@ jobs:
           python-version: '3.12'
       - name: Run the tests
         run: python -m unittest discover -s benchmarks/tests -t . -v
+
+  # One check that sums up the run: it fails when a job that ran failed or was
+  # cancelled, and passes when the others passed or were not needed.  Make this
+  # the required check if main gets branch protection.
+  ci-result:
+    name: CI result
+    if: ${{ always() }}
+    needs:
+      - changes
+      - build-linux
+      - build-platforms
+      - code-quality-check
+      - unit-tests
+      - extension-unit-tests
+      - vfs-integration
+      - sftp-integration
+      - bench-unit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the jobs' results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | python3 -c '
+          import json, sys
+          bad = {job: n["result"] for job, n in json.load(sys.stdin).items() if n["result"] in ("failure", "cancelled")}
+          for job, result in sorted(bad.items()):
+              print(f"{job}: {result}")
+          sys.exit(1 if bad else 0)
+          '
