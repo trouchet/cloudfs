@@ -1,7 +1,7 @@
 # CloudFS benchmarks
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
-this directory currently holds the dataset generators.
+this directory currently holds the dataset generators and the runner.
 
 ## Datasets
 
@@ -28,6 +28,48 @@ configuration, the Python and DuckDB versions, the folder structure, and for
 each file its path, format, compression, schema, rows, columns, size and
 SHA-256. The validator fails, naming each file, when a file is missing, extra,
 resized or changed.
+
+## Runner
+
+```bash
+# Run the trivial noop workload with the bundled configuration
+python -m benchmarks run --workload noop
+
+# Choose the scenario, the profile and the configuration file
+python -m benchmarks run --scenario default --profile standard --workload noop \
+    --config my.toml --results-dir results
+```
+
+The configuration is TOML (`benchmarks/runner/default.toml`, read with the
+standard `tomllib`, so Python 3.11 or later). A profile sets `warmup` (run and
+discarded) and `samples` (measured, each one recorded); a scenario sets
+`concurrency` (only 1 until BENCH-009A), `threads`, `cache_state` (`cold` or
+`warm`) and a `params` table passed to the workload. `[defaults]` names the
+scenario and profile used when the command line does not. Every configuration
+error names the invalid key, e.g. `profiles.smoke.samples: must be >= 1`.
+
+A workload subclasses `benchmarks.runner.workload.Workload`, sets a unique `id`,
+implements `setup`, `run_sample` (the only timed call), `verify` (returns a
+`Correctness`) and `teardown`, and is registered with
+`@benchmarks.runner.workload.register`.
+
+Each run writes `results/<run-id>/`:
+
+- `run.json`: run ID, benchmark version, CloudFS commit SHA (and whether the
+  checkout had uncommitted changes), Python, DuckDB and CloudFS versions,
+  scenario, profile, workload, concurrency, threads, cache state, iteration
+  counts, start and end times, and `status`.
+- `samples.jsonl`: one line per measured iteration, with its duration in
+  nanoseconds, its integrity check and the workload's metrics. Warm-up
+  iterations are not written.
+
+Both follow `benchmarks/schema/result-1.0.json`. `status` is `running` until the
+run ends, so a killed run is never taken for a finished one. A run is `invalid`
+when any iteration fails its integrity check, the run is interrupted or the
+workload raises. Exit status: 0 valid, 1 invalid, 2 configuration or usage
+error, 130 interrupted. Anything that aggregates results must read runs through
+`benchmarks.runner.results.load_for_aggregation`, which refuses every run that
+is not `valid` and complete.
 
 ## Tests
 
