@@ -295,7 +295,9 @@ name and options is created; otherwise they expire with their lifetime.
   visible when it is closed; random-access writes are rejected.
 - **Persistent secrets are stored unencrypted** by DuckDB, including the OAuth
   refresh token CloudFS keeps for persistent `oauth` secrets (opt out with
-  `PERSIST_TOKEN false`).
+  `PERSIST_TOKEN false`). See
+  [Persistent secrets on disk](docs/CREDENTIALS.md#persistent-secrets-on-disk)
+  for what each secret type exposes and how to limit it.
 
 ## 📁 Project Structure
 

@@ -9,7 +9,8 @@ page is the index for everything else.
 1. **[../README.md](../README.md)** — install, build, load, and the table of
    supported URL schemes.
 1. **[CREDENTIALS.md](CREDENTIALS.md)** — where each provider's credentials come
-   from, and which `CREATE SECRET` to write with them.
+   from, which `CREATE SECRET` to write with them, and what a persistent secret
+   exposes on disk.
 1. **[QUICKSTART_SHAREPOINT.md](QUICKSTART_SHAREPOINT.md)** — a worked example
    end to end, using SharePoint.
 
@@ -22,6 +23,8 @@ environment-variable fallback and no automatic login: every provider needs a
 - **[DEVELOPMENT.md](DEVELOPMENT.md)** — build, test and debug workflow.
 - **[adding_a_provider.md](adding_a_provider.md)** — implement a new backend
   against the `ICloudBackend` interface.
+- **[secret-storage-proposal.md](secret-storage-proposal.md)** — requirements
+  and options for keeping credentials out of plain-text files (proposal).
 - **[CONTRIBUTING_PT.md](CONTRIBUTING_PT.md)** — contribution guide
   (Portuguese).
 - **[COMO_SUBMETER_PATCHES.md](COMO_SUBMETER_PATCHES.md)** and
