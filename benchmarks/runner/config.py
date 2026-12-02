@@ -1,0 +1,143 @@
+"""Runner configuration: a TOML file of profiles and scenarios, validated.
+
+A *profile* says how many iterations to run (``warmup`` discarded, ``samples``
+measured).  A *scenario* says under which conditions (``concurrency``,
+``threads``, ``cache_state``) and with which workload parameters
+(``[scenarios.<name>.params]``, passed to the workload as they are).  A run
+selects one of each; ``[defaults]`` names the ones used when the command line
+does not.  See ``default.toml`` next to this module.
+
+Every error is a ``ConfigError`` whose ``key`` is the dotted path of the
+offending key, e.g. ``profiles.smoke.samples``.
+"""
+
+import dataclasses
+import os
+import tomllib
+
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.toml")
+
+CACHE_STATES = ("cold", "warm")
+
+_TOP_LEVEL = {"defaults", "profiles", "scenarios"}
+_DEFAULTS_KEYS = {"scenario", "profile"}
+_PROFILE_KEYS = {"warmup", "samples"}
+_SCENARIO_KEYS = {"concurrency", "threads", "cache_state", "params"}
+
+
+class ConfigError(Exception):
+    """The configuration is invalid.  ``key`` is the dotted path of the invalid key."""
+
+    def __init__(self, key, message):
+        self.key = key
+        super().__init__(f"{key}: {message}" if key else message)
+
+
+@dataclasses.dataclass(frozen=True)
+class RunConfig:
+    """The resolved configuration of one run."""
+
+    scenario: str
+    profile: str
+    warmup: int
+    samples: int
+    concurrency: int
+    threads: int
+    cache_state: str
+    params: dict
+    source: str
+
+
+def _table(value, key):
+    if not isinstance(value, dict):
+        raise ConfigError(key, "must be a table")
+    return value
+
+
+def _check_keys(table, allowed, prefix):
+    for name in sorted(table):
+        if name not in allowed:
+            dotted = f"{prefix}.{name}" if prefix else name
+            raise ConfigError(dotted, f"unknown key (allowed: {', '.join(sorted(allowed))})")
+
+
+def _int(table, name, prefix, minimum, default=None):
+    key = f"{prefix}.{name}"
+    if name not in table:
+        if default is None:
+            raise ConfigError(key, "is required")
+        return default
+    value = table[name]
+    # bool is a subclass of int; ``samples = true`` is a mistake, not 1.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(key, f"must be an integer, got {value!r}")
+    if value < minimum:
+        raise ConfigError(key, f"must be >= {minimum}, got {value}")
+    return value
+
+
+def _select(data, section, chosen, default_key):
+    if chosen is None:
+        chosen = data.get("defaults", {}).get(default_key)
+        if chosen is None:
+            raise ConfigError(f"defaults.{default_key}", f"no {default_key} given and no default configured")
+    if not isinstance(chosen, str):
+        raise ConfigError(f"defaults.{default_key}", f"must be a string, got {chosen!r}")
+    tables = data.get(section, {})
+    if chosen not in tables:
+        known = ", ".join(sorted(tables)) or "none"
+        raise ConfigError(f"{section}.{chosen}", f"not defined (defined: {known})")
+    return chosen, _table(tables[chosen], f"{section}.{chosen}")
+
+
+def parse(data, scenario=None, profile=None, source="<memory>"):
+    """Validate a decoded TOML document and resolve the selected scenario and profile."""
+    _check_keys(data, _TOP_LEVEL, "")
+    _check_keys(_table(data.get("defaults", {}), "defaults"), _DEFAULTS_KEYS, "defaults")
+    # Validate every profile and scenario, not only the selected ones, so a
+    # typo is caught the first time the file is used.
+    for name, table in _table(data.get("profiles", {}), "profiles").items():
+        prefix = f"profiles.{name}"
+        _check_keys(_table(table, prefix), _PROFILE_KEYS, prefix)
+        _int(table, "warmup", prefix, 0)
+        _int(table, "samples", prefix, 1)
+    for name, table in _table(data.get("scenarios", {}), "scenarios").items():
+        prefix = f"scenarios.{name}"
+        _check_keys(_table(table, prefix), _SCENARIO_KEYS, prefix)
+        concurrency = _int(table, "concurrency", prefix, 1, default=1)
+        if concurrency != 1:
+            # Closed-loop workers arrive with BENCH-009A (#83); until then a
+            # run with concurrency > 1 would be recorded but not executed.
+            raise ConfigError(f"{prefix}.concurrency", "only 1 is supported by this runner version")
+        _int(table, "threads", prefix, 1, default=1)
+        cache_state = table.get("cache_state", "cold")
+        if cache_state not in CACHE_STATES:
+            raise ConfigError(f"{prefix}.cache_state", f"must be one of {', '.join(CACHE_STATES)}, got {cache_state!r}")
+        _table(table.get("params", {}), f"{prefix}.params")
+
+    profile, p = _select(data, "profiles", profile, "profile")
+    scenario, s = _select(data, "scenarios", scenario, "scenario")
+    return RunConfig(
+        scenario=scenario,
+        profile=profile,
+        warmup=p["warmup"],
+        samples=p["samples"],
+        concurrency=s.get("concurrency", 1),
+        threads=s.get("threads", 1),
+        cache_state=s.get("cache_state", "cold"),
+        params=dict(s.get("params", {})),
+        source=source,
+    )
+
+
+def load(path=None, scenario=None, profile=None):
+    """Read, validate and resolve a TOML configuration file (default: ``default.toml``)."""
+    path = path or DEFAULT_CONFIG_PATH
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(None, f"{path}: invalid TOML: {e}") from e
+    except OSError as e:
+        raise ConfigError(None, f"{path}: {e.strerror}") from e
+    return parse(data, scenario=scenario, profile=profile, source=path)
