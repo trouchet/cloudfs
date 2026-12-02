@@ -471,6 +471,29 @@ class WriteTest(SFTPTest):
         self.assertFalse(os.path.exists(path), "the local filesystem removes the partial file; sftp:// should too")
 
 
+class ExternalChangeTest(SFTPTest):
+    """A file rewritten on the server between two queries of one session (#105)."""
+
+    def rewrite(self, rel, content):
+        with open(os.path.join(self.root, rel), "w") as f:
+            f.write(content)
+
+    def total(self, rel):
+        return self.q(f"SELECT sum(x) FROM read_csv('{self.url(rel)}')")[0][0]
+
+    def test_file_that_grows_is_read_in_full(self):
+        self.rewrite("grow.csv", "x\n1\n")
+        self.assertEqual(self.total("grow.csv"), 1)
+        self.rewrite("grow.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("grow.csv"), 55)
+
+    def test_file_that_shrinks_is_read_in_full(self):
+        self.rewrite("shrink.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("shrink.csv"), 55)
+        self.rewrite("shrink.csv", "x\n7\n")
+        self.assertEqual(self.total("shrink.csv"), 7)
+
+
 class ReconnectTest(SFTPTest):
     @classmethod
     def populate(cls, root):
