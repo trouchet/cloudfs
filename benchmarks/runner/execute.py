@@ -6,11 +6,12 @@ BENCH-009A.  Only ``run_sample`` is timed, with the monotonic
 """
 
 import numbers
+import os
 import shutil
 import tempfile
 import time
 
-from benchmarks.runner import BENCHMARK_VERSION, results
+from benchmarks.runner import BENCHMARK_VERSION, environment, results, scenarios
 from benchmarks.runner.workload import Context, Correctness, Output
 
 
@@ -40,13 +41,32 @@ def _describe(correctness):
     return correctness.detail or "no detail"
 
 
+def _prepare(cfg, wl, run_dir, run_id, workdir, topology):
+    """RFC §10 steps 1-4: dataset, dependencies, topology, environment.json.  Returns the endpoint."""
+    if cfg.dataset is not None:
+        scenarios.validate_dataset(cfg.dataset)
+    if wl.needs_extension and environment.find_extension(scenarios.REPO_ROOT) is None:
+        raise scenarios.PreparationError(
+            f"workload {wl.id!r} needs the CloudFS extension: set CLOUDFS_EXTENSION or run make release"
+        )
+    endpoint = topology.start()
+    deps = environment.dependencies(scenarios.REPO_ROOT, getattr(topology, "agent_binary", None))
+    data_dir = cfg.dataset or (endpoint.root if endpoint and endpoint.root else workdir)
+    environment.write(run_dir, environment.capture(run_id, topology, os.path.abspath(data_dir), deps))
+    return endpoint
+
+
 def run(cfg, wl, results_dir, provenance=None):
     """Run workload instance ``wl`` under ``cfg``; return the run directory.
 
-    The run is marked ``invalid`` if any iteration (warm-up included) fails
-    its integrity check, or if the run is interrupted or a workload method
-    raises; in the latter two cases the exception propagates after run.json
-    has been finalised and ``teardown`` has run.
+    Before the first iteration the scenario's dataset is checked against its
+    manifest, the topology is started (an agent for ``vfs-local``) and
+    ``environment.json`` is written; the agent is stopped when the run ends,
+    whatever happens.  The run is marked ``invalid`` if preparation fails, if
+    any iteration (warm-up included) fails its integrity check, or if the run
+    is interrupted or a workload method raises; except for an integrity
+    check, the exception propagates after run.json has been finalised and
+    ``teardown`` has run.
     """
     prov = (provenance or results.provenance)()
     writer = results.RunWriter(results_dir)
@@ -77,7 +97,9 @@ def run(cfg, wl, results_dir, provenance=None):
     writer.write_run(doc)
     reasons = doc["invalid_reasons"]
     workdir = tempfile.mkdtemp(prefix=f"bench-{writer.run_id}-")
-    ctx = Context(run_id=writer.run_id, config=cfg, params=dict(cfg.params), workdir=workdir)
+    ctx = Context(run_id=writer.run_id, config=cfg, params=dict(cfg.params), workdir=workdir, dataset=cfg.dataset)
+    topology = scenarios.open_topology(cfg, workdir)
+    set_up = False
 
     def finish():
         doc["finished_at"] = results.now()
@@ -87,6 +109,8 @@ def run(cfg, wl, results_dir, provenance=None):
 
     try:
         try:
+            ctx.endpoint = _prepare(cfg, wl, writer.dir, writer.run_id, workdir, topology)
+            set_up = True
             wl.setup(ctx)
             for i in range(cfg.warmup):
                 _, _, correctness = _iterate(wl, ctx)
@@ -115,11 +139,20 @@ def run(cfg, wl, results_dir, provenance=None):
                     reasons.append(f"sample {i} failed its integrity check: {_describe(correctness)}")
         finally:
             try:
-                wl.teardown(ctx)
+                if set_up:
+                    wl.teardown(ctx)
             finally:
-                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    topology.stop()
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
     except KeyboardInterrupt as e:
         reasons.append("interrupted")
+        finish()
+        e.add_note(f"benchmark run {writer.dir} was marked invalid")
+        raise
+    except scenarios.PreparationError as e:
+        reasons.append(str(e) if "failed its integrity check" in str(e) else f"preparation failed: {e}")
         finish()
         e.add_note(f"benchmark run {writer.dir} was marked invalid")
         raise

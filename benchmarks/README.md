@@ -59,22 +59,59 @@ Each run writes `results/<run-id>/`:
   checkout had uncommitted changes), Python, DuckDB and CloudFS versions,
   scenario, profile, workload, concurrency, threads, cache state, iteration
   counts, start and end times, and `status`.
+
 - `samples.jsonl`: one line per measured iteration, with its duration in
   nanoseconds, its integrity check and the workload's metrics. Warm-up
   iterations are not written.
 
-Both follow `benchmarks/schema/result-1.0.json`. `status` is `running` until the
-run ends, so a killed run is never taken for a finished one. A run is `invalid`
-when any iteration fails its integrity check, the run is interrupted or the
-workload raises. Exit status: 0 valid, 1 invalid, 2 configuration or usage
-error, 130 interrupted. Anything that aggregates results must read runs through
-`benchmarks.runner.results.load_for_aggregation`, which refuses every run that
-is not `valid` and complete.
+- `environment.json`: where the run ran (RFC §7.1): topology, OS, kernel,
+  architecture, CPU, memory, the data directory and its filesystem, the network
+  round-trip time to the agent (`network_rtt_ms`: median and samples of
+  `rtt_pings` pings), the agent version, and the Python, DuckDB, extension and
+  agent binary versions or SHA-256. A value this platform cannot provide is
+  `null` and `unavailable` says why. The agent token is never written.
+
+`run.json` and `samples.jsonl` follow `benchmarks/schema/result-1.0.json`.
+`status` is `running` until the run ends, so a killed run is never taken for a
+finished one. A run is `invalid` when any iteration fails its integrity check,
+the run is interrupted or the workload raises. Exit status: 0 valid, 1 invalid,
+2 configuration or usage error, 130 interrupted. Anything that aggregates
+results must read runs through `benchmarks.runner.results.load_for_aggregation`,
+which refuses every run that is not `valid` and complete.
+
+### Topologies
+
+A scenario's `topology` says how the workload reaches CloudFS:
+
+- `none` (default): no agent.
+- `vfs-local`: the runner starts a `cloudfs-agent` on a free loopback port
+  (`$CLOUDFS_AGENT`, or built from `agent/` with `go build`), serving the
+  scenario's `dataset` directory or an empty folder, checks it with `/v1/ping`,
+  and stops it when the run ends, including after an error or Ctrl-C.
+- `vfs-remote`: an agent you run elsewhere; the endpoint comes from the
+  scenario's `endpoint` or `$CLOUDFS_VFS_ENDPOINT`, the token from
+  `$CLOUDFS_VFS_TOKEN` (or the variable named by `token_env`).
+
+```bash
+python -m benchmarks run --scenario vfs-local --workload noop
+CLOUDFS_VFS_ENDPOINT=https://vps:8765 CLOUDFS_VFS_TOKEN=... \
+    python -m benchmarks run --scenario vfs-remote --workload noop
+```
+
+A scenario with `dataset = "<dir>"` has that directory checked against its
+`manifest.json` before anything starts; a mismatch makes the run invalid without
+a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
+`token`, `vfs_base`, `agent_version`) and the dataset as `ctx.dataset`. A
+workload that sets `needs_extension = True` refuses to start unless
+`$CLOUDFS_EXTENSION` or a build of the checkout exists.
 
 ## Tests
 
 ```bash
 python -m unittest discover -s benchmarks/tests -t .
 ```
+
+The tests that start a real agent need `$CLOUDFS_AGENT` or Go on the `PATH` and
+are skipped otherwise.
 
 They need only the Python standard library and run in CI (`bench-unit`).
