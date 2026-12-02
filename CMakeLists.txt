@@ -27,6 +27,7 @@ set(CORE_SOURCES
     src/core/cloud_metrics.cpp
     src/core/cloud_auth.cpp
     src/core/cloud_filesystem.cpp
+    src/core/cloud_glob.cpp
     src/core/cloud_secret.cpp
     src/core/cloud_table_functions.cpp
     src/core/cloud_loopback.cpp)

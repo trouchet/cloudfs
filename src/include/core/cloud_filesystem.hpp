@@ -41,6 +41,10 @@ class CloudFileHandle;
 // ─────────────────────────────────────────────────────────────────────────────
 class CloudFileSystem : public FileSystem {
   public:
+    // The database setting with the seconds an HTTP request may go without
+    // data (CloudHttpClient::SetStallTimeout).  Registered by the extension.
+    static constexpr const char* kHttpTimeoutSetting = "cloudfs_http_timeout";
+
     explicit CloudFileSystem(DatabaseInstance& db);
     ~CloudFileSystem() override;
 
@@ -151,11 +155,11 @@ class CloudFileSystem : public FileSystem {
     // one byte back so the final chunk can be flagged as such on close.
     void UploadFullChunks(CloudFileHandle& h);
 
-    // Glob recursive helper
-    void GlobRecursive(ICloudBackend& backend, const std::string& root_id,
-                       const std::string& folder_id, const std::string& scheme_prefix,
-                       const std::string& file_pattern, bool recursive,
-                       vector<OpenFileInfo>& results, const std::string& token);
+    // Glob fast path: one deep listing, filtered by file name.
+    void GlobDeepList(ICloudBackend& backend, const std::string& root_id,
+                      const std::string& folder_id, const std::string& scheme_prefix,
+                      const std::string& name_pattern, vector<OpenFileInfo>& results,
+                      const std::string& token);
 
     std::unordered_map<std::string, unique_ptr<ICloudBackend>> backends_;
     CloudSecretRegistry secrets_;

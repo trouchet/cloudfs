@@ -93,6 +93,24 @@ SELECT name, size, modified FROM stat('odfs://me/report.csv');
 SELECT * FROM du('odfs://me/Projects/');
 ```
 
+### Glob Patterns
+
+Every scheme expands globs the same way, one path segment at a time:
+
+| Pattern                  | Matches                                                      |
+| ------------------------ | ------------------------------------------------------------ |
+| `*`, `?`                 | any run of characters / one character, within a single name  |
+| `[abc]`, `[a-z]`, `[!a]` | one character from (or, with `!` or `^`, not from) the class |
+| `**`                     | zero or more folders, as a whole segment                     |
+
+```sql
+-- Hive partitions: wildcards may appear in any segment, not only the last
+SELECT * FROM read_parquet('vfs://host:8765/sales/*/*/*.parquet', hive_partitioning := true);
+SELECT * FROM glob('vfs://host:8765/logs/**/2024-*/[a-m]*.csv');
+```
+
+A file whose name itself contains `[` or `?` is still found by its exact name.
+
 ### Supported Protocols
 
 | Protocol     | Provider        | Example URL                                                 |
@@ -171,6 +189,25 @@ SELECT cloudfs_clear_cache();       -- drop all cached metadata
 SELECT cloudfs_clear_cache('spfs'); -- drop cached metadata for one scheme
 ```
 
+### Timeouts
+
+An HTTP request (`vfs://`, `spfs://`, `odfs://`, `gdfs://`, `dbxfs://`) fails
+when the server sends nothing for `cloudfs_http_timeout` seconds, connecting
+included, with an error that says `timed out: no data from the server for 30 s`.
+A server that accepted the connection and stopped answering, or a firewall that
+drops packets, therefore fails the query instead of freezing it. A timed-out
+request is not retried. Data that keeps arriving, however slowly, does not trip
+it; when a transfer stops mid-way, the error can come a few seconds after the
+timeout, because curl averages the speed over a few seconds.
+
+```sql
+SET cloudfs_http_timeout = 10;  -- seconds; default 30, for the whole database
+RESET cloudfs_http_timeout;
+```
+
+Each request, its retries and the waits between them included, also ends after 2
+minutes. The setting does not apply to `sftp://`.
+
 ### What Is Cached
 
 CloudFS caches metadata only, never file contents:
@@ -232,7 +269,8 @@ cloudfs/
 - **CloudCache**: TTL cache for path → item (15 min), download URLs (50 min) and
   root IDs (24 h)
 - **CloudHttpClient**: libcurl wrapper that retries 429 and 5xx responses with
-  exponential backoff, honours `Retry-After`, and gives up after 2 minutes
+  exponential backoff, honours `Retry-After`, fails a request that receives no
+  data for `cloudfs_http_timeout` seconds, and gives up after 2 minutes
 
 See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 

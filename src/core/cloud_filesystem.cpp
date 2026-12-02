@@ -4,35 +4,14 @@
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/main/config.hpp"
+
+#include "core/cloud_glob.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <exception>
 #include <filesystem>
-
-// Portable glob wildcard match (replaces POSIX fnmatch for Windows compat).
-// Supports '*' (any sequence) and '?' (any single char). Returns 0 on match.
-static int glob_match(const char* pattern, const char* name) {
-    while (*pattern && *name) {
-        if (*pattern == '*') {
-            while (*pattern == '*')
-                ++pattern;
-            if (!*pattern)
-                return 0;
-            while (*name)
-                if (glob_match(pattern, name++) == 0)
-                    return 0;
-            return 1;
-        }
-        if (*pattern != '?' && *pattern != *name)
-            return 1;
-        ++pattern;
-        ++name;
-    }
-    while (*pattern == '*')
-        ++pattern;
-    return (*pattern || *name) ? 1 : 0;
-}
 
 namespace duckdb {
 
@@ -83,7 +62,17 @@ void CloudFileHandle::Close() {
 }
 
 // ─── CloudFileSystem ──────────────────────────────────────────────────────────
-CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {}
+CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {
+    // The database owns this file system, so it outlives the client.
+    DatabaseInstance* instance = &db;
+    http_.SetStallTimeout([instance]() -> int64_t {
+        Value v;
+        if (!DBConfig::GetConfig(*instance).TryGetCurrentSetting(kHttpTimeoutSetting, v) ||
+            v.IsNull())
+            return 0; // the client's default
+        return v.GetValue<int64_t>();
+    });
+}
 CloudFileSystem::~CloudFileSystem() = default;
 
 void CloudFileSystem::RegisterBackend(unique_ptr<ICloudBackend> b) {
@@ -271,46 +260,87 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
 }
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
+// What a failed range read of an open file means for the user.  The file was
+// there, with the size the handle holds, when it was opened: a 416 (no bytes
+// at that offset) or a 404 now means it changed or went away since.
+static std::string DescribeReadError(const CloudFileHandle& h, int64_t off,
+                                     const std::string& err) {
+    const std::string file = "cloudfs read: '" + h.path + "' ";
+    if (err.find("HTTP 416") != std::string::npos)
+        return file + "changed while being read: the server has no bytes at offset " +
+               std::to_string(off) + " of a file that was " + std::to_string(h.file_size) +
+               " bytes when opened (" + err + ")";
+    if (err.find("HTTP 404") != std::string::npos)
+        return file + "was removed while being read (" + err + ")";
+    return "cloudfs read: '" + h.path + "': " + err;
+}
+
 void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc) {
     auto& h = dynamic_cast<CloudFileHandle&>(handle);
+    const int64_t off = (int64_t)loc;
+    // DuckDB expects exactly nr bytes.  The file has file_size bytes (asked
+    // of the server when it was opened), so a request past its end can never
+    // be met.
+    if (nr <= 0) {
+        h.position = off;
+        return;
+    }
+    if (off < 0 || nr > h.file_size - off)
+        Throw("cloudfs read: '" + h.path + "': cannot read " + std::to_string(nr) +
+              " bytes at offset " + std::to_string(off) + " of a " + std::to_string(h.file_size) +
+              "-byte file");
+
     std::string err, tok;
     Throw(!GetToken(h.path, tok, err) ? "cloudfs read: " + err : "");
 
-    auto try_read = [&]() -> int64_t {
+    auto try_read = [&](int64_t at, int64_t len, char* out) -> int64_t {
         if (!h.item.download_url.empty())
             // Pre-authenticated URL: the credential is in the URL itself, and it
             // points at a CDN host rather than the provider's API. Sending the
             // bearer token would hand it to that host — and, because the HTTP
             // client follows redirects, to every host in the chain. The backends
             // that produce these URLs already read them with an empty token.
-            return http_.ReadRange(h.item.download_url, "", (int64_t)loc, nr,
-                                   static_cast<char*>(buf), err);
-        return h.backend.ReadRange(h.item, h.root_id, tok, (int64_t)loc, nr,
-                                   static_cast<char*>(buf), err);
+            return http_.ReadRange(h.item.download_url, "", at, len, out, err);
+        return h.backend.ReadRange(h.item, h.root_id, tok, at, len, out, err);
     };
 
-    int64_t n = try_read();
-    if (n < 0) {
-        // Evict stale URL and retry once
-        cache_.PutDownloadUrl(h.backend.Scheme(), h.item.id, "");
-        h.item.download_url.clear();
-        if (GetToken(h.path, tok, err))
-            EnsureDownloadUrl(h.backend, h.root_id, h.item, tok, err);
-        n = try_read();
-        if (n < 0)
-            Throw("cloudfs read: " + err);
+    // A server may answer a range with fewer bytes than asked for (HTTP allows
+    // it; SFTP stops at end of file): ask again for the rest.  A response
+    // with no bytes means the file is shorter than when it was opened.
+    char* out = static_cast<char*>(buf);
+    int64_t got = 0;
+    while (got < nr) {
+        int64_t n = try_read(off + got, nr - got, out + got);
+        if (n < 0) {
+            // Evict stale URL and retry once
+            cache_.PutDownloadUrl(h.backend.Scheme(), h.item.id, "");
+            h.item.download_url.clear();
+            if (GetToken(h.path, tok, err))
+                EnsureDownloadUrl(h.backend, h.root_id, h.item, tok, err);
+            n = try_read(off + got, nr - got, out + got);
+            if (n < 0)
+                Throw(DescribeReadError(h, off + got, err));
+        }
+        if (n == 0)
+            break;
+        got += std::min(n, nr - got);
     }
-    h.position = (int64_t)loc + n;
+    if (got < nr)
+        Throw("cloudfs read: '" + h.path + "' returned " + std::to_string(got) + " of " +
+              std::to_string(nr) + " bytes at offset " + std::to_string(off) + " (file size " +
+              std::to_string(h.file_size) + "); the file changed while being read");
+    h.position = off + nr;
 }
 
 int64_t CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr) {
     auto& h = dynamic_cast<CloudFileHandle&>(handle);
-    int64_t rem = h.file_size - h.position;
+    const int64_t start = h.position;
+    int64_t rem = h.file_size - start;
     if (rem <= 0)
-        return 0;
-    int64_t to_read = std::min(nr, rem);
-    Read(handle, buf, to_read, (idx_t)h.position);
-    return to_read;
+        return 0; // end of file: DuckDB stops reading on 0
+    // Reads exactly this many bytes or throws, and moves position past them.
+    Read(handle, buf, std::min(nr, rem), (idx_t)start);
+    return h.position - start;
 }
 
 // ─── Write ────────────────────────────────────────────────────────────────────
@@ -696,51 +726,36 @@ bool CloudFileSystem::ListFiles(const string& dir,
 }
 
 // ─── Glob ─────────────────────────────────────────────────────────────────────
-void CloudFileSystem::GlobRecursive(ICloudBackend& backend, const std::string& root_id,
-                                    const std::string& folder_id, const std::string& scheme_prefix,
-                                    const std::string& file_pattern, bool recursive,
-                                    vector<OpenFileInfo>& results, const std::string& tok) {
-    // Fast path: backend has a native recursive list and items carry a full path.
-    // Derive scheme root ("scheme://authority") from scheme_prefix to build result URLs.
-    if (recursive && backend.Capabilities().supports_recursive_list) {
-        const std::string pfx = backend.Scheme() + "://";
-        size_t auth_end = scheme_prefix.find('/', pfx.size());
-        std::string scheme_base =
-            (auth_end != std::string::npos) ? scheme_prefix.substr(0, auth_end) : scheme_prefix;
-        std::string err;
-        if (!backend.ListFolderRecursive(
-                root_id, folder_id, tok,
-                [&](const CloudItem& c) {
-                    if (c.is_folder || c.path.empty())
-                        return;
-                    if (glob_match(file_pattern.c_str(), c.name.c_str()) == 0)
-                        results.emplace_back(scheme_base + c.path);
-                },
-                err))
-            throw IOException("cloudfs: cannot list '" + scheme_prefix + "': " + err);
-        return;
-    }
-    // Default path: iterate with ListFolder, recurse manually for subdirectories.
-    std::string cursor, err;
-    do {
-        std::vector<CloudItem> batch;
-        bool ok = backend.ListFolder(
-            root_id, folder_id, tok, [&](const CloudItem& c) { batch.push_back(c); }, cursor, err);
-        if (!ok)
-            throw IOException("cloudfs: cannot list '" + scheme_prefix + "': " + err);
-        for (auto& child : batch) {
-            std::string child_url = scheme_prefix + "/" + child.name;
-            int match = glob_match(file_pattern.c_str(), child.name.c_str());
-            if (child.is_folder) {
-                if (recursive)
-                    GlobRecursive(backend, root_id, child.id, child_url, file_pattern, recursive,
-                                  results, tok);
-            } else {
-                if (match == 0)
-                    results.emplace_back(child_url);
-            }
-        }
-    } while (!cursor.empty());
+static GlobEntry ToGlobEntry(const CloudItem& c) {
+    GlobEntry e;
+    e.name = c.name;
+    e.id = c.id;
+    e.is_folder = c.is_folder;
+    return e;
+}
+
+// Fast path for "<prefix>/**/<name pattern>" on backends with a native deep
+// listing: one call instead of one per folder.  Items carry their full path, so
+// result URLs are built from the scheme root ("scheme://authority").
+void CloudFileSystem::GlobDeepList(ICloudBackend& backend, const std::string& root_id,
+                                   const std::string& folder_id, const std::string& scheme_prefix,
+                                   const std::string& name_pattern, vector<OpenFileInfo>& results,
+                                   const std::string& tok) {
+    const std::string pfx = backend.Scheme() + "://";
+    size_t auth_end = scheme_prefix.find('/', pfx.size());
+    std::string scheme_base =
+        (auth_end != std::string::npos) ? scheme_prefix.substr(0, auth_end) : scheme_prefix;
+    std::string err;
+    if (!backend.ListFolderRecursive(
+            root_id, folder_id, tok,
+            [&](const CloudItem& c) {
+                if (c.is_folder || c.path.empty())
+                    return;
+                if (GlobMatchName(name_pattern, c.name))
+                    results.emplace_back(scheme_base + c.path);
+            },
+            err))
+        throw IOException("cloudfs: cannot list '" + scheme_prefix + "': " + err);
 }
 
 vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
@@ -778,14 +793,16 @@ vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
     if (!GetToken(path, tok, err))
         throw IOException(fail + err);
 
-    // Split item_path into static prefix and glob portion
+    // Split item_path into the folder before the first wildcard and the
+    // pattern after it, which is matched one path segment at a time.
     auto star_pos = item_path.find_first_of("*?[");
     auto slash_before = item_path.rfind('/', star_pos);
     std::string static_prefix =
         (slash_before == std::string::npos) ? "/" : item_path.substr(0, slash_before);
-    std::string glob_part =
-        (slash_before == std::string::npos) ? item_path : item_path.substr(slash_before + 1);
-    bool recursive = glob_part.find("**") != std::string::npos;
+    const auto segments = GlobSegments(
+        (slash_before == std::string::npos) ? item_path : item_path.substr(slash_before + 1));
+    if (segments.empty())
+        return results;
 
     // Resolve starting folder
     CloudItem start_folder;
@@ -799,15 +816,27 @@ vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
     auto star_pos_in_path = path.find_first_of("*?[");
     std::string scheme_url_prefix = path.substr(0, path.rfind('/', star_pos_in_path));
 
-    // Strip leading **/ from file pattern
-    std::string file_pat = glob_part;
-    while (file_pat.size() >= 3 && file_pat.substr(0, 3) == "**/")
-        file_pat = file_pat.substr(3);
-    if (file_pat.empty())
-        file_pat = "*";
-
-    GlobRecursive(*b, root_id, start_folder.id, scheme_url_prefix, file_pat, recursive, results,
-                  tok);
+    // "**/<name>" (or a bare "**") only filters names, which a deep listing can do.
+    const bool deep_name_only =
+        segments[0] == "**" &&
+        (segments.size() == 1 || (segments.size() == 2 && segments[1] != "**"));
+    if (deep_name_only && b->Capabilities().supports_recursive_list) {
+        GlobDeepList(*b, root_id, start_folder.id, scheme_url_prefix,
+                     segments.size() == 2 ? segments[1] : "*", results, tok);
+    } else {
+        auto list = [&](const std::string& folder_id) {
+            std::vector<GlobEntry> entries;
+            auto add = [&](const CloudItem& c) { entries.push_back(ToGlobEntry(c)); };
+            std::string cursor;
+            do {
+                if (!b->ListFolder(root_id, folder_id, tok, add, cursor, err))
+                    throw IOException("cloudfs: cannot list '" + scheme_url_prefix + "': " + err);
+            } while (!cursor.empty());
+            return entries;
+        };
+        for (auto& rel : GlobExpand(segments, start_folder.id, list))
+            results.emplace_back(scheme_url_prefix + "/" + rel);
+    }
 
     std::sort(results.begin(), results.end());
     results.erase(std::unique(results.begin(), results.end(),
