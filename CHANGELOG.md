@@ -5,6 +5,11 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
+  evidence level per cell.
+
 ### Changed
 
 - `ls(url, pattern := ...)` filters folders too: a folder row appears only when
@@ -23,16 +28,12 @@ All notable changes to CloudFS are recorded here. The format follows
 - `ls()` and `du()` fetch the access token for every page instead of reusing the
   one captured when the query was bound, so a long recursive listing survives a
   token refresh and a prepared statement uses the current secret (#62).
-
 - `du()` on a file fails with "du: '<url>' is a file, not a directory" instead
   of a provider-specific listing error (#62).
-
 - `ls(NULL)`, `stat(NULL)` and `du(NULL)` fail with "<fn>: URL must not be NULL"
   instead of "No backend registered for URL: NULL" (#62).
-
 - `cloudfs_clear_cache()` rejects `NULL` and schemes that are not registered
   instead of answering "OK" (#62).
-
 - An HTTP request to a server that accepted the connection and then sent nothing
   hung for 2 minutes, and a query that made several such requests for much
   longer (#104). A request now fails after 30 s without data, with an error that
@@ -41,26 +42,6 @@ All notable changes to CloudFS are recorded here. The format follows
   (`SET cloudfs_http_timeout = 10`). The 2-minute limit per request now covers
   its last attempt too, instead of only the waits between attempts. SFTP is not
   covered yet.
-
-### Removed
-
-- `CopyItem` from `ICloudBackend` and all five backends that implemented it.
-  Nothing ever called it, so no server-side copy was reachable from SQL; the
-  implementations are in the git history if a caller is written.
-- The `ProviderCapabilities` flags `supports_range_reads`,
-  `supports_resumable_uploads` and `supports_server_side_copy`. No code read
-  them.
-- The `ListFolderRecursive` overrides for SharePoint, OneDrive, Google Drive and
-  SFTP. All four declare `supports_recursive_list = false`, which is the only
-  thing that routes to the method, so none of them ran.
-
-### Added
-
-- [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
-  evidence level per cell.
-
-### Fixed
-
 - Cached metadata is kept per secret. Two secrets scoped to different paths of
   the same root (`odfs://me/a` and `odfs://me/b` for two OneDrive accounts) no
   longer share one drive ID for 24 hours, and an existence check (`glob()`
@@ -77,6 +58,18 @@ All notable changes to CloudFS are recorded here. The format follows
   requested offset is rejected instead of copied into the buffer.
 - HTTP 416 and 404 while reading an open file now say that the file changed or
   was removed while being read, with the file's URL.
+
+### Removed
+
+- `CopyItem` from `ICloudBackend` and all five backends that implemented it.
+  Nothing ever called it, so no server-side copy was reachable from SQL; the
+  implementations are in the git history if a caller is written.
+- The `ProviderCapabilities` flags `supports_range_reads`,
+  `supports_resumable_uploads` and `supports_server_side_copy`. No code read
+  them.
+- The `ListFolderRecursive` overrides for SharePoint, OneDrive, Google Drive and
+  SFTP. All four declare `supports_recursive_list = false`, which is the only
+  thing that routes to the method, so none of them ran.
 
 ### Note on v0.2.0
 
