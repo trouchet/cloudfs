@@ -1,7 +1,8 @@
 # CloudFS benchmarks
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
-this directory currently holds the dataset generators and the runner.
+this directory currently holds the dataset generators, the runner and the
+aggregator.
 
 ## Datasets
 
@@ -104,6 +105,33 @@ a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
 `token`, `vfs_base`, `agent_version`) and the dataset as `ctx.dataset`. A
 workload that sets `needs_extension = True` refuses to start unless
 `$CLOUDFS_EXTENSION` or a build of the checkout exists.
+
+## Summaries
+
+```bash
+python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
+```
+
+writes `results/<run-id>/summary.json` (schema
+`benchmarks/schema/summary-1.0.json`). Every run gets a summary with a
+`classification`:
+
+- `valid`: the run passes `load_for_aggregation`, and only then is it
+  aggregated;
+- `invalid`: an integrity check failed, or the result files are unreadable or do
+  not validate (this wins over the other two);
+- `failed`: the workload raised, the run was interrupted, or it never finished;
+- `blocked`: a guardrail stopped it (a reason starting with `blocked:`).
+
+For a valid run, `duration_ns` and each workload metric get `n`, `median`, `mad`
+(median absolute deviation, unscaled), `mean`, `min`, `max` and `p50`; `p95`
+needs at least 30 values and `p99` at least 100, otherwise they are `null` and
+`omitted` says why. Percentiles interpolate linearly between the closest ranks.
+`throughput` divides the iteration count and each metric's total by the summed
+sample durations; `samples` counts planned, recorded, passed and failed samples
+and the error rate. Exit status: 0 when every run is valid, 1 when any is not
+(its summary is still written, without statistics), 2 when a directory does not
+exist.
 
 ## Tests
 
