@@ -2,6 +2,7 @@
 #include "cloudfs_extension.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -16,6 +17,8 @@
 #include "providers/sharepoint_backend.hpp"
 #include "providers/vfs_backend.hpp"
 
+#include <fstream>
+
 namespace duckdb {
 
 // Reject a missing required option with a uniform message.
@@ -24,6 +27,23 @@ static std::string Require(const SecretParams& p, const char* key, const char* w
     if (v.empty())
         throw InvalidInputException("%s: %s required", what, StringUtil::Upper(key));
     return v;
+}
+
+// vfs secret: TOKEN, and CA_CERT, a PEM file of the certificates to trust for
+// vfs+tls:// agents with a self-signed or private-CA certificate.  The file is
+// checked here so that a wrong path fails CREATE SECRET, not the first query.
+static std::shared_ptr<ICloudAuthProvider> MakeVFSAuth(const SecretParams& p) {
+    VFSCredential cred;
+    cred.token = Require(p, "token", "vfs");
+    if (cred.token.find_first_of("\r\n") != std::string::npos)
+        throw InvalidInputException("vfs: TOKEN must not contain a line break");
+    cred.ca_cert = p.Get("ca_cert");
+    if (!cred.ca_cert.empty()) {
+        std::ifstream pem(cred.ca_cert);
+        if (!pem)
+            throw InvalidInputException("vfs: CA_CERT '%s' cannot be read", cred.ca_cert);
+    }
+    return std::make_shared<VFSAuth>(std::move(cred));
 }
 
 // Fallback client for the Microsoft device-code login when CLIENT_ID is not
@@ -154,9 +174,21 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
                      });
 
     // ── VFS (cloudfs-agent) ───────────────────────────────────────────────────
-    secrets.Register(loader, "vfs", "token", {"token"}, [](const SecretParams& p) -> AuthPtr {
-        return std::make_shared<VFSAuth>(Require(p, "token", "vfs"));
-    });
+    secrets.Register(loader, "vfs", "token", {"token", "ca_cert"}, MakeVFSAuth);
+}
+
+// SET cloudfs_http_timeout.  The HTTP client is shared by every session of the
+// database and reads the database-wide value, so a session-only value would
+// show in current_setting() and do nothing: it is refused.  A plain RESET
+// only resets the session's copy, so the database's is written here too.
+static void SetHttpTimeout(ClientContext& context, SetScope scope, Value& parameter) {
+    if (scope == SetScope::SESSION || scope == SetScope::LOCAL)
+        throw InvalidInputException("%s applies to the whole database: use SET or SET GLOBAL",
+                                    CloudFileSystem::kHttpTimeoutSetting);
+    if (parameter.IsNull() || parameter.GetValue<int64_t>() < 1)
+        throw InvalidInputException("%s must be at least 1 (seconds)",
+                                    CloudFileSystem::kHttpTimeoutSetting);
+    DBConfig::GetConfig(context).SetOption(CloudFileSystem::kHttpTimeoutSetting, parameter);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -184,6 +216,13 @@ static void LoadInternal(ExtensionLoader& loader) {
     cfs->RegisterBackend(make_uniq<DropboxBackend>(cfs->GetHttpClient()));
     cfs->RegisterBackend(make_uniq<SFTPBackend>());
     cfs->RegisterBackend(make_uniq<VFSBackend>(cfs->GetHttpClient()));
+
+    DBConfig::GetConfig(db).AddExtensionOption(
+        CloudFileSystem::kHttpTimeoutSetting,
+        "Seconds an HTTP request (vfs://, spfs://, odfs://, gdfs://, dbxfs://) may go without "
+        "receiving data, connecting included, before it fails with a timeout",
+        LogicalType::BIGINT, Value::BIGINT(CloudHttpClient::kDefaultStallTimeoutS), SetHttpTimeout,
+        SetScope::GLOBAL);
 
     // ── 3. Register secret types for each provider ────────────────────────────
     RegisterSecretProviders(loader, cfs->GetSecrets());

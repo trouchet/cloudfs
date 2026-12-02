@@ -22,14 +22,20 @@ Environment:
                         (default: built from agent/ into a temporary directory)
 """
 
+import hashlib
+import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import duckdb
 
@@ -46,7 +52,10 @@ def find_extension():
     ]
     for path in candidates:
         if path and os.path.exists(path):
-            return path
+            # Absolute: tests that run a query in a child process start it in
+            # another directory, where a relative CLOUDFS_EXTENSION (as CI
+            # sets it) would not load.
+            return os.path.abspath(path)
     sys.exit("cloudfs.duckdb_extension not found: run `make release` or set CLOUDFS_EXTENSION")
 
 
@@ -512,6 +521,158 @@ class ExternalChangeTest(CloudfsTest):
         self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
 
 
+class MockAgent:
+    """A stand-in for cloudfs-agent that misbehaves on /v1/read in a scripted way.
+
+    /v1/stat reports `size` (default: the length of `data`); /v1/read answers
+    according to `mode`:
+      honest      206 with the requested bytes, like the real agent
+      chunked     206 with at most 1000 of the requested bytes (allowed by HTTP)
+      half        206 with half of the requested bytes, every time
+      empty       206 with no body
+      wrong-start 206 whose Content-Range starts 10 bytes after the request
+      416 / 404   that status
+    In every mode the requested range is clipped to `data`, and a range that
+    starts past its end gets 416, as from a file that shrank after its stat.
+    """
+
+    def __init__(self, data, mode, size=None):
+        self.data = data
+        self.mode = mode
+        self.size = len(data) if size is None else size
+        self.reads = 0
+        agent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body=b"", headers=()):
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                if url.path == "/v1/stat":
+                    path = parse_qs(url.query)["path"][0]
+                    item = {"path": path, "name": path.rsplit("/", 1)[-1], "size": agent.size, "is_dir": False}
+                    return self.reply(200, json.dumps(item).encode())
+                if url.path != "/v1/read":
+                    return self.reply(404)
+                agent.reads += 1
+                if agent.mode in ("416", "404"):
+                    return self.reply(int(agent.mode))
+                m = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                start, end = int(m.group(1)), min(int(m.group(2)), len(agent.data) - 1)
+                if start >= len(agent.data):
+                    return self.reply(416, headers=[("Content-Range", f"bytes */{len(agent.data)}")])
+                if agent.mode == "empty":
+                    return self.reply(206)
+                if agent.mode == "chunked":
+                    end = min(end, start + 999)
+                if agent.mode == "half":
+                    end = start + (end - start + 1) // 2 - 1
+                shown = start + 10 if agent.mode == "wrong-start" else start
+                body = agent.data[shown : end + 1]
+                if not body:  # no valid Content-Range for zero bytes
+                    return self.reply(206)
+                content_range = f"bytes {shown}-{shown + len(body) - 1}/{len(agent.data)}"
+                return self.reply(206, body, [("Content-Range", content_range)])
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"vfs://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ShortReadTest(unittest.TestCase):
+    """A read that gets fewer bytes than asked for is an error, never data (#58)."""
+
+    DATA = ("a,b\n" + "".join(f"{i},{i % 7}\n" for i in range(2000))).encode()
+    CSV = "read_csv('{url}', header=true, columns={{'a': 'BIGINT', 'b': 'BIGINT'}})"
+
+    def setUp(self):
+        self.agents = []
+
+    def tearDown(self):
+        for agent in self.agents:
+            agent.stop()
+
+    def agent(self, mode, size=None):
+        agent = MockAgent(self.DATA, mode, size)
+        self.agents.append(agent)
+        return agent
+
+    def run_query(self, sql, timeout=30):
+        """Runs `sql` in a child process, so a read that never ends fails the test instead of hanging it.
+
+        Returns {"rows": repr of the rows} or {"error": message}.
+        """
+        code = (
+            "import duckdb, json, sys\n"
+            "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+            f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+            "con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN 't')\")\n"
+            "try:\n"
+            "    print(json.dumps({'rows': repr(con.execute(sys.argv[1]).fetchall())}))\n"
+            "except duckdb.Error as e:\n"
+            "    print(json.dumps({'error': str(e)}))\n"
+        )
+        try:
+            proc = subprocess.run([sys.executable, "-c", code, sql], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.fail(f"query still running after {timeout} s: {sql}")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        return json.loads(proc.stdout)
+
+    def assertReadFails(self, agent, *fragments):
+        for query in ("SELECT md5(content) FROM read_text('{url}')", "SELECT sum(a) FROM " + self.CSV):
+            with self.subTest(query=query):
+                result = self.run_query(query.format(url=f"{agent.base}/f.csv"))
+                self.assertNotIn("rows", result, "a short read returned data")
+                for fragment in fragments:
+                    self.assertIn(fragment, result["error"])
+
+    def test_partial_responses_are_completed(self):
+        agent = self.agent("chunked")
+        url = f"{agent.base}/f.csv"
+        self.assertEqual(
+            self.run_query(f"SELECT sum(a), sum(b) FROM {self.CSV.format(url=url)}")["rows"], "[(1999000, 5995)]"
+        )
+        rows = self.run_query(f"SELECT md5(content) FROM read_text('{url}')")["rows"]
+        self.assertEqual(rows, repr([(hashlib.md5(self.DATA).hexdigest(),)]))
+
+    def test_half_response_is_an_error(self):
+        self.assertReadFails(self.agent("half"), "/f.csv", "changed while being read")
+
+    def test_empty_response_fails_fast(self):
+        agent = self.agent("empty")
+        self.assertReadFails(agent, "returned 0 of", "changed while being read")
+        self.assertLess(agent.reads, 20)
+
+    def test_file_shorter_than_its_stat(self):
+        agent = self.agent("honest", size=len(self.DATA) + 500)
+        self.assertReadFails(agent, "/f.csv", "changed while being read")
+        self.assertLess(agent.reads, 20)
+
+    def test_content_range_must_match_the_request(self):
+        self.assertReadFails(self.agent("wrong-start"), "/f.csv", "Content-Range")
+
+    def test_416_means_the_file_changed(self):
+        self.assertReadFails(self.agent("416"), "/f.csv", "changed while being read", "416")
+
+    def test_404_means_the_file_was_removed(self):
+        self.assertReadFails(self.agent("404"), "/f.csv", "was removed while being read", "404")
+
+
 class ErrorsTest(CloudfsTest):
     @classmethod
     def populate(cls, root):
@@ -650,6 +811,141 @@ class UnreadableFolderTest(CloudfsTest):
         self.assertEqual(rows, [(1,)])
 
 
+def make_self_signed_cert(directory):
+    """A self-signed certificate for 127.0.0.1, or None when openssl is missing."""
+    if not shutil.which("openssl"):
+        return None
+    cert, key = os.path.join(directory, "agent.pem"), os.path.join(directory, "agent.key")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=cloudfs-test",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
+class SystemTrustStoreTest(unittest.TestCase):
+    """HTTPS requests verify against the trust store of the machine they run on.
+
+    The released Linux binary is built on a RHEL-family image; the CA path
+    compiled into its curl does not exist on Debian or Ubuntu, where every
+    HTTPS request failed.  SSL_CERT_FILE names the bundle explicitly, so a
+    self-signed agent stands in for a cloud provider here.
+    """
+
+    def test_ssl_cert_file_is_the_trust_store(self):
+        directory = tempfile.mkdtemp(dir=WORKDIR)
+        pair = make_self_signed_cert(directory)
+        if pair is None:
+            self.skipTest("openssl not found")
+        cert, key = pair
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(root, "v.csv", "n\n1\n")
+        agent = Agent(AGENT_BIN, root, extra_args=("--tls", "--cert", cert, "--key", key))
+        try:
+            url = agent.base.replace("vfs://", "vfs+tls://") + "/v.csv"
+            code = (
+                "import duckdb\n"
+                "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+                f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+                f"con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')\")\n"
+                f"print(con.execute(\"SELECT n FROM read_csv('{url}')\").fetchall())\n"
+            )
+            env = dict(os.environ, SSL_CERT_FILE=cert)
+            env.pop("CURL_CA_BUNDLE", None)
+            proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+            self.assertEqual(proc.stdout.strip(), "[(1,)]")
+        finally:
+            agent.stop()
+
+
+class TLSTest(unittest.TestCase):
+    """vfs+tls:// against an agent with a self-signed certificate (#148)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(dir=WORKDIR)
+        pair = make_self_signed_cert(cls.dir)
+        if pair is None:
+            raise unittest.SkipTest("openssl not found")
+        cls.cert, key = pair
+        cls.agents = []
+        for value in (1, 2):
+            root = tempfile.mkdtemp(dir=WORKDIR)
+            write_file(root, "data/v.csv", f"n\n{value}\n")
+            agent = Agent(AGENT_BIN, root, extra_args=("--tls", "--cert", cls.cert, "--key", key))
+            agent.base = agent.base.replace("vfs://", "vfs+tls://")
+            cls.agents.append(agent)
+
+    @classmethod
+    def tearDownClass(cls):
+        for agent in cls.agents:
+            agent.stop()
+
+    def setUp(self):
+        self.con = connect()
+
+    def tearDown(self):
+        self.con.close()
+
+    def read(self, agent, rel="data/v.csv"):
+        return self.con.execute(f"SELECT n FROM read_csv('{agent.base}/{rel}')").fetchall()
+
+    def assertTLSFailure(self, sql):
+        with self.assertRaises(duckdb.Error) as ctx:
+            self.con.execute(sql).fetchall()
+        message = str(ctx.exception)
+        self.assertIn("certificate", message.lower())
+        self.assertIn("CA_CERT", message)  # says how to fix it
+        self.assertNotIn("No files found", message)
+
+    def test_ca_cert_trusts_the_agent(self):
+        a, _ = self.agents
+        self.con.execute(f"CREATE SECRET s (TYPE vfs, TOKEN '{TOKEN}', CA_CERT '{self.cert}')")
+        self.assertEqual(self.read(a), [(1,)])
+        self.assertEqual(self.read(a, "data/*.csv"), [(1,)])
+
+    def test_without_ca_cert_the_error_is_about_the_certificate(self):
+        a, _ = self.agents
+        self.con.execute(f"CREATE SECRET s (TYPE vfs, TOKEN '{TOKEN}')")
+        self.assertTLSFailure(f"SELECT * FROM read_csv('{a.base}/data/v.csv')")
+        self.assertTLSFailure(f"SELECT * FROM read_csv('{a.base}/data/*.csv')")
+
+    def test_ca_cert_applies_only_to_its_secret(self):
+        a, b = self.agents
+        self.con.execute(f"CREATE SECRET sa (TYPE vfs, TOKEN '{TOKEN}', CA_CERT '{self.cert}', SCOPE '{a.base}')")
+        self.con.execute(f"CREATE SECRET sb (TYPE vfs, TOKEN '{TOKEN}', SCOPE '{b.base}')")
+        self.assertEqual(self.read(a), [(1,)])
+        self.assertTLSFailure(f"SELECT * FROM read_csv('{b.base}/data/v.csv')")
+
+    def test_missing_ca_cert_file_is_rejected_when_the_secret_is_created(self):
+        missing = os.path.join(self.dir, "missing.pem")
+        with self.assertRaises(duckdb.Error) as ctx:
+            self.con.execute(f"CREATE SECRET s (TYPE vfs, TOKEN '{TOKEN}', CA_CERT '{missing}')")
+        self.assertIn(missing, str(ctx.exception))
+
+
 class SecretLifecycleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -746,6 +1042,310 @@ class SecretLifecycleTest(unittest.TestCase):
         finally:
             con_a.close()
             con_b.close()
+
+
+class SilentServerTest(unittest.TestCase):
+    """A server that accepts the connection and never answers (#104).
+
+    Before the fix each request waited 120 s, and a query makes several, so a
+    hung server or a firewall that drops packets froze the query for minutes.
+    Now a request with no data for cloudfs_http_timeout seconds fails, and
+    says so.
+    """
+
+    def setUp(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+        self.held = []
+        self.accepting = threading.Thread(target=self.accept, daemon=True)
+        self.accepting.start()
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+
+    def tearDown(self):
+        self.listener.close()
+        for conn in self.held:
+            conn.close()
+
+    def test_silent_server_fails_with_a_timeout(self):
+        url = f"vfs://127.0.0.1:{self.port}/x.csv"
+        code = (
+            "import duckdb\n"
+            "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+            f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+            "con.execute('SET cloudfs_http_timeout = 3')\n"
+            f"con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')\")\n"
+            "try:\n"
+            f"    con.execute(\"SELECT * FROM read_csv('{url}')\").fetchall()\n"
+            "except duckdb.Error as e:\n"
+            "    print(e)\n"
+            "else:\n"
+            "    print('no error')\n"
+        )
+        start = time.monotonic()
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        took = time.monotonic() - start
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        message = proc.stdout
+        self.assertIn("timed out: no data from the server for 3 s", message)
+        self.assertIn(url, message)
+        # 3 s of silence, plus loading DuckDB and the extension in the child.
+        self.assertLess(took, 15, message)
+
+
+# ─── Scenarios from the VFS/SFTP functional validation (#109) ─────────────────
+# Each class covers one group of the validation report.  Scenarios that fail
+# today because of an open defect are expectedFailure and name the issue;
+# remove the marker together with the fix.  Symbolic links (#97) and
+# unreadable folders (#106) are covered next to their fixes.
+
+
+def agent_request(agent, method, path, body=None, token=TOKEN):
+    """One raw HTTP request to the agent; returns (status, body)."""
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", agent.port, timeout=10)
+    try:
+        headers = {"Authorization": f"Bearer {token}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+class AgentInputTest(CloudfsTest):
+    """Path confinement and input validation at the agent's HTTP boundary."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "data/a.csv", "n\n1\n")
+        # A file next to the root, which no request may reach.
+        cls.neighbour = os.path.join(os.path.dirname(root), "neighbour-secret.txt")
+        write_file(os.path.dirname(root), "neighbour-secret.txt", "do not serve")
+
+    def test_traversal_stays_inside_the_root(self):
+        target = os.path.basename(self.neighbour)
+        for path in (f"../{target}", f"/../{target}", f"%2e%2e/{target}", f"/%2e%2e/%2e%2e/{target}", f"//{target}"):
+            for endpoint in ("read", "stat"):
+                with self.subTest(endpoint=endpoint, path=path):
+                    status, body = agent_request(self.agent, "GET", f"/v1/{endpoint}?path={path}")
+                    self.assertEqual(status, 404)
+                    self.assertNotIn(b"do not serve", body)
+        status, _ = agent_request(self.agent, "GET", "/v1/list?path=/../..")
+        self.assertEqual(status, 200)  # the root itself, never its parent
+
+    def test_traversal_through_sql_stays_inside_the_root(self):
+        target = os.path.basename(self.neighbour)
+        for url in (f"{self.base}/../{target}", f"{self.base}/data/../../{target}"):
+            with self.subTest(url=url):
+                try:
+                    rows = self.q(f"SELECT content FROM read_text('{url}')")
+                except duckdb.Error as e:
+                    rows = [(str(e),)]
+                self.assertFalse(any("do not serve" in str(r) for r in rows), rows)
+
+    def test_invalid_cursor_is_rejected(self):
+        for cursor in ("-1", "abc", "1.5"):
+            with self.subTest(cursor=cursor):
+                status, _ = agent_request(self.agent, "GET", f"/v1/list?path=/data&cursor={cursor}")
+                self.assertEqual(status, 400)
+
+    def test_malformed_json_is_rejected(self):
+        for endpoint in ("mkdir", "upload/start", "move"):
+            with self.subTest(endpoint=endpoint):
+                status, _ = agent_request(self.agent, "POST", f"/v1/{endpoint}", body="{not json")
+                self.assertEqual(status, 400)
+
+    def test_the_root_cannot_be_moved(self):
+        for body in ('{"from":"/","to":"/elsewhere"}', '{"from":"/data","to":"/"}'):
+            with self.subTest(body=body):
+                status, _ = agent_request(self.agent, "POST", "/v1/move", body=body)
+                self.assertEqual(status, 400)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "data", "a.csv")))
+
+    def test_requests_without_the_token_are_refused(self):
+        self.assertEqual(agent_request(self.agent, "GET", "/v1/stat?path=/data/a.csv", token="")[0], 401)
+        self.assertEqual(agent_request(self.agent, "GET", "/v1/stat?path=/data/a.csv", token="wrong")[0], 403)
+
+
+class MoreNamesTest(CloudfsTest):
+    """Names the URL parser could mistake for a query string or a glob class."""
+
+    NAMES = ["what?.csv", "[draft].csv", "two  spaces.csv"]
+
+    @classmethod
+    def populate(cls, root):
+        for i, name in enumerate(cls.NAMES):
+            write_file(root, f"names/{name}", f"n\n{i + 1}\n")
+
+    def test_listed(self):
+        names = {r[0] for r in self.q(f"SELECT name FROM ls('{self.base}/names/')")}
+        self.assertEqual(names, set(self.NAMES))
+
+    def test_read_two_spaces(self):
+        self.assertEqual(self.q(f"SELECT n FROM read_csv('{self.base}/names/two  spaces.csv')"), [(3,)])
+
+    def test_read_question_mark(self):
+        self.assertEqual(self.q(f"SELECT n FROM read_csv('{self.base}/names/what?.csv')"), [(1,)])
+
+    def test_read_brackets(self):
+        self.assertEqual(self.q(f"SELECT n FROM read_csv('{self.base}/names/[draft].csv')"), [(2,)])
+
+
+class ConcurrentReadTest(CloudfsTest):
+    @classmethod
+    def populate(cls, root):
+        local = duckdb.connect()
+        local.execute(
+            f"COPY (SELECT i, i * 2 AS j, repeat('x', 50) AS pad FROM range(500000) t(i)) "
+            f"TO '{os.path.join(root, 'big.parquet')}' (FORMAT parquet, ROW_GROUP_SIZE 50000)"
+        )
+        local.close()
+
+    def test_parquet_with_eight_threads(self):
+        self.con.execute("SET threads = 8")
+        try:
+            rows = self.q(f"SELECT count(*), sum(i), sum(j) FROM read_parquet('{self.base}/big.parquet')")
+        finally:
+            self.con.execute("RESET threads")
+        n = 500000
+        self.assertEqual(rows, [(n, n * (n - 1) // 2, n * (n - 1))])
+
+
+class CachedMetadataChangeTest(CloudfsTest):
+    """A file changed outside CloudFS while its metadata is cached."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "data/grow.csv", "n\n1\n")
+
+    def test_grown_file_is_read_in_full(self):
+        url = f"{self.base}/data/grow.csv"
+        self.assertEqual(self.q(f"SELECT sum(n) FROM read_csv('{url}')"), [(1,)])
+        write_file(self.root, "data/grow.csv", "n\n1\n2\n3\n")
+        self.assertEqual(self.q(f"SELECT sum(n) FROM read_csv('{url}')"), [(6,)])
+
+
+class FailingWriteTest(CloudfsTest):
+    """What a failed COPY leaves at the destination."""
+
+    # ~16 MB before the error, so at least one chunk has been uploaded.
+    FAILING = (
+        "SELECT CASE WHEN i < 150000 THEN i ELSE error('boom') END AS n, repeat('x', 100) AS pad "
+        "FROM range(200000) t(i)"
+    )
+
+    @classmethod
+    def populate(cls, root):
+        os.makedirs(os.path.join(root, "out"))
+
+    def setUp(self):
+        write_file(self.root, "out/keep.csv", "n\n42\n")
+
+    def test_failed_overwrite_keeps_the_original_with_a_temporary_file(self):
+        self.assertFails(f"COPY ({self.FAILING}) TO '{self.base}/out/keep.csv'", "boom")
+        with open(os.path.join(self.root, "out", "keep.csv")) as f:
+            self.assertEqual(f.read(), "n\n42\n")
+        self.assertEqual(os.listdir(os.path.join(self.root, "out")), ["keep.csv"])
+
+    def test_failed_overwrite_without_temporary_file_leaves_no_partial_file(self):
+        self.assertFails(f"COPY ({self.FAILING}) TO '{self.base}/out/keep.csv' (USE_TMP_FILE false)", "boom")
+        # The original is gone (it was truncated when the upload started), but
+        # the aborted upload must not leave a partial file in its place.
+        self.assertEqual(os.listdir(os.path.join(self.root, "out")), [])
+
+
+class UploadVisibilityTest(CloudfsTest):
+    """Characterises when an upload becomes visible; see #107 for the documentation."""
+
+    @classmethod
+    def populate(cls, root):
+        os.makedirs(os.path.join(root, "out"))
+
+    def test_partial_upload_is_visible_under_its_final_name(self):
+        status, body = agent_request(self.agent, "POST", "/v1/upload/start", body='{"path":"/out/v.bin","size":"-1"}')
+        self.assertEqual(status, 200)
+        import json
+
+        session = json.loads(body)["session_id"]
+        status, _ = agent_request(self.agent, "PUT", f"/v1/upload/chunk?session={session}&offset=0", body="abc")
+        self.assertEqual(status, 202)
+        # The agent writes in place: the destination exists, with the bytes
+        # received so far, before the upload finishes.
+        self.assertEqual(self.q(f"SELECT size FROM stat('{self.base}/out/v.bin')"), [(3,)])
+        status, _ = agent_request(self.agent, "POST", f"/v1/upload/finish?session={session}", body="de")
+        self.assertEqual(status, 201)
+        with open(os.path.join(self.root, "out", "v.bin"), "rb") as f:
+            self.assertEqual(f.read(), b"abcde")
+
+
+class AgentFailureTest(unittest.TestCase):
+    """The agent stops, or stops answering, while a client is using it."""
+
+    def run_query(self, sql, timeout):
+        """Run sql in a child process; returns (finished, exit code, output)."""
+        code = (
+            "import duckdb, sys\n"
+            "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+            f"con.execute({repr('LOAD ' + repr(EXTENSION))})\n"
+            f"con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')\")\n"
+            f"con.execute({sql!r}).fetchall()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=WORKDIR
+        )
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            return True, proc.returncode, out.decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return False, None, ""
+
+    def test_agent_stopped_between_queries(self):
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(root, "a.csv", "n\n1\n")
+        agent = Agent(AGENT_BIN, root)
+        con = connect()
+        try:
+            con.execute(f"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')")
+            self.assertEqual(con.execute(f"SELECT n FROM read_csv('{agent.base}/a.csv')").fetchall(), [(1,)])
+            agent.stop()
+            with self.assertRaises(duckdb.Error) as ctx:
+                con.execute(f"SELECT n FROM read_csv('{agent.base}/data/b.csv')").fetchall()
+            self.assertNotIn("No files found", str(ctx.exception))
+        finally:
+            con.close()
+            if agent.proc.poll() is None:
+                agent.stop()
+
+    def test_silent_agent_fails_after_the_default_timeout(self):
+        # Accepts connections and never answers.  With the default
+        # cloudfs_http_timeout of 30 s the query must fail soon after it; the
+        # margin covers starting DuckDB in the child.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(8)
+            port = listener.getsockname()[1]
+            url = f"vfs://127.0.0.1:{port}/a.csv"
+            finished, code, out = self.run_query(f"SELECT * FROM read_csv('{url}')", timeout=45)
+        self.assertTrue(finished, "the query was still waiting after 45 s")
+        self.assertIn("timed out", out)
+        # It must fail because of the agent, not before reaching it (a child
+        # that cannot load the extension also finishes quickly).
+        self.assertNotEqual(code, 0)
+        self.assertIn(url, out)
 
 
 if __name__ == "__main__":

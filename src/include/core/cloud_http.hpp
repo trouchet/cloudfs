@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "core/cloud_metrics.hpp"
+
 #include <chrono>
 #include <functional>
 #include <string>
@@ -26,6 +28,10 @@ struct HttpRequest {
     std::string body; // for POST/PUT with string body
     const char* body_data = nullptr;
     int64_t body_size = 0; // for PUT with binary body
+    // PEM file of CA certificates to verify the server with, instead of the
+    // system store (CURLOPT_CAINFO).  Empty: the system store.  Only the VFS
+    // backend sets it, from the vfs secret's CA_CERT.
+    std::string ca_info;
 
     // Range request helpers
     void SetRange(int64_t offset, int64_t length) {
@@ -85,6 +91,8 @@ struct HttpResponse {
 // Shared libcurl wrapper with:
 //   - retry of 429/5xx with exponential backoff or the server's Retry-After,
 //     bounded per wait (max_wait_ms) and per call (max_elapsed_ms)
+//   - a request that receives nothing for the stall timeout fails, and is
+//     not retried; no attempt outlives the call's max_elapsed_ms
 //   - direct-to-buffer range reads (zero-copy for Parquet footer reads)
 //   - connection reuse (CURLOPT_TCP_KEEPALIVE)
 //   - follow redirects (for pre-auth URL hops)
@@ -95,7 +103,9 @@ struct CloudRetryPolicy {
     int initial_wait_ms = 500;
     double backoff_factor = 2.0;
     int max_wait_ms = 30000;
-    // Upper bound on the whole call, waits included.
+    // Upper bound on the whole call, attempts and waits included: each
+    // attempt's curl timeout is what is left of it, and a retry is only
+    // started with at least a second to run.
     int max_elapsed_ms = 120000;
     std::vector<int> retryable = {429, 500, 502, 503, 504};
     // How to wait between attempts; unset means std::this_thread::sleep_for.
@@ -103,10 +113,31 @@ struct CloudRetryPolicy {
     std::function<void(int ms)> sleep_for_ms;
 };
 
+// The PEM bundle of trusted CAs to give curl: $SSL_CERT_FILE or
+// $CURL_CA_BUNDLE when set to a file, else the first bundle found at the
+// usual Linux and macOS locations.  Empty when there is none, which leaves
+// curl's built-in default.  Takes the environment and the filesystem as
+// arguments so it can be tested; SystemCABundle() is the real thing.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file);
+
+// FindCABundle() over the process environment and filesystem, looked up once.
+const std::string& SystemCABundle();
+
+// Points a curl handle at the CAs to verify servers with: `ca_info` when
+// given, else SystemCABundle().  Every handle that makes an HTTPS request
+// goes through this.
+void UseTrustStore(CURL* c, const std::string& ca_info = "");
+
 // Parses an HTTP Retry-After value (RFC 9110 §10.2.3): delay-seconds or an
 // IMF-fixdate.  Returns the wait in milliseconds (0 for a date in the past),
 // or -1 when the value is absent or invalid.
 int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::time_point now);
+
+// The first byte position of a Content-Range value of the form
+// "bytes <first>-<last>/<total or *>" (RFC 9110 §14.4), or -1 when the value
+// is absent, unsatisfied ("bytes */<total>") or malformed.
+int64_t ParseContentRangeStart(const std::string& value);
 
 class CloudHttpClient {
   public:
@@ -118,11 +149,24 @@ class CloudHttpClient {
                          const CloudRetryPolicy& policy = CloudRetryPolicy());
 
     // Optimized range read: writes directly into caller's buffer.
-    // Returns bytes written, or -1 on error.
-    // Falls back to full download if server returns 200 instead of 206.
+    // Returns bytes written, or -1 on error.  A 206 may hold fewer bytes than
+    // asked for: the caller checks the count.  A 206 whose Content-Range does
+    // not start at `offset` is an error.  A 200 (Range ignored) is accepted
+    // only at offset 0.
+    // `ca_info` as in HttpRequest.
     int64_t ReadRange(const std::string& url, const std::string& access_token, int64_t offset,
                       int64_t length, char* out_buffer, std::string& err,
-                      const CloudRetryPolicy& policy = CloudRetryPolicy());
+                      const CloudRetryPolicy& policy = CloudRetryPolicy(),
+                      const std::string& ca_info = "");
+
+    // Seconds a request may go without receiving any data, connecting
+    // included, before it fails with "timed out: no data from the server".
+    // Read before every attempt, so a setting changed with SET applies to
+    // the next request.  Unset or < 1: kDefaultStallTimeoutS.
+    static constexpr int64_t kDefaultStallTimeoutS = 30;
+    void SetStallTimeout(std::function<int64_t()> seconds) {
+        stall_timeout_s_ = std::move(seconds);
+    }
 
     // Convenience wrappers
     HttpResponse Get(const std::string& url, const std::string& token,
@@ -135,6 +179,9 @@ class CloudHttpClient {
     HttpResponse Patch(const std::string& url, const std::string& token, const std::string& body,
                        const std::string& ct = "application/json");
 
+    // Counters of the requests made through this client; off by default.
+    HttpMetrics& Metrics() { return metrics_; }
+
   private:
     static size_t WriteCb(char* p, size_t s, size_t n, void* ud);
     static size_t WriteBufCb(char* p, size_t s, size_t n, void* ud);
@@ -143,6 +190,10 @@ class CloudHttpClient {
     CURL* MakeCurl(HttpResponse& resp);
 
     bool ShouldRetry(long status, const CloudRetryPolicy& policy);
+    int64_t StallTimeoutS() const;
+
+    std::function<int64_t()> stall_timeout_s_;
+    HttpMetrics metrics_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

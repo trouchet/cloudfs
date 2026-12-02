@@ -1,0 +1,109 @@
+"""The workload interface and the registry of workloads by ID.
+
+A workload is a class with a unique ``id`` and four methods, called by the
+runner in this order::
+
+    setup(ctx)                       once, before any iteration
+    output = run_sample(ctx)         once per iteration; this call is timed
+    correctness = verify(ctx, output)  after each iteration, not timed
+    teardown(ctx)                    once, always, even after a failure
+
+``run_sample`` returns whatever ``verify`` needs.  To record numeric metrics
+of the iteration (bytes read, requests, ...), return ``Output(value,
+metrics={...})`` instead; ``verify`` then receives ``value``.  ``verify``
+returns a ``Correctness``; one that did not pass makes the whole run invalid.
+"""
+
+import dataclasses
+
+
+@dataclasses.dataclass(frozen=True)
+class Correctness:
+    """The integrity check of one iteration (RFC §7.7)."""
+
+    passed: bool
+    detail: str = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Output:
+    """What ``run_sample`` may return to attach metrics to its iteration."""
+
+    value: object = None
+    metrics: dict = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class Context:
+    """What a workload sees of the run.  ``state`` is free for the workload's use."""
+
+    run_id: str
+    config: object  # config.RunConfig
+    params: dict
+    workdir: str
+    state: dict = dataclasses.field(default_factory=dict)
+
+
+class Workload:
+    """Base class of workloads.  Subclasses set ``id`` and implement ``run_sample`` and ``verify``."""
+
+    id = None
+
+    def setup(self, ctx):
+        pass
+
+    def run_sample(self, ctx):
+        raise NotImplementedError
+
+    def verify(self, ctx, output):
+        # No default: a workload that does not check its result cannot be trusted.
+        raise NotImplementedError
+
+    def teardown(self, ctx):
+        pass
+
+
+class UnknownWorkload(KeyError):
+    def __str__(self):
+        return self.args[0]
+
+
+class Registry:
+    def __init__(self):
+        self._by_id = {}
+
+    def register(self, cls):
+        """Register a workload class; usable as a class decorator."""
+        if not cls.id:
+            raise ValueError(f"{cls.__name__} has no id")
+        if cls.id in self._by_id:
+            raise ValueError(f"workload id {cls.id!r} is already registered")
+        self._by_id[cls.id] = cls
+        return cls
+
+    def get(self, workload_id):
+        try:
+            return self._by_id[workload_id]
+        except KeyError:
+            known = ", ".join(self.ids()) or "none"
+            raise UnknownWorkload(f"unknown workload {workload_id!r} (known: {known})") from None
+
+    def ids(self):
+        return sorted(self._by_id)
+
+
+REGISTRY = Registry()
+register = REGISTRY.register
+
+
+@register
+class NoopWorkload(Workload):
+    """Does nothing.  Measures the runner's own per-iteration overhead."""
+
+    id = "noop"
+
+    def run_sample(self, ctx):
+        return None
+
+    def verify(self, ctx, output):
+        return Correctness(passed=output is None)

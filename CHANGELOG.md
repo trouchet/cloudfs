@@ -5,6 +5,17 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- An HTTP request to a server that accepted the connection and then sent nothing
+  hung for 2 minutes, and a query that made several such requests for much
+  longer (#104). A request now fails after 30 s without data, with an error that
+  says `timed out: no data from the server for 30 s`, and is not retried. The
+  new `cloudfs_http_timeout` setting changes the 30 s
+  (`SET cloudfs_http_timeout = 10`). The 2-minute limit per request now covers
+  its last attempt too, instead of only the waits between attempts. SFTP is not
+  covered yet.
+
 ### Removed
 
 - `CopyItem` from `ICloudBackend` and all five backends that implemented it.
@@ -29,6 +40,17 @@ All notable changes to CloudFS are recorded here. The format follows
   longer share one drive ID for 24 hours, and an existence check (`glob()`
   without wildcards) no longer answers from the cache after `DROP SECRET` or for
   a secret replaced with other credentials.
+- A read that gets fewer bytes than it asked for is an error, never data
+  ([#58](https://github.com/trouchet/cloudfs/issues/58)). A file that changed on
+  the server while DuckDB was reading it used to come back with the wrong
+  content, or hang `read_csv` in a loop of empty requests. A partial response is
+  now completed with further requests, and if the bytes still fall short the
+  query fails with "the file changed while being read". This covers SFTP end of
+  file as well.
+- A `206 Partial Content` response whose `Content-Range` does not start at the
+  requested offset is rejected instead of copied into the buffer.
+- HTTP 416 and 404 while reading an open file now say that the file changed or
+  was removed while being read, with the file's URL.
 
 ### Note on v0.2.0
 

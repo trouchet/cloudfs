@@ -10,6 +10,10 @@
 #include <sstream>
 #include <thread>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include <curl/curl.h>
 
 namespace duckdb {
@@ -65,11 +69,8 @@ CURL* CloudHttpClient::MakeCurl(HttpResponse& resp) {
     // Security: verify both peer certificate AND hostname
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L); // Verify hostname matches cert
-
-    // Timeout strategy: separate connection and total timeouts
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L); // 30s connection timeout
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);             // 120s total timeout
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);              // Thread-safe, no signals
+    UseTrustStore(c);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L); // Thread-safe, no signals
 
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
@@ -91,6 +92,91 @@ CloudHttpClient::~CloudHttpClient() {}
 
 bool CloudHttpClient::ShouldRetry(long status, const CloudRetryPolicy& p) {
     return std::find(p.retryable.begin(), p.retryable.end(), (int)status) != p.retryable.end();
+}
+
+// ─── Trust store ──────────────────────────────────────────────────────────────
+// The Linux binary is built on a RHEL-family image and links curl statically,
+// so the CA path compiled into it is /etc/pki/tls/certs/ca-bundle.crt.  On
+// Debian, Ubuntu, Alpine or openSUSE that file does not exist and every HTTPS
+// request failed with "problem with the SSL CA cert".  The bundle is found at
+// run time instead, as DuckDB's httpfs does.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file) {
+    for (const char* var : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
+        const std::string path = getenv_fn(var);
+        if (!path.empty() && is_file(path))
+            return path;
+    }
+    static const char* kBundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Gentoo
+        "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL, CentOS
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL 7+
+        "/etc/ssl/ca-bundle.pem",                            // openSUSE
+        "/etc/pki/tls/cacert.pem",                           // OpenELEC
+        "/etc/ssl/cert.pem",                                 // Alpine, macOS, BSD
+    };
+    for (const char* path : kBundles)
+        if (is_file(path))
+            return path;
+    return "";
+}
+
+const std::string& SystemCABundle() {
+#ifdef _WIN32
+    // curl on Windows verifies against the system certificate store.
+    static const std::string bundle;
+#else
+    static const std::string bundle = FindCABundle(
+        [](const char* var) {
+            const char* v = std::getenv(var);
+            return std::string(v ? v : "");
+        },
+        [](const std::string& path) {
+            struct stat st;
+            return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+        });
+#endif
+    return bundle;
+}
+
+void UseTrustStore(CURL* c, const std::string& ca_info) {
+    const std::string& ca = ca_info.empty() ? SystemCABundle() : ca_info;
+    if (!ca.empty())
+        curl_easy_setopt(c, CURLOPT_CAINFO, ca.c_str());
+}
+
+// ─── Timeouts ─────────────────────────────────────────────────────────────────
+int64_t CloudHttpClient::StallTimeoutS() const {
+    const int64_t s = stall_timeout_s_ ? stall_timeout_s_() : 0;
+    return s >= 1 ? s : kDefaultStallTimeoutS;
+}
+
+// The time limits of one attempt.  Connecting may take `stall_s`, and so may
+// any stretch without data afterwards (under 1 byte/s for that long), which is
+// how a server that accepted the connection and went silent is detected.  The
+// whole attempt may take `attempt_ms`, what is left of the call's budget, so a
+// slow but steady transfer still ends with the call.
+static void ApplyTimeouts(CURL* c, int64_t stall_s, int64_t attempt_ms) {
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)(stall_s * 1000));
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)stall_s);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)attempt_ms);
+}
+
+// Which limit ended an attempt that failed with CURLE_OPERATION_TIMEDOUT,
+// in words.  Call before curl_easy_cleanup().
+static std::string TimeoutCause(CURL* c, int64_t stall_s, int64_t attempt_ms) {
+    curl_off_t pretransfer_us = 0;
+    curl_off_t total_us = 0;
+    curl_easy_getinfo(c, CURLINFO_PRETRANSFER_TIME_T, &pretransfer_us);
+    curl_easy_getinfo(c, CURLINFO_TOTAL_TIME_T, &total_us);
+    if (total_us / 1000 + 100 >= attempt_ms)
+        return "timed out: the request did not finish within " + std::to_string(attempt_ms) +
+               " ms, the time left of the limit for the whole call";
+    const std::string setting = " s (cloudfs_http_timeout)";
+    if (pretransfer_us == 0)
+        return "timed out: no connection to the server within " + std::to_string(stall_s) + setting;
+    return "timed out: no data from the server for " + std::to_string(stall_s) + setting;
 }
 
 // ─── Retry timing ─────────────────────────────────────────────────────────────
@@ -151,14 +237,36 @@ int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::t
     return std::max<int64_t>(0, at_s * 1000 - now_ms);
 }
 
+int64_t ParseContentRangeStart(const std::string& value) {
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string::npos || value.size() - first < 6)
+        return -1;
+    std::string unit = value.substr(first, 6);
+    std::transform(unit.begin(), unit.end(), unit.begin(), ::tolower);
+    if (unit != "bytes ")
+        return -1;
+    const auto dash = value.find('-', first + 6);
+    const auto slash = value.find('/', first + 6);
+    if (dash == std::string::npos || slash == std::string::npos || slash < dash)
+        return -1;
+    const std::string start = value.substr(first + 6, dash - first - 6);
+    const std::string last = value.substr(dash + 1, slash - dash - 1);
+    if (!AllDigits(start) || !AllDigits(last) || start.size() > 18 || last.size() > 18)
+        return -1;
+    const int64_t from = std::stoll(start);
+    return std::stoll(last) < from ? -1 : from;
+}
+
 // Paces the attempts of one call: how long to wait before the next one, and
 // when to stop.  Waits follow the server's Retry-After when it sends one and
 // exponential backoff with jitter otherwise.  Both the single wait and the
 // whole call are bounded by the policy.
+// Every wait and early stop is reported to `metrics` when given; injected
+// waits count the same as real ones.
 class RetryClock {
   public:
-    explicit RetryClock(const CloudRetryPolicy& p)
-        : p_(p), start_(std::chrono::steady_clock::now()) {}
+    RetryClock(const CloudRetryPolicy& p, HttpMetrics* metrics)
+        : p_(p), metrics_(metrics), start_(std::chrono::steady_clock::now()) {}
 
     // Waits before attempt `attempt + 1` and returns true, or returns false
     // and explains why in `note` when it must not retry.
@@ -167,8 +275,12 @@ class RetryClock {
         const int64_t asked =
             resp ? ParseRetryAfterMs(resp->header("retry-after"), std::chrono::system_clock::now())
                  : -1;
+        if (asked >= 0 && metrics_)
+            metrics_->RecordRetryAfterReceived();
         if (asked >= 0) {
             if (asked > p_.max_wait_ms) {
+                if (metrics_)
+                    metrics_->RecordRetryStopped(HttpRetryStop::kWaitTooLong);
                 note = "retries stopped: the server asked to wait " + std::to_string(asked / 1000) +
                        " s (Retry-After), more than the limit of " +
                        std::to_string(p_.max_wait_ms / 1000) + " s";
@@ -182,10 +294,13 @@ class RetryClock {
             const int64_t jitter = (ms * 20) / 100;
             ms = std::max<int64_t>(0, ms + (rand() % (jitter * 2 + 1)) - jitter);
         }
-        if (Elapsed() + ms > p_.max_elapsed_ms) {
+        // The attempt after the wait needs time to run, or it can only fail.
+        if (Elapsed() + ms + kMinAttemptMs > p_.max_elapsed_ms) {
+            if (metrics_)
+                metrics_->RecordRetryStopped(HttpRetryStop::kElapsed);
             note = "retries stopped: waiting " + std::to_string(ms) +
-                   " ms more would pass the limit of " + std::to_string(p_.max_elapsed_ms) +
-                   " ms for the whole request";
+                   " ms would leave less than 1 s of the limit of " +
+                   std::to_string(p_.max_elapsed_ms) + " ms for the whole request";
             return false;
         }
         if (p_.sleep_for_ms) {
@@ -194,26 +309,71 @@ class RetryClock {
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         }
+        if (metrics_)
+            metrics_->RecordRetry(resp != nullptr, asked >= 0, ms);
         return true;
     }
 
+    // What the next attempt may take: the rest of the call's budget.
+    int64_t Remaining() const { return std::max<int64_t>(1, p_.max_elapsed_ms - Elapsed()); }
+
   private:
+    static constexpr int64_t kMinAttemptMs = 1000;
+
     int64_t Elapsed() const {
         const auto real = std::chrono::steady_clock::now() - start_;
         return std::chrono::duration_cast<std::chrono::milliseconds>(real).count() + injected_ms_;
     }
 
     const CloudRetryPolicy& p_;
+    HttpMetrics* metrics_;
     std::chrono::steady_clock::time_point start_;
     int64_t injected_ms_ = 0; // waits a test recorded instead of sleeping
 };
 
+// ─── Metrics ──────────────────────────────────────────────────────────────────
+static_assert(CURL_LAST <= kCurlCodeSlots, "kCurlCodeSlots must hold every CURLcode");
+
+static int64_t TimeInfoUs(CURL* c, CURLINFO what) {
+    curl_off_t us = 0;
+    return curl_easy_getinfo(c, what, &us) == CURLE_OK ? (int64_t)us : -1;
+}
+
+// Reports one finished curl_easy_perform() on `c`.
+static void RecordAttempt(HttpMetrics& metrics, CURL* c, HttpEndpoint endpoint, CURLcode rc,
+                          long status) {
+    HttpAttemptSample s;
+    s.endpoint = endpoint;
+    s.curl_code = (int)rc;
+    s.status = status;
+    curl_off_t bytes = 0;
+    if (curl_easy_getinfo(c, CURLINFO_SIZE_UPLOAD_T, &bytes) == CURLE_OK)
+        s.bytes_sent = (int64_t)bytes;
+    if (curl_easy_getinfo(c, CURLINFO_SIZE_DOWNLOAD_T, &bytes) == CURLE_OK)
+        s.bytes_received = (int64_t)bytes;
+    long connects = 0;
+    if (curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &connects) == CURLE_OK)
+        s.new_connections = connects;
+    s.connect_us = TimeInfoUs(c, CURLINFO_CONNECT_TIME_T);
+    s.time_to_first_byte_us = TimeInfoUs(c, CURLINFO_STARTTRANSFER_TIME_T);
+    s.total_us = TimeInfoUs(c, CURLINFO_TOTAL_TIME_T);
+    metrics.RecordAttempt(s);
+}
+
 // ─── Execute ──────────────────────────────────────────────────────────────────
 HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPolicy& policy) {
-    RetryClock clock(policy);
+    // Decided once per call, so its attempts are counted with its request.
+    const bool metered = metrics_.Enabled();
+    const HttpEndpoint endpoint = metered ? ClassifyEndpoint(req.url) : HttpEndpoint::kOther;
+    if (metered)
+        metrics_.RecordRequest(endpoint);
+    RetryClock clock(policy, metered ? &metrics_ : nullptr);
     for (int attempt = 0;; ++attempt) {
         HttpResponse resp;
         CURL* c = MakeCurl(resp);
+        const int64_t stall_s = StallTimeoutS();
+        const int64_t attempt_ms = clock.Remaining();
+        ApplyTimeouts(c, stall_s, attempt_ms);
         curl_easy_setopt(c, CURLOPT_URL, req.url.c_str());
 
         if (req.method == "POST") {
@@ -240,18 +400,30 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
         auto* hdrs = BuildHeaders(req.headers);
         if (hdrs)
             curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+        if (!req.ca_info.empty())
+            UseTrustStore(c, req.ca_info); // replaces the system store MakeCurl set
 
         CURLcode rc = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp.status);
+        if (metered)
+            RecordAttempt(metrics_, c, endpoint, rc, resp.status);
+        if (rc != CURLE_OK)
+            resp.error = curl_easy_strerror(rc);
+        if (rc == CURLE_OPERATION_TIMEDOUT)
+            resp.error += "; " + TimeoutCause(c, stall_s, attempt_ms);
         if (hdrs)
             curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
 
         if (rc != CURLE_OK) {
-            resp.error = curl_easy_strerror(rc);
-            const bool retryable_curl =
-                rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT ||
-                rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_SEND_ERROR || rc == CURLE_RECV_ERROR;
+            // Headers may have arrived before the failure; a cut-off body is
+            // still no response.
+            resp.status = 0;
+            // A timeout is not retried: the server already had the whole
+            // stall timeout to answer, and the call's budget may be spent.
+            const bool retryable_curl = rc == CURLE_COULDNT_RESOLVE_HOST ||
+                                        rc == CURLE_COULDNT_CONNECT || rc == CURLE_SEND_ERROR ||
+                                        rc == CURLE_RECV_ERROR;
             if (retryable_curl && attempt < policy.max_retries &&
                 clock.Wait(attempt, nullptr, resp.retry_note))
                 continue;
@@ -268,8 +440,15 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
 // ─── ReadRange ────────────────────────────────────────────────────────────────
 int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& access_token,
                                    int64_t offset, int64_t length, char* out_buffer,
-                                   std::string& err, const CloudRetryPolicy& policy) {
-    RetryClock clock(policy);
+                                   std::string& err, const CloudRetryPolicy& policy,
+                                   const std::string& ca_info) {
+    const bool metered = metrics_.Enabled();
+    const HttpEndpoint endpoint = metered ? ClassifyEndpoint(url) : HttpEndpoint::kOther;
+    if (metered) {
+        metrics_.RecordRequest(endpoint);
+        metrics_.RecordRangeRequest(length);
+    }
+    RetryClock clock(policy, metered ? &metrics_ : nullptr);
     for (int attempt = 0; attempt <= policy.max_retries; ++attempt) {
         int64_t written = 0;
         BufCtx ctx{out_buffer, length, &written};
@@ -281,10 +460,10 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         // Security: verify both peer certificate AND hostname
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
-
-        // Timeout strategy: separate connection and total timeouts
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
+        UseTrustStore(c, ca_info);
+        const int64_t stall_s = StallTimeoutS();
+        const int64_t attempt_ms = clock.Remaining();
+        ApplyTimeouts(c, stall_s, attempt_ms);
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
@@ -307,13 +486,20 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         CURLcode rc = curl_easy_perform(c);
         long status = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        if (metered)
+            RecordAttempt(metrics_, c, endpoint, rc, status);
+        if (rc != CURLE_OK)
+            err = std::string("curl: ") + curl_easy_strerror(rc);
+        if (rc == CURLE_OPERATION_TIMEDOUT)
+            err += "; " + TimeoutCause(c, stall_s, attempt_ms);
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
 
         std::string note;
         if (rc != CURLE_OK) {
-            err = std::string("curl: ") + curl_easy_strerror(rc);
-            if (attempt < policy.max_retries && clock.Wait(attempt, nullptr, note))
+            // A timeout is not retried, as in Execute().
+            if (rc != CURLE_OPERATION_TIMEDOUT && attempt < policy.max_retries &&
+                clock.Wait(attempt, nullptr, note))
                 continue;
             if (!note.empty())
                 err += " (" + note + ")";
@@ -329,7 +515,18 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
 
         // Strict range read handling: we expect 206 Partial Content
         if (status == 206) {
-            return written; // ideal path: server honored Range header
+            // The server honoured Range, possibly with fewer bytes than asked
+            // for.  Content-Range says where they start: anything but the
+            // requested offset would put the wrong bytes in the buffer.
+            const std::string content_range = resp_hdr.header("content-range");
+            if (!content_range.empty() && ParseContentRangeStart(content_range) != offset) {
+                err = "ReadRange: asked for bytes from offset " + std::to_string(offset) +
+                      ", server sent Content-Range '" + content_range + "'";
+                return -1;
+            }
+            if (metered)
+                metrics_.RecordRangeReceived(written);
+            return written;
         }
 
         // Server returned 200 OK - it ignored the Range header
@@ -340,6 +537,8 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
             // Check if we requested from offset 0
             if (offset == 0 && written <= length) {
                 // Safe: full file starting at 0 is same as range from 0
+                if (metered)
+                    metrics_.RecordRangeReceived(written);
                 return written;
             }
             // Otherwise, this is a correctness bug - don't silently return wrong data
