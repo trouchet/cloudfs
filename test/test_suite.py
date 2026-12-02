@@ -73,9 +73,9 @@ def free_port():
 class Agent:
     """A cloudfs-agent process serving `root` on a free local port."""
 
-    def __init__(self, binary, root, token=TOKEN, extra_args=()):
+    def __init__(self, binary, root, token=TOKEN, extra_args=(), port=None):
         self.root = root
-        self.port = free_port()
+        self.port = port or free_port()
         self.base = f"vfs://127.0.0.1:{self.port}"
         self.proc = subprocess.Popen(
             [binary, "--token", token, "--port", str(self.port), "--root", root, *extra_args],
@@ -543,6 +543,103 @@ class ErrorsTest(CloudfsTest):
         dead = f"vfs://127.0.0.1:{free_port()}"
         message = self.assertFails(f"SELECT * FROM read_csv('{dead}/data/*.csv')", "cannot expand")
         self.assertNotIn("No files found", message)
+
+
+class TableFunctionsTest(CloudfsTest):
+    """ls(), stat() and du(): pattern semantics, argument checks, error types (#62)."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "t/a.csv", "n\n1\n")
+        write_file(root, "t/b.txt", "hi")
+        write_file(root, "t/sub/c.csv", "n\n2\n")
+        os.makedirs(os.path.join(root, "t", "sub", "deep"))
+
+    def rel(self, rows):
+        return sorted(tuple([r[0].replace(self.base, ""), *r[1:]]) for r in rows)
+
+    def test_pattern_applies_to_folders(self):
+        rows = self.q(f"SELECT name, type FROM ls('{self.base}/t/', pattern := '*.csv')")
+        self.assertEqual(rows, [("a.csv", "file")])
+        rows = self.q(f"SELECT name, type FROM ls('{self.base}/t/', pattern := 's*')")
+        self.assertEqual(rows, [("sub", "directory")])
+
+    def test_recursive_pattern_descends_into_non_matching_folders(self):
+        rows = self.q(f"SELECT url, type FROM ls('{self.base}/t/', recursive := true, pattern := '*.csv')")
+        self.assertEqual(self.rel(rows), [("/t/a.csv", "file"), ("/t/sub/c.csv", "file")])
+
+    def test_du_on_a_file_is_rejected(self):
+        with self.assertRaises(duckdb.InvalidInputException) as ctx:
+            self.q(f"SELECT * FROM du('{self.base}/t/a.csv')")
+        self.assertIn("is a file, not a directory", str(ctx.exception))
+
+    def test_null_url_is_rejected(self):
+        for fn in ["ls", "stat", "du"]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(duckdb.InvalidInputException) as ctx:
+                    self.q(f"SELECT * FROM {fn}(NULL)")
+                self.assertIn(f"{fn}: URL must not be NULL", str(ctx.exception))
+
+    def test_unknown_scheme_is_invalid_input(self):
+        with self.assertRaises(duckdb.InvalidInputException) as ctx:
+            self.q("SELECT * FROM stat('nope://x/y')")
+        self.assertIn("No backend registered", str(ctx.exception))
+
+    def test_missing_path_is_an_io_error(self):
+        for fn in ["ls", "stat", "du"]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(duckdb.IOException) as ctx:
+                    self.q(f"SELECT * FROM {fn}('{self.base}/t/nope')")
+                message = str(ctx.exception)
+                self.assertIn(f"cloudfs: cannot access '{self.base}/t/nope'", message)
+                self.assertIn("not found", message)
+
+    def test_unreachable_agent_is_an_io_error(self):
+        dead = f"vfs://127.0.0.1:{free_port()}"
+        for fn in ["ls", "stat", "du"]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(duckdb.IOException) as ctx:
+                    self.q(f"SELECT * FROM {fn}('{dead}/t/')")
+                self.assertIn("cloudfs: cannot access", str(ctx.exception))
+
+    def test_clear_cache_validates_the_scheme(self):
+        self.assertEqual(self.q("SELECT cloudfs_clear_cache('vfs')"), [("OK: cache cleared for 'vfs'",)])
+        self.assertEqual(self.q("SELECT cloudfs_clear_cache('all')"), [("OK: all caches cleared",)])
+        with self.assertRaises(duckdb.InvalidInputException) as ctx:
+            self.q("SELECT cloudfs_clear_cache('xyz')")
+        self.assertIn("unknown scheme 'xyz'", str(ctx.exception))
+        self.assertIn("vfs", str(ctx.exception))
+        with self.assertRaises(duckdb.InvalidInputException):
+            self.q("SELECT cloudfs_clear_cache(NULL)")
+
+
+class TokenRotationTest(unittest.TestCase):
+    """ls() and du() fetch the token when they run, not when they are bound (#62)."""
+
+    def test_prepared_listing_uses_the_current_token(self):
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(root, "r/a.csv", "n\n1\n")
+        write_file(root, "r/sub/b.csv", "n\n22\n")
+        agent = Agent(AGENT_BIN, root, token="first-token")
+        con = connect()
+        try:
+            con.execute("CREATE SECRET rot (TYPE vfs, TOKEN 'first-token')")
+            con.execute(f"PREPARE ls_all AS SELECT count(*) FROM ls('{agent.base}/r/', recursive := true)")
+            con.execute(f"PREPARE du_all AS SELECT sum(file_count) FROM du('{agent.base}/r/')")
+            self.assertEqual(con.execute("EXECUTE ls_all").fetchall(), [(3,)])
+            self.assertEqual(con.execute("EXECUTE du_all").fetchall(), [(3,)])
+
+            # Rotate the token: same address, new credential on both sides.
+            agent.stop()
+            agent = Agent(AGENT_BIN, root, token="second-token", port=agent.port)
+            con.execute("DROP SECRET rot")
+            con.execute("CREATE SECRET rot (TYPE vfs, TOKEN 'second-token')")
+
+            self.assertEqual(con.execute("EXECUTE ls_all").fetchall(), [(3,)])
+            self.assertEqual(con.execute("EXECUTE du_all").fetchall(), [(3,)])
+        finally:
+            con.close()
+            agent.stop()
 
 
 class RootProtectionTest(CloudfsTest):

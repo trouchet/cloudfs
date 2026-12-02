@@ -16,7 +16,32 @@
 #include "providers/sharepoint_backend.hpp"
 #include "providers/vfs_backend.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
+
+// cloudfs_clear_cache(scheme): a registered scheme, or "all" / "*" for every
+// cache.  Anything else is a mistake that would otherwise clear nothing.
+static std::string ClearCacheFor(CloudFileSystem& cfs, const Value& arg) {
+    if (arg.IsNull())
+        throw InvalidInputException("cloudfs_clear_cache: scheme must not be NULL");
+    auto scheme = arg.ToString();
+    if (scheme == "*" || scheme == "all") {
+        cfs.GetCache().ClearAll();
+        return "OK: all caches cleared";
+    }
+    auto schemes = cfs.RegisteredSchemes();
+    if (std::find(schemes.begin(), schemes.end(), scheme) == schemes.end()) {
+        std::string valid;
+        for (auto& known : schemes)
+            valid += (valid.empty() ? "" : ", ") + known;
+        throw InvalidInputException(
+            "cloudfs_clear_cache: unknown scheme '%s' (expected one of: %s, or 'all')", scheme,
+            valid);
+    }
+    cfs.GetCache().ClearScheme(scheme);
+    return "OK: cache cleared for '" + scheme + "'";
+}
 
 // Reject a missing required option with a uniform message.
 static std::string Require(const SecretParams& p, const char* key, const char* what) {
@@ -217,15 +242,13 @@ static void LoadInternal(ExtensionLoader& loader) {
                                          cfs->GetCache().ClearAll();
                                          r.SetValue(0, Value("OK: all caches cleared"));
                                      }));
-        s.AddFunction(ScalarFunction({LogicalType::VARCHAR}, LogicalType::VARCHAR,
-                                     [cfs](DataChunk& args, ExpressionState&, Vector& r) {
-                                         auto sc = args.data[0].GetValue(0).ToString();
-                                         if (sc == "*" || sc == "all")
-                                             cfs->GetCache().ClearAll();
-                                         else
-                                             cfs->GetCache().ClearScheme(sc);
-                                         r.SetValue(0, Value("OK: cache cleared for '" + sc + "'"));
-                                     }));
+        ScalarFunction one({LogicalType::VARCHAR}, LogicalType::VARCHAR,
+                           [cfs](DataChunk& args, ExpressionState&, Vector& r) {
+                               r.SetValue(0, Value(ClearCacheFor(*cfs, args.data[0].GetValue(0))));
+                           });
+        // NULL reaches the function, which rejects it, instead of yielding NULL.
+        one.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+        s.AddFunction(one);
         loader.RegisterFunction(s);
     }
 

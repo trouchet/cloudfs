@@ -111,6 +111,46 @@ SELECT * FROM glob('vfs://host:8765/logs/**/2024-*/[a-m]*.csv');
 
 A file whose name itself contains `[` or `?` is still found by its exact name.
 
+### Table Functions
+
+| Function                                      | Returns                                                     |
+| --------------------------------------------- | ----------------------------------------------------------- |
+| `ls(url, recursive := false, pattern := '*')` | the entries of a folder, or one row for a file              |
+| `stat(url)`                                   | one row describing a file or folder                         |
+| `du(url)`                                     | one row per folder under `url`, totals including subfolders |
+
+`ls()` and `stat()` return `url`, `name`, `type` (`file` or `directory`), `size`
+and `size_pretty` (`NULL` for folders), `modified` and `etag`. `du()` returns
+`directory`, `file_count`, `total_size` and `size_pretty`; its argument must be
+a folder.
+
+`pattern` is matched against each entry's name, folders included, with the
+single-segment rules of [Glob Patterns](#glob-patterns) (`*`, `?` and character
+classes). With `recursive := true` the walk still descends into folders whose
+name does not match, like `find -name`:
+
+```sql
+-- every CSV below Projects, at any depth; no folder rows
+SELECT url, size FROM ls('odfs://me/Projects/', recursive := true, pattern := '*.csv');
+```
+
+`etag` is whatever the provider uses to tell versions apart, so compare values
+only within one provider:
+
+| Scheme         | `etag` holds                                              |
+| -------------- | --------------------------------------------------------- |
+| `spfs`, `odfs` | Microsoft Graph `eTag`                                    |
+| `gdfs`         | `md5Checksum`; empty for folders and Google-native files  |
+| `dbxfs`        | Dropbox `content_hash`; empty for folders                 |
+| `vfs`          | `<size>-<modification time in ns>`, computed by the agent |
+| `sftp`         | always empty                                              |
+
+A `NULL` URL or one no backend handles is an invalid argument
+(`Invalid Input Error`); a path that does not exist, a refused credential or an
+unreachable server is an `IO Error`, as when reading the same URL. Credentials
+are looked up while the function runs, page by page, so a long recursive listing
+survives a token refresh and a prepared statement uses the current secret.
+
 ### Supported Protocols
 
 | Protocol     | Provider        | Example URL                                                 |
@@ -181,6 +221,9 @@ SELECT cloudfs_providers();         -- registered URL schemes
 SELECT cloudfs_clear_cache();       -- drop all cached metadata
 SELECT cloudfs_clear_cache('spfs'); -- drop cached metadata for one scheme
 ```
+
+`cloudfs_clear_cache(scheme)` accepts a scheme listed by `cloudfs_providers()`,
+or `'all'` / `'*'` for everything; any other value is an error.
 
 ### What Is Cached
 

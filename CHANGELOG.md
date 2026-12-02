@@ -5,6 +5,31 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- `ls(url, pattern := ...)` filters folders too: a folder row appears only when
+  its name matches. With `recursive := true` the walk still descends into every
+  folder, so `ls(url, recursive := true, pattern := '*.csv')` returns every CSV
+  at any depth and no folder rows (#62).
+- `ls()`, `stat()` and `du()` report a missing path, a refused credential or an
+  unreachable server as an `IO Error` ("cloudfs: cannot access '<url>': ...")
+  instead of an `Invalid Input Error`, the same as reading that URL. A `NULL`
+  URL or a URL no backend handles stays an `Invalid Input Error` (#62).
+- `cloudfs_clear_cache('all')` and `cloudfs_clear_cache('*')` answer "OK: all
+  caches cleared" (#62).
+
+### Fixed
+
+- `ls()` and `du()` fetch the access token for every page instead of reusing the
+  one captured when the query was bound, so a long recursive listing survives a
+  token refresh and a prepared statement uses the current secret (#62).
+- `du()` on a file fails with "du: '<url>' is a file, not a directory" instead
+  of a provider-specific listing error (#62).
+- `ls(NULL)`, `stat(NULL)` and `du(NULL)` fail with "<fn>: URL must not be NULL"
+  instead of "No backend registered for URL: NULL" (#62).
+- `cloudfs_clear_cache()` rejects `NULL` and schemes that are not registered
+  instead of answering "OK" (#62).
+
 ### Removed
 
 - `CopyItem` from `ICloudBackend` and all five backends that implemented it.
