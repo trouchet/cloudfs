@@ -1199,7 +1199,7 @@ class ConcurrentReadTest(CloudfsTest):
         self.assertEqual(rows, [(n, n * (n - 1) // 2, n * (n - 1))])
 
 
-class ExternalChangeTest(CloudfsTest):
+class CachedMetadataChangeTest(CloudfsTest):
     """A file changed outside CloudFS while its metadata is cached."""
 
     @classmethod
@@ -1306,15 +1306,18 @@ class AgentFailureTest(unittest.TestCase):
             if agent.proc.poll() is None:
                 agent.stop()
 
-    def test_silent_agent_fails_within_30_seconds(self):
-        # Accepts connections and never answers.
+    def test_silent_agent_fails_after_the_default_timeout(self):
+        # Accepts connections and never answers.  With the default
+        # cloudfs_http_timeout of 30 s the query must fail soon after it; the
+        # margin covers starting DuckDB in the child.
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(8)
             port = listener.getsockname()[1]
             url = f"vfs://127.0.0.1:{port}/a.csv"
-            finished, code, out = self.run_query(f"SELECT * FROM read_csv('{url}')", timeout=30)
-        self.assertTrue(finished, "the query was still waiting after 30 s")
+            finished, code, out = self.run_query(f"SELECT * FROM read_csv('{url}')", timeout=45)
+        self.assertTrue(finished, "the query was still waiting after 45 s")
+        self.assertIn("timed out", out)
         # It must fail because of the agent, not before reaching it (a child
         # that cannot load the extension also finishes quickly).
         self.assertNotEqual(code, 0)
