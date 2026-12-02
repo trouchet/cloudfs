@@ -10,6 +10,10 @@
 #include <sstream>
 #include <thread>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include <curl/curl.h>
 
 namespace duckdb {
@@ -65,6 +69,7 @@ CURL* CloudHttpClient::MakeCurl(HttpResponse& resp) {
     // Security: verify both peer certificate AND hostname
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L); // Verify hostname matches cert
+    UseTrustStore(c);
 
     // Timeout strategy: separate connection and total timeouts
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L); // 30s connection timeout
@@ -93,19 +98,176 @@ bool CloudHttpClient::ShouldRetry(long status, const CloudRetryPolicy& p) {
     return std::find(p.retryable.begin(), p.retryable.end(), (int)status) != p.retryable.end();
 }
 
-void CloudHttpClient::WaitForRetry(int attempt, const CloudRetryPolicy& p) {
-    int ms = (int)(p.initial_wait_ms * std::pow(p.backoff_factor, attempt));
-    ms = std::min(ms, p.max_wait_ms);
-    // Add jitter: randomize ±20% to avoid thundering herd
-    int jitter = (ms * 20) / 100;
-    int jitter_offset = (rand() % (jitter * 2 + 1)) - jitter;
-    ms = std::max(0, ms + jitter_offset);
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+// ─── Trust store ──────────────────────────────────────────────────────────────
+// The Linux binary is built on a RHEL-family image and links curl statically,
+// so the CA path compiled into it is /etc/pki/tls/certs/ca-bundle.crt.  On
+// Debian, Ubuntu, Alpine or openSUSE that file does not exist and every HTTPS
+// request failed with "problem with the SSL CA cert".  The bundle is found at
+// run time instead, as DuckDB's httpfs does.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file) {
+    for (const char* var : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
+        const std::string path = getenv_fn(var);
+        if (!path.empty() && is_file(path))
+            return path;
+    }
+    static const char* kBundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Gentoo
+        "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL, CentOS
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL 7+
+        "/etc/ssl/ca-bundle.pem",                            // openSUSE
+        "/etc/pki/tls/cacert.pem",                           // OpenELEC
+        "/etc/ssl/cert.pem",                                 // Alpine, macOS, BSD
+    };
+    for (const char* path : kBundles)
+        if (is_file(path))
+            return path;
+    return "";
 }
+
+const std::string& SystemCABundle() {
+#ifdef _WIN32
+    // curl on Windows verifies against the system certificate store.
+    static const std::string bundle;
+#else
+    static const std::string bundle = FindCABundle(
+        [](const char* var) {
+            const char* v = std::getenv(var);
+            return std::string(v ? v : "");
+        },
+        [](const std::string& path) {
+            struct stat st;
+            return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+        });
+#endif
+    return bundle;
+}
+
+void UseTrustStore(CURL* c, const std::string& ca_info) {
+    const std::string& ca = ca_info.empty() ? SystemCABundle() : ca_info;
+    if (!ca.empty())
+        curl_easy_setopt(c, CURLOPT_CAINFO, ca.c_str());
+}
+
+// ─── Retry timing ─────────────────────────────────────────────────────────────
+static bool AllDigits(const std::string& s) {
+    return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
+// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant's algorithm),
+// so no timegm(), which Windows lacks.
+static int64_t DaysFromCivil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+// IMF-fixdate, the form RFC 9110 requires senders to use:
+// "Sun, 06 Nov 1994 08:49:37 GMT".
+static bool ParseImfFixdate(const std::string& s, int64_t& out_epoch_s) {
+    static const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (s.size() != 29 || s[3] != ',' || s[4] != ' ' || s[7] != ' ' || s[11] != ' ' ||
+        s[16] != ' ' || s[19] != ':' || s[22] != ':' || s[25] != ' ' || s.substr(26) != "GMT")
+        return false;
+    const std::string day = s.substr(5, 2), year = s.substr(12, 4), hh = s.substr(17, 2),
+                      mm = s.substr(20, 2), ss = s.substr(23, 2);
+    if (!AllDigits(day) || !AllDigits(year) || !AllDigits(hh) || !AllDigits(mm) || !AllDigits(ss))
+        return false;
+    unsigned month = 0;
+    for (unsigned i = 0; i < 12; ++i)
+        if (s.compare(8, 3, kMonths[i]) == 0)
+            month = i + 1;
+    const int d = std::stoi(day), h = std::stoi(hh), mi = std::stoi(mm), se = std::stoi(ss);
+    if (month == 0 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60)
+        return false;
+    out_epoch_s =
+        DaysFromCivil(std::stoi(year), month, (unsigned)d) * 86400 + h * 3600 + mi * 60 + se;
+    return true;
+}
+
+int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::time_point now) {
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string::npos)
+        return -1;
+    const std::string v = value.substr(first, value.find_last_not_of(" \t") - first + 1);
+    if (AllDigits(v)) {
+        if (v.size() > 9) // more than ~31 years: not a real request
+            return -1;
+        return std::stoll(v) * 1000;
+    }
+    int64_t at_s = 0;
+    if (!ParseImfFixdate(v, at_s))
+        return -1;
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    return std::max<int64_t>(0, at_s * 1000 - now_ms);
+}
+
+// Paces the attempts of one call: how long to wait before the next one, and
+// when to stop.  Waits follow the server's Retry-After when it sends one and
+// exponential backoff with jitter otherwise.  Both the single wait and the
+// whole call are bounded by the policy.
+class RetryClock {
+  public:
+    explicit RetryClock(const CloudRetryPolicy& p)
+        : p_(p), start_(std::chrono::steady_clock::now()) {}
+
+    // Waits before attempt `attempt + 1` and returns true, or returns false
+    // and explains why in `note` when it must not retry.
+    bool Wait(int attempt, const HttpResponse* resp, std::string& note) {
+        int64_t ms = -1;
+        const int64_t asked =
+            resp ? ParseRetryAfterMs(resp->header("retry-after"), std::chrono::system_clock::now())
+                 : -1;
+        if (asked >= 0) {
+            if (asked > p_.max_wait_ms) {
+                note = "retries stopped: the server asked to wait " + std::to_string(asked / 1000) +
+                       " s (Retry-After), more than the limit of " +
+                       std::to_string(p_.max_wait_ms / 1000) + " s";
+                return false;
+            }
+            ms = asked; // never shorter than the server asked
+        } else {
+            ms = (int64_t)(p_.initial_wait_ms * std::pow(p_.backoff_factor, attempt));
+            ms = std::min<int64_t>(ms, p_.max_wait_ms);
+            // Jitter of ±20% so clients that failed together do not retry together.
+            const int64_t jitter = (ms * 20) / 100;
+            ms = std::max<int64_t>(0, ms + (rand() % (jitter * 2 + 1)) - jitter);
+        }
+        if (Elapsed() + ms > p_.max_elapsed_ms) {
+            note = "retries stopped: waiting " + std::to_string(ms) +
+                   " ms more would pass the limit of " + std::to_string(p_.max_elapsed_ms) +
+                   " ms for the whole request";
+            return false;
+        }
+        if (p_.sleep_for_ms) {
+            p_.sleep_for_ms((int)ms);
+            injected_ms_ += ms;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+        return true;
+    }
+
+  private:
+    int64_t Elapsed() const {
+        const auto real = std::chrono::steady_clock::now() - start_;
+        return std::chrono::duration_cast<std::chrono::milliseconds>(real).count() + injected_ms_;
+    }
+
+    const CloudRetryPolicy& p_;
+    std::chrono::steady_clock::time_point start_;
+    int64_t injected_ms_ = 0; // waits a test recorded instead of sleeping
+};
 
 // ─── Execute ──────────────────────────────────────────────────────────────────
 HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPolicy& policy) {
-    for (int attempt = 0; attempt <= policy.max_retries; ++attempt) {
+    RetryClock clock(policy);
+    for (int attempt = 0;; ++attempt) {
         HttpResponse resp;
         CURL* c = MakeCurl(resp);
         curl_easy_setopt(c, CURLOPT_URL, req.url.c_str());
@@ -135,7 +297,7 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
         if (hdrs)
             curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
         if (!req.ca_info.empty())
-            curl_easy_setopt(c, CURLOPT_CAINFO, req.ca_info.c_str());
+            UseTrustStore(c, req.ca_info); // replaces the system store MakeCurl set
 
         CURLcode rc = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp.status);
@@ -148,18 +310,17 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
             const bool retryable_curl =
                 rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT ||
                 rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_SEND_ERROR || rc == CURLE_RECV_ERROR;
-            if (retryable_curl && attempt < policy.max_retries) {
-                WaitForRetry(attempt, policy);
+            if (retryable_curl && attempt < policy.max_retries &&
+                clock.Wait(attempt, nullptr, resp.retry_note))
                 continue;
-            }
             return resp;
         }
-        if (!ShouldRetry(resp.status, policy))
+        // Out of attempts, or told to stop: the caller gets this last response
+        // (status, headers and body), never an empty one.
+        if (!ShouldRetry(resp.status, policy) || attempt >= policy.max_retries ||
+            !clock.Wait(attempt, &resp, resp.retry_note))
             return resp;
-        if (attempt < policy.max_retries)
-            WaitForRetry(attempt, policy);
     }
-    return {};
 }
 
 // ─── ReadRange ────────────────────────────────────────────────────────────────
@@ -167,6 +328,7 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
                                    int64_t offset, int64_t length, char* out_buffer,
                                    std::string& err, const CloudRetryPolicy& policy,
                                    const std::string& ca_info) {
+    RetryClock clock(policy);
     for (int attempt = 0; attempt <= policy.max_retries; ++attempt) {
         int64_t written = 0;
         BufCtx ctx{out_buffer, length, &written};
@@ -178,8 +340,7 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         // Security: verify both peer certificate AND hostname
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
-        if (!ca_info.empty())
-            curl_easy_setopt(c, CURLOPT_CAINFO, ca_info.c_str());
+        UseTrustStore(c, ca_info);
 
         // Timeout strategy: separate connection and total timeouts
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L);
@@ -209,17 +370,21 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
 
+        std::string note;
         if (rc != CURLE_OK) {
             err = std::string("curl: ") + curl_easy_strerror(rc);
-            if (attempt < policy.max_retries) {
-                WaitForRetry(attempt, policy);
+            if (attempt < policy.max_retries && clock.Wait(attempt, nullptr, note))
                 continue;
-            }
+            if (!note.empty())
+                err += " (" + note + ")";
             return -1;
         }
         if (ShouldRetry(status, policy) && attempt < policy.max_retries) {
-            WaitForRetry(attempt, policy);
-            continue;
+            resp_hdr.status = status;
+            if (clock.Wait(attempt, &resp_hdr, note))
+                continue;
+            err = "ReadRange HTTP " + std::to_string(status) + " (" + note + ")";
+            return -1;
         }
 
         // Strict range read handling: we expect 206 Partial Content

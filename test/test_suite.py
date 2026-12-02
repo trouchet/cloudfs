@@ -425,6 +425,37 @@ class UploadLimitTest(unittest.TestCase):
             agent.stop()
 
 
+class ExternalChangeTest(CloudfsTest):
+    """A file rewritten on the server between two queries of one session (#105)."""
+
+    def rewrite(self, rel, content):
+        write_file(self.root, rel, content)
+
+    def total(self, rel):
+        return self.q(f"SELECT sum(x) FROM read_csv('{self.base}/{rel}')")[0][0]
+
+    def test_file_that_grows_is_read_in_full(self):
+        self.rewrite("grow.csv", "x\n1\n")
+        self.assertEqual(self.total("grow.csv"), 1)
+        self.rewrite("grow.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("grow.csv"), 55)
+
+    def test_file_that_shrinks_is_read_in_full(self):
+        self.rewrite("shrink.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("shrink.csv"), 55)
+        self.rewrite("shrink.csv", "x\n7\n")
+        self.assertEqual(self.total("shrink.csv"), 7)
+
+    def test_replaced_parquet_is_read_in_full(self):
+        path = os.path.join(self.root, "p.parquet")
+        local = duckdb.connect()
+        local.execute(f"COPY (SELECT i AS x FROM range(3) t(i)) TO '{path}' (FORMAT parquet)")
+        self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(3,)])
+        local.execute(f"COPY (SELECT i AS x FROM range(1000) t(i)) TO '{path}' (FORMAT parquet)")
+        local.close()
+        self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
+
+
 class ErrorsTest(CloudfsTest):
     @classmethod
     def populate(cls, root):
@@ -569,12 +600,67 @@ def make_self_signed_cert(directory):
         return None
     cert, key = os.path.join(directory, "agent.pem"), os.path.join(directory, "agent.key")
     subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-         "-nodes", "-days", "1", "-subj", "/CN=cloudfs-test", "-addext", "subjectAltName=IP:127.0.0.1",
-         "-keyout", key, "-out", cert],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=cloudfs-test",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     return cert, key
+
+
+class SystemTrustStoreTest(unittest.TestCase):
+    """HTTPS requests verify against the trust store of the machine they run on.
+
+    The released Linux binary is built on a RHEL-family image; the CA path
+    compiled into its curl does not exist on Debian or Ubuntu, where every
+    HTTPS request failed.  SSL_CERT_FILE names the bundle explicitly, so a
+    self-signed agent stands in for a cloud provider here.
+    """
+
+    def test_ssl_cert_file_is_the_trust_store(self):
+        directory = tempfile.mkdtemp(dir=WORKDIR)
+        pair = make_self_signed_cert(directory)
+        if pair is None:
+            self.skipTest("openssl not found")
+        cert, key = pair
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(root, "v.csv", "n\n1\n")
+        agent = Agent(AGENT_BIN, root, extra_args=("--tls", "--cert", cert, "--key", key))
+        try:
+            url = agent.base.replace("vfs://", "vfs+tls://") + "/v.csv"
+            code = (
+                "import duckdb\n"
+                "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+                f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+                f"con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')\")\n"
+                f"print(con.execute(\"SELECT n FROM read_csv('{url}')\").fetchall())\n"
+            )
+            env = dict(os.environ, SSL_CERT_FILE=cert)
+            env.pop("CURL_CA_BUNDLE", None)
+            proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+            self.assertEqual(proc.stdout.strip(), "[(1,)]")
+        finally:
+            agent.stop()
 
 
 class TLSTest(unittest.TestCase):

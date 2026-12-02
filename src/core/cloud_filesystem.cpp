@@ -134,9 +134,10 @@ bool CloudFileSystem::GetToken(const std::string& url, std::string& out, std::st
 
 // ─── ResolvePath ──────────────────────────────────────────────────────────────
 bool CloudFileSystem::ResolvePath(ICloudBackend& backend, const std::string& url,
-                                  CloudItem& out_item, std::string& out_root_id, std::string& err) {
+                                  CloudItem& out_item, std::string& out_root_id, std::string& err,
+                                  bool revalidate) {
     // 1. Check path cache
-    if (cache_.GetItem(backend.Scheme(), url, out_item)) {
+    if (!revalidate && cache_.GetItem(backend.Scheme(), url, out_item)) {
         out_root_id = out_item.parent_id; // we stash root_id in parent_id for cache
         return true;
     }
@@ -250,10 +251,14 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
         return std::move(h);
     }
 
-    // Read mode
+    // Read mode.  The size read here bounds every read of the handle, so it
+    // must be the file's current size: a cached item can be up to kItemTtl
+    // old, and a file rewritten on the server since then would be read short
+    // (silently) or past its end (HTTP 416).  Opening a file therefore always
+    // asks the server; the cache still serves existence checks and listings.
     CloudItem item;
     std::string root_id;
-    Throw(!ResolvePath(backend, path, item, root_id, err) ? "cloudfs: " + err : "");
+    Throw(!ResolvePath(backend, path, item, root_id, err, true) ? "cloudfs: " + err : "");
     Throw(item.is_folder ? "cloudfs: cannot open folder as file: " + path : "");
 
     auto h = make_uniq<CloudFileHandle>(*this, path, backend, item, root_id, flags);

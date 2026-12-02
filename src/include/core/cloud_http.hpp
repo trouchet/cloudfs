@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -54,6 +55,9 @@ struct HttpResponse {
     // response was ever received, so callers need this to explain why.
     std::string error;
     std::unordered_map<std::string, std::string> headers;
+    // Set when CloudHttpClient stopped retrying early: the server asked for a
+    // longer wait than the policy allows, or the total duration ran out.
+    std::string retry_note;
     bool ok() const { return status >= 200 && status < 300; }
     std::string header(const std::string& k) const {
         auto it = headers.find(k);
@@ -64,9 +68,12 @@ struct HttpResponse {
     // (status == 0). Use this instead of std::to_string(status) when
     // building user-facing error strings.
     std::string StatusLine() const {
+        std::string line = std::to_string(status);
         if (status == 0 && !error.empty())
-            return std::to_string(status) + " — " + error;
-        return std::to_string(status);
+            line += " — " + error;
+        if (!retry_note.empty())
+            line += " (" + retry_note + ")";
+        return line;
     }
     // StatusLine() plus a trimmed excerpt of the response body.  Providers put
     // their own error code and explanation there (Graph "error.code", Google
@@ -80,7 +87,8 @@ struct HttpResponse {
 // ─────────────────────────────────────────────────────────────────────────────
 // CloudHttpClient
 // Shared libcurl wrapper with:
-//   - automatic 429/503 retry with exponential backoff
+//   - retry of 429/5xx with exponential backoff or the server's Retry-After,
+//     bounded per wait (max_wait_ms) and per call (max_elapsed_ms)
 //   - direct-to-buffer range reads (zero-copy for Parquet footer reads)
 //   - connection reuse (CURLOPT_TCP_KEEPALIVE)
 //   - follow redirects (for pre-auth URL hops)
@@ -91,8 +99,34 @@ struct CloudRetryPolicy {
     int initial_wait_ms = 500;
     double backoff_factor = 2.0;
     int max_wait_ms = 30000;
+    // Upper bound on the whole call, waits included.
+    int max_elapsed_ms = 120000;
     std::vector<int> retryable = {429, 500, 502, 503, 504};
+    // How to wait between attempts; unset means std::this_thread::sleep_for.
+    // Tests inject a recorder.
+    std::function<void(int ms)> sleep_for_ms;
 };
+
+// The PEM bundle of trusted CAs to give curl: $SSL_CERT_FILE or
+// $CURL_CA_BUNDLE when set to a file, else the first bundle found at the
+// usual Linux and macOS locations.  Empty when there is none, which leaves
+// curl's built-in default.  Takes the environment and the filesystem as
+// arguments so it can be tested; SystemCABundle() is the real thing.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file);
+
+// FindCABundle() over the process environment and filesystem, looked up once.
+const std::string& SystemCABundle();
+
+// Points a curl handle at the CAs to verify servers with: `ca_info` when
+// given, else SystemCABundle().  Every handle that makes an HTTPS request
+// goes through this.
+void UseTrustStore(CURL* c, const std::string& ca_info = "");
+
+// Parses an HTTP Retry-After value (RFC 9110 §10.2.3): delay-seconds or an
+// IMF-fixdate.  Returns the wait in milliseconds (0 for a date in the past),
+// or -1 when the value is absent or invalid.
+int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::time_point now);
 
 class CloudHttpClient {
   public:
@@ -131,7 +165,6 @@ class CloudHttpClient {
     CURL* MakeCurl(HttpResponse& resp);
 
     bool ShouldRetry(long status, const CloudRetryPolicy& policy);
-    void WaitForRetry(int attempt, const CloudRetryPolicy& policy);
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

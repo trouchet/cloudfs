@@ -26,6 +26,7 @@ std::string OAuth2AuthBase::PostForm(const std::string& url, const std::string& 
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    UseTrustStore(c);
     struct curl_slist* h =
         curl_slist_append(nullptr, "Content-Type: application/x-www-form-urlencoded");
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
