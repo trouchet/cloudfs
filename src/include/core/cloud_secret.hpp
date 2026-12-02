@@ -77,6 +77,16 @@ class CloudSecretRegistry {
     bool ResolveAuth(const std::string& url, const std::string& secret_type,
                      std::shared_ptr<ICloudAuthProvider>& out, std::string& err);
 
+    // Identify the secret of `secret_type` whose scope best matches `url`, as
+    // "storage/name#fingerprint".  The fingerprint covers the secret's options
+    // (except the refresh token the extension writes back), so the identity
+    // changes when the secret is replaced with other credentials.  Caches key
+    // their entries by it, so one secret's metadata is never served under
+    // another, or without a secret.  Returns false and sets err when no secret
+    // matches.  Does not build an auth provider or fetch a token.
+    bool ResolveIdentity(const std::string& url, const std::string& secret_type,
+                         std::string& out_identity, std::string& err);
+
     // ResolveAuth() followed by GetAccessToken() on the result.  If the token
     // exchange produced a new OAuth refresh token and the secret is PERSISTENT,
     // the refresh token is written back into the stored secret, so the next
@@ -106,6 +116,19 @@ class CloudSecretRegistry {
         std::string name;
         std::string storage;
     };
+
+    // The secret matching `url`, read into what Resolve() and ResolveIdentity()
+    // need.  Throws on secret manager errors.
+    struct Lookup {
+        SecretRef ref;
+        SecretParams params;
+        std::string stored_refresh_token;
+        size_t fingerprint = 0;
+        std::string type;
+        std::string provider;
+    };
+    bool LookupSecret(const std::string& url, const std::string& secret_type, Lookup& out,
+                      std::string& err);
 
     bool Resolve(const std::string& url, const std::string& secret_type,
                  std::shared_ptr<ICloudAuthProvider>& out, SecretRef& ref, std::string& err);

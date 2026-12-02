@@ -266,6 +266,24 @@ file rewritten by another process is read in full by the next query. Existence
 checks and listings can lag behind an outside change for up to 15 minutes;
 `cloudfs_clear_cache()` drops everything immediately.
 
+Every entry belongs to the secret that produced it (its storage, name and
+options), and is used only while that secret is the one whose `SCOPE` matches
+the URL:
+
+- After `DROP SECRET`, the next access fails with `no secret matches`, cache or
+  not. A file handle that is already open (a query still running) keeps its size
+  and location, but each read asks for a token again, so it fails as well.
+- `CREATE OR REPLACE SECRET` with different options starts with an empty cache;
+  replacing a secret with identical options keeps its entries.
+- Secrets with different scopes never share entries, even on the same site or
+  drive.
+- An interactive `oauth` secret re-authorized as another user keeps its options,
+  and therefore its cache. Run `cloudfs_clear_cache()` after switching accounts
+  this way.
+
+Entries of a dropped secret are not used again unless a secret with the same
+name and options is created; otherwise they expire with their lifetime.
+
 ## ⚠️ Known Limitations
 
 - **Google service accounts can only write into shared drives.** They can read
@@ -388,9 +406,10 @@ python3 test/test_suite.py
 # sshd on a loopback port with throwaway keys)
 python3 test/test_sftp_suite.py
 
-# Unit tests: request/response helpers, then upload and OAuth persistence
+# Unit tests: request/response helpers, then upload, OAuth persistence and
+# per-secret caching
 make -C test/cpp
-make -C test/cpp upload oauth
+make -C test/cpp upload oauth cache
 
 # Agent tests
 (cd agent && go test ./...)

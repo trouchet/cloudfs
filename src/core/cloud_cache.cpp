@@ -1,5 +1,7 @@
 #include "core/cloud_cache.hpp"
 
+#include <cstring>
+
 namespace duckdb {
 
 namespace {
@@ -10,14 +12,39 @@ template <typename Map> void StripPrefix(Map& map, const std::string& pfx) {
         else
             ++it;
 }
+
+// The part of a key after "scheme:<n>:<identity>", or nullptr when the key
+// does not belong to `scheme_pfx` ("scheme:") or is malformed.
+const char* SubOf(const std::string& key, const std::string& scheme_pfx) {
+    if (key.compare(0, scheme_pfx.size(), scheme_pfx) != 0)
+        return nullptr;
+    size_t colon = key.find(':', scheme_pfx.size());
+    if (colon == std::string::npos)
+        return nullptr;
+    size_t start = colon + 1 + std::strtoul(key.c_str() + scheme_pfx.size(), nullptr, 10);
+    return start <= key.size() ? key.c_str() + start : nullptr;
+}
+
+// Erase every entry of `scheme_pfx` whose sub-key satisfies `match`.
+template <typename Map, typename Pred>
+void EraseSubs(Map& map, const std::string& scheme_pfx, Pred match) {
+    for (auto it = map.begin(); it != map.end();) {
+        const char* sub = SubOf(it->first, scheme_pfx);
+        if (sub && match(sub))
+            it = map.erase(it);
+        else
+            ++it;
+    }
+}
 } // namespace
 
 using Clock = std::chrono::system_clock;
 
 // ── Item cache ────────────────────────────────────────────────────────────────
-bool CloudCache::GetItem(const std::string& scheme, const std::string& path, CloudItem& out) {
+bool CloudCache::GetItem(const std::string& scheme, const std::string& identity,
+                         const std::string& path, CloudItem& out) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto k = MakeKey(scheme, path);
+    auto k = MakeKey(scheme, identity, path);
     auto it = items_.find(k);
     if (it == items_.end())
         return false;
@@ -29,35 +56,32 @@ bool CloudCache::GetItem(const std::string& scheme, const std::string& path, Clo
     return true;
 }
 
-void CloudCache::PutItem(const std::string& scheme, const std::string& path,
-                         const CloudItem& item) {
+void CloudCache::PutItem(const std::string& scheme, const std::string& identity,
+                         const std::string& path, const CloudItem& item) {
     std::lock_guard<std::mutex> lk(mu_);
     if (items_.size() >= kMaxItems)
         EvictOldest(items_, kMaxItems * 3 / 4);
-    items_[MakeKey(scheme, path)] = {item, Clock::now() + std::chrono::seconds(kItemTtl)};
+    items_[MakeKey(scheme, identity, path)] = {item, Clock::now() + std::chrono::seconds(kItemTtl)};
 }
 
 void CloudCache::InvalidateItem(const std::string& scheme, const std::string& path) {
     std::lock_guard<std::mutex> lk(mu_);
-    items_.erase(MakeKey(scheme, path));
+    EraseSubs(items_, scheme + ":", [&](const char* sub) { return path == sub; });
 }
 
 void CloudCache::InvalidatePrefix(const std::string& scheme, const std::string& prefix) {
     std::lock_guard<std::mutex> lk(mu_);
-    std::string pfx = MakeKey(scheme, prefix);
-    for (auto it = items_.begin(); it != items_.end();) {
-        if (it->first.substr(0, pfx.size()) == pfx)
-            it = items_.erase(it);
-        else
-            ++it;
-    }
+    auto under = [&](const char* sub) {
+        return std::strncmp(sub, prefix.c_str(), prefix.size()) == 0;
+    };
+    EraseSubs(items_, scheme + ":", under);
 }
 
 // ── Download URL cache ────────────────────────────────────────────────────────
-bool CloudCache::GetDownloadUrl(const std::string& scheme, const std::string& item_id,
-                                std::string& out) {
+bool CloudCache::GetDownloadUrl(const std::string& scheme, const std::string& identity,
+                                const std::string& item_id, std::string& out) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = urls_.find(MakeKey(scheme, item_id));
+    auto it = urls_.find(MakeKey(scheme, identity, item_id));
     if (it == urls_.end())
         return false;
     if (Clock::now() > it->second.expires_at) {
@@ -68,18 +92,19 @@ bool CloudCache::GetDownloadUrl(const std::string& scheme, const std::string& it
     return true;
 }
 
-void CloudCache::PutDownloadUrl(const std::string& scheme, const std::string& item_id,
-                                const std::string& url, int ttl) {
+void CloudCache::PutDownloadUrl(const std::string& scheme, const std::string& identity,
+                                const std::string& item_id, const std::string& url, int ttl) {
     std::lock_guard<std::mutex> lk(mu_);
     if (urls_.size() >= kMaxItems * 2)
         EvictOldest(urls_, kMaxItems);
-    urls_[MakeKey(scheme, item_id)] = {url, Clock::now() + std::chrono::seconds(ttl)};
+    urls_[MakeKey(scheme, identity, item_id)] = {url, Clock::now() + std::chrono::seconds(ttl)};
 }
 
 // ── Root ID cache ─────────────────────────────────────────────────────────────
-bool CloudCache::GetRootId(const std::string& scheme, const std::string& key, std::string& out) {
+bool CloudCache::GetRootId(const std::string& scheme, const std::string& identity,
+                           const std::string& key, std::string& out) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = roots_.find(MakeKey(scheme, key));
+    auto it = roots_.find(MakeKey(scheme, identity, key));
     if (it == roots_.end())
         return false;
     if (Clock::now() > it->second.expires_at) {
@@ -90,10 +115,10 @@ bool CloudCache::GetRootId(const std::string& scheme, const std::string& key, st
     return true;
 }
 
-void CloudCache::PutRootId(const std::string& scheme, const std::string& key,
-                           const std::string& id) {
+void CloudCache::PutRootId(const std::string& scheme, const std::string& identity,
+                           const std::string& key, const std::string& id) {
     std::lock_guard<std::mutex> lk(mu_);
-    roots_[MakeKey(scheme, key)] = {id, Clock::now() + std::chrono::seconds(kRootTtl)};
+    roots_[MakeKey(scheme, identity, key)] = {id, Clock::now() + std::chrono::seconds(kRootTtl)};
 }
 
 // ── Bulk ops ──────────────────────────────────────────────────────────────────

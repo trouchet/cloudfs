@@ -121,12 +121,34 @@ bool CloudFileSystem::GetToken(const std::string& url, std::string& out, std::st
     return secrets_.GetAccessToken(url, backend->SecretType(), out, err);
 }
 
+bool CloudFileSystem::CacheIdentity(ICloudBackend& backend, const std::string& url,
+                                    std::string& out_identity, std::string& err) {
+    return secrets_.ResolveIdentity(url, backend.SecretType(), out_identity, err);
+}
+
+bool CloudFileSystem::RootIdFor(ICloudBackend& backend, const std::string& url,
+                                const std::string& identity, const std::string& raw_root,
+                                std::string& out_root_id, std::string& err) {
+    if (cache_.GetRootId(backend.Scheme(), identity, raw_root, out_root_id))
+        return true;
+    std::string tok;
+    if (!GetToken(url, tok, err))
+        return false;
+    if (!backend.ResolveRoot(raw_root, tok, out_root_id, err))
+        return false;
+    cache_.PutRootId(backend.Scheme(), identity, raw_root, out_root_id);
+    return true;
+}
+
 // ─── ResolvePath ──────────────────────────────────────────────────────────────
 bool CloudFileSystem::ResolvePath(ICloudBackend& backend, const std::string& url,
                                   CloudItem& out_item, std::string& out_root_id, std::string& err,
                                   bool revalidate) {
-    // 1. Check path cache
-    if (!revalidate && cache_.GetItem(backend.Scheme(), url, out_item)) {
+    // 1. Check path cache, under the secret that serves the URL now
+    std::string identity;
+    if (!CacheIdentity(backend, url, identity, err))
+        return false;
+    if (!revalidate && cache_.GetItem(backend.Scheme(), identity, url, out_item)) {
         out_root_id = out_item.parent_id; // we stash root_id in parent_id for cache
         return true;
     }
@@ -138,14 +160,8 @@ bool CloudFileSystem::ResolvePath(ICloudBackend& backend, const std::string& url
 
     // 3. Resolve root (cached separately)
     std::string root_id;
-    if (!cache_.GetRootId(backend.Scheme(), raw_root, root_id)) {
-        std::string tok;
-        if (!GetToken(url, tok, err))
-            return false;
-        if (!backend.ResolveRoot(raw_root, tok, root_id, err))
-            return false;
-        cache_.PutRootId(backend.Scheme(), raw_root, root_id);
-    }
+    if (!RootIdFor(backend, url, identity, raw_root, root_id, err))
+        return false;
     out_root_id = root_id;
 
     // 4. Stat the item
@@ -157,19 +173,24 @@ bool CloudFileSystem::ResolvePath(ICloudBackend& backend, const std::string& url
 
     // Stash root_id for cache retrieval
     out_item.parent_id = root_id;
-    cache_.PutItem(backend.Scheme(), url, out_item);
+    cache_.PutItem(backend.Scheme(), identity, url, out_item);
     return true;
 }
 
-bool CloudFileSystem::EnsureDownloadUrl(ICloudBackend& backend, const std::string& root_id,
-                                        CloudItem& item, const std::string& token,
-                                        std::string& err) {
+bool CloudFileSystem::EnsureDownloadUrl(ICloudBackend& backend, const std::string& url,
+                                        const std::string& root_id, CloudItem& item,
+                                        const std::string& token, std::string& err) {
+    std::string identity;
+    if (!CacheIdentity(backend, url, identity, err)) {
+        item.download_url.clear(); // no secret: nothing may come from the cache
+        return false;
+    }
     // Check cache first
-    if (cache_.GetDownloadUrl(backend.Scheme(), item.id, item.download_url))
+    if (cache_.GetDownloadUrl(backend.Scheme(), identity, item.id, item.download_url))
         return true;
     // Use pre-fetched URL from Stat() if fresh
     if (!item.download_url.empty()) {
-        cache_.PutDownloadUrl(backend.Scheme(), item.id, item.download_url);
+        cache_.PutDownloadUrl(backend.Scheme(), identity, item.id, item.download_url);
         return true;
     }
     // Ask backend to refresh
@@ -177,7 +198,7 @@ bool CloudFileSystem::EnsureDownloadUrl(ICloudBackend& backend, const std::strin
         item.download_url.clear(); // backend doesn't support pre-auth URLs — use ReadRange()
         return true;               // still OK: ReadRange() will use token directly
     }
-    cache_.PutDownloadUrl(backend.Scheme(), item.id, item.download_url);
+    cache_.PutDownloadUrl(backend.Scheme(), identity, item.id, item.download_url);
     return true;
 }
 
@@ -192,13 +213,9 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
         std::string raw_root, item_path;
         Throw(!backend.ParseUrl(path, raw_root, item_path, err) ? err : "");
 
-        std::string root_id;
-        if (!cache_.GetRootId(backend.Scheme(), raw_root, root_id)) {
-            std::string tok;
-            Throw(!GetToken(path, tok, err) ? "cloudfs: " + err : "");
-            Throw(!backend.ResolveRoot(raw_root, tok, root_id, err) ? "cloudfs: " + err : "");
-            cache_.PutRootId(backend.Scheme(), raw_root, root_id);
-        }
+        std::string identity, root_id;
+        Throw(!CacheIdentity(backend, path, identity, err) ? "cloudfs: " + err : "");
+        Throw(!RootIdFor(backend, path, identity, raw_root, root_id, err) ? "cloudfs: " + err : "");
 
         // Resolve parent
         auto parent_path = item_path.substr(0, item_path.rfind('/'));
@@ -254,7 +271,7 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
 
     std::string tok;
     if (GetToken(path, tok, err))
-        EnsureDownloadUrl(backend, root_id, h->item, tok, err);
+        EnsureDownloadUrl(backend, path, root_id, h->item, tok, err);
 
     return std::move(h);
 }
@@ -313,10 +330,12 @@ void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc)
         int64_t n = try_read(off + got, nr - got, out + got);
         if (n < 0) {
             // Evict stale URL and retry once
-            cache_.PutDownloadUrl(h.backend.Scheme(), h.item.id, "");
+            std::string identity;
+            if (CacheIdentity(h.backend, h.path, identity, err))
+                cache_.PutDownloadUrl(h.backend.Scheme(), identity, h.item.id, "");
             h.item.download_url.clear();
             if (GetToken(h.path, tok, err))
-                EnsureDownloadUrl(h.backend, h.root_id, h.item, tok, err);
+                EnsureDownloadUrl(h.backend, h.path, h.root_id, h.item, tok, err);
             n = try_read(off + got, nr - got, out + got);
             if (n < 0)
                 Throw(DescribeReadError(h, off + got, err));
@@ -588,13 +607,9 @@ void CloudFileSystem::CreateDirectory(const string& path, optional_ptr<FileOpene
     std::string raw_root, item_path, err;
     Throw(!b.ParseUrl(path, raw_root, item_path, err) ? err : "");
 
-    std::string root_id;
-    if (!cache_.GetRootId(b.Scheme(), raw_root, root_id)) {
-        std::string tok;
-        Throw(!GetToken(path, tok, err) ? err : "");
-        Throw(!b.ResolveRoot(raw_root, tok, root_id, err) ? err : "");
-        cache_.PutRootId(b.Scheme(), raw_root, root_id);
-    }
+    std::string identity, root_id;
+    Throw(!CacheIdentity(b, path, identity, err) ? err : "");
+    Throw(!RootIdFor(b, path, identity, raw_root, root_id, err) ? err : "");
     std::string tok;
     Throw(!GetToken(path, tok, err) ? err : "");
 
@@ -650,13 +665,9 @@ void CloudFileSystem::MoveFile(const string& src_url, const string& dst_url,
               "storage root");
 
     // Resolve root (with cache)
-    std::string root_id;
-    if (!cache_.GetRootId(b.Scheme(), src_raw, root_id)) {
-        std::string tok;
-        Throw(!GetToken(src_url, tok, err) ? err : "");
-        Throw(!b.ResolveRoot(src_raw, tok, root_id, err) ? err : "");
-        cache_.PutRootId(b.Scheme(), src_raw, root_id);
-    }
+    std::string identity, root_id;
+    Throw(!CacheIdentity(b, src_url, identity, err) ? err : "");
+    Throw(!RootIdFor(b, src_url, identity, src_raw, root_id, err) ? err : "");
     std::string tok;
     Throw(!GetToken(src_url, tok, err) ? err : "");
 
@@ -778,15 +789,10 @@ vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
         throw IOException(fail + err);
 
     // Resolve root (with cache)
-    std::string root_id;
-    if (!cache_.GetRootId(b->Scheme(), raw_root, root_id)) {
-        std::string tok;
-        if (!GetToken(path, tok, err))
-            throw IOException(fail + err);
-        if (!b->ResolveRoot(raw_root, tok, root_id, err))
-            throw IOException(fail + err);
-        cache_.PutRootId(b->Scheme(), raw_root, root_id);
-    }
+    std::string identity, root_id;
+    if (!CacheIdentity(*b, path, identity, err) ||
+        !RootIdFor(*b, path, identity, raw_root, root_id, err))
+        throw IOException(fail + err);
 
     // Get access token
     std::string tok;

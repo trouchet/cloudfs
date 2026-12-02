@@ -61,6 +61,11 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- Cached metadata is kept per secret. Two secrets scoped to different paths of
+  the same root (`odfs://me/a` and `odfs://me/b` for two OneDrive accounts) no
+  longer share one drive ID for 24 hours, and an existence check (`glob()`
+  without wildcards) no longer answers from the cache after `DROP SECRET` or for
+  a secret replaced with other credentials.
 - A read that gets fewer bytes than it asked for is an error, never data
   ([#58](https://github.com/trouchet/cloudfs/issues/58)). A file that changed on
   the server while DuckDB was reading it used to come back with the wrong
