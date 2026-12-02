@@ -66,27 +66,82 @@ static std::string PrettySizeImpl(int64_t bytes) {
     return buf;
 }
 
+// ─── Argument and target resolution shared by ls(), stat() and du() ──────────
+
+// The URL argument; NULL is an invalid argument, not a URL named "NULL".
+static std::string UrlArgument(const TableFunctionBindInput& input, const char* fn) {
+    auto& value = input.inputs[0];
+    if (value.IsNull())
+        throw InvalidInputException("%s: URL must not be NULL", fn);
+    return value.ToString();
+}
+
+// A URL that cannot be reached is an I/O failure, worded as the filesystem
+// words it; the provider's message is kept as is.
+[[noreturn]] static void ThrowCannotAccess(const std::string& url, const std::string& err) {
+    throw IOException("cloudfs: cannot access '" + url + "': " + err);
+}
+
+// The access token for `url`, fetched when it is needed rather than at bind
+// time, so a long scan or a prepared statement uses the current credential.
+static std::string CurrentToken(CloudFileSystem* cfs, const std::string& url) {
+    std::string token, err;
+    if (!cfs->GetTokenPublic(url, token, err))
+        ThrowCannotAccess(url, err);
+    return token;
+}
+
+struct CloudTarget {
+    ICloudBackend* backend = nullptr;
+    std::string root_id;
+    CloudItem item;
+};
+
+// Find the backend for `url` and stat what it names.  A URL no backend can
+// handle is an invalid argument; anything that fails talking to the server
+// (credentials, network, not found) is an I/O error.
+static CloudTarget ResolveTarget(CloudFileSystem* cfs, const std::string& url) {
+    CloudTarget target;
+    target.backend = cfs->BackendForPublic(url);
+    if (!target.backend)
+        throw InvalidInputException("No backend registered for URL: %s", url);
+
+    std::string raw_root, item_path, token, err;
+    if (!target.backend->ParseUrl(url, raw_root, item_path, err))
+        throw InvalidInputException("Failed to parse URL '%s': %s", url, err);
+    if (!cfs->GetRootIdPublic(target.backend, url, raw_root, token, target.root_id, err))
+        ThrowCannotAccess(url, err);
+    if (!target.backend->Stat(target.root_id, item_path, token, target.item, err))
+        ThrowCannotAccess(url, err);
+    return target;
+}
+
+static std::string WithoutTrailingSlash(std::string url) {
+    while (!url.empty() && url.back() == '/')
+        url.pop_back();
+    return url;
+}
+
 // ─── ls() ─────────────────────────────────────────────────────────────────────
 
 struct LsBindData : public FunctionData {
+    CloudFileSystem* cfs; // tokens are fetched per page, not kept here
     ICloudBackend* backend;
     std::string root_id;
-    std::string token;
     std::string url_prefix; // base URL without trailing slash
     bool recursive;
     std::string pattern; // fnmatch pattern
     CloudItem target;    // the initial file or folder to list
     bool is_single_file; // true if target is a file (return 1 row)
 
-    LsBindData(ICloudBackend* b, std::string rid, std::string tok, std::string url_pre, bool rec,
-               std::string pat, CloudItem tgt, bool single)
-        : backend(b), root_id(std::move(rid)), token(std::move(tok)),
-          url_prefix(std::move(url_pre)), recursive(rec), pattern(std::move(pat)),
-          target(std::move(tgt)), is_single_file(single) {}
+    LsBindData(CloudFileSystem* fs, ICloudBackend* b, std::string rid, std::string url_pre,
+               bool rec, std::string pat, CloudItem tgt, bool file)
+        : cfs(fs), backend(b), root_id(std::move(rid)), url_prefix(std::move(url_pre)),
+          recursive(rec), pattern(std::move(pat)), target(std::move(tgt)), is_single_file(file) {}
 
     unique_ptr<FunctionData> Copy() const override {
-        return make_uniq<LsBindData>(backend, root_id, token, url_prefix, recursive, pattern,
-                                     target, is_single_file);
+        return make_uniq<LsBindData>(cfs, backend, root_id, url_prefix, recursive, pattern, target,
+                                     is_single_file);
     }
     bool Equals(const FunctionData& other) const override {
         auto& o = other.Cast<LsBindData>();
@@ -120,9 +175,10 @@ static void FetchNextBatch(const LsBindData& bind, LsScanState& state) {
     const std::string& url_prefix = frame.second;
     std::string err;
     std::vector<CloudItem> batch;
+    const std::string token = CurrentToken(bind.cfs, url_prefix);
 
     if (!bind.backend->ListFolder(
-            bind.root_id, folder_id, bind.token, [&](const CloudItem& c) { batch.push_back(c); },
+            bind.root_id, folder_id, token, [&](const CloudItem& c) { batch.push_back(c); },
             state.current_cursor, err))
         throw IOException("cloudfs: cannot list '" + url_prefix + "': " + err);
 
@@ -131,7 +187,9 @@ static void FetchNextBatch(const LsBindData& bind, LsScanState& state) {
         bool name_matches =
             (bind.pattern.empty() || bind.pattern == "*" || GlobMatchName(bind.pattern, item.name));
 
-        if (name_matches || item.is_folder)
+        // The pattern applies to folders too; the walk still descends into
+        // folders whose name does not match (like `find -name`).
+        if (name_matches)
             state.buffer.emplace_back(item_url, item);
 
         if (item.is_folder && bind.recursive)
@@ -153,7 +211,7 @@ static unique_ptr<FunctionData> LsBind(ClientContext& ctx, TableFunctionBindInpu
     AddLsColumns(ret_types, names);
 
     auto* cfs = GetCFS(input.info);
-    std::string url = input.inputs[0].ToString();
+    std::string url = UrlArgument(input, "ls");
     bool recursive = false;
     std::string pat = "*";
 
@@ -164,31 +222,11 @@ static unique_ptr<FunctionData> LsBind(ClientContext& ctx, TableFunctionBindInpu
             pat = kv.second.ToString();
     }
 
-    // Validate URL and prepare parameters (no I/O walk)
-    auto* b = cfs->BackendForPublic(url);
-    if (!b)
-        throw InvalidInputException("No backend registered for URL: %s", url);
-
-    std::string raw_root, item_path, err, root_id, tok;
-    if (!b->ParseUrl(url, raw_root, item_path, err))
-        throw InvalidInputException("Failed to parse URL '%s': %s", url, err);
-    if (!cfs->GetRootIdPublic(b, url, raw_root, tok, root_id, err))
-        throw InvalidInputException("Failed to resolve root ID for URL '%s': %s", url, err);
-    if (tok.empty())
-        cfs->GetTokenPublic(url, tok, err);
-
-    // Stat the target to determine if it's a file or folder
-    CloudItem target;
-    if (!b->Stat(root_id, item_path, tok, target, err))
-        throw InvalidInputException("Failed to stat '%s': %s", url, err);
-
-    std::string url_prefix = url;
-    while (!url_prefix.empty() && url_prefix.back() == '/')
-        url_prefix.pop_back();
-
-    bool is_single_file = !target.is_folder;
-    return make_uniq<LsBindData>(b, root_id, tok, url_prefix, recursive, pat, target,
-                                 is_single_file);
+    // Stat the target to determine if it's a file or folder (no walk yet)
+    auto target = ResolveTarget(cfs, url);
+    bool is_single_file = !target.item.is_folder;
+    return make_uniq<LsBindData>(cfs, target.backend, target.root_id, WithoutTrailingSlash(url),
+                                 recursive, pat, target.item, is_single_file);
 }
 
 static unique_ptr<GlobalTableFunctionState> LsInit(ClientContext&, TableFunctionInitInput& input) {
@@ -294,27 +332,11 @@ static unique_ptr<FunctionData> StatBind(ClientContext&, TableFunctionBindInput&
     AddLsColumns(ret_types, names);
 
     auto* cfs = GetCFS(input.info);
-    std::string url = input.inputs[0].ToString();
+    std::string url = UrlArgument(input, "stat");
     auto data = make_uniq<StatBindData>(cfs, url);
-
-    auto* b = cfs->BackendForPublic(url);
-    if (!b)
-        throw InvalidInputException("No backend registered for URL: %s", url);
-
-    std::string raw_root, item_path, err, root_id, tok;
-    if (!b->ParseUrl(url, raw_root, item_path, err))
-        throw InvalidInputException("Failed to parse URL '%s': %s", url, err);
-    if (!cfs->GetRootIdPublic(b, url, raw_root, tok, root_id, err))
-        throw InvalidInputException("Failed to resolve root ID for URL '%s': %s", url, err);
-    if (tok.empty())
-        cfs->GetTokenPublic(url, tok, err);
-
-    if (b->Stat(root_id, item_path, tok, data->item, err)) {
-        data->item_url = url;
-        data->found = true;
-    } else {
-        throw InvalidInputException("Failed to stat '%s': %s", url, err);
-    }
+    data->item = ResolveTarget(cfs, url).item;
+    data->item_url = url;
+    data->found = true;
     return std::move(data);
 }
 
@@ -366,19 +388,19 @@ struct DuRow {
 };
 
 struct DuBindData : public FunctionData {
+    CloudFileSystem* cfs; // tokens are fetched per page, not kept here
     ICloudBackend* backend;
     std::string root_id;
-    std::string token;
     std::string url_prefix;
     CloudItem target; // root folder to scan
 
-    DuBindData(ICloudBackend* b, std::string rid, std::string tok, std::string url_pre,
+    DuBindData(CloudFileSystem* cfs_, ICloudBackend* b, std::string rid, std::string url_pre,
                CloudItem tgt)
-        : backend(b), root_id(std::move(rid)), token(std::move(tok)),
-          url_prefix(std::move(url_pre)), target(std::move(tgt)) {}
+        : cfs(cfs_), backend(b), root_id(std::move(rid)), url_prefix(std::move(url_pre)),
+          target(std::move(tgt)) {}
 
     unique_ptr<FunctionData> Copy() const override {
-        return make_uniq<DuBindData>(backend, root_id, token, url_prefix, target);
+        return make_uniq<DuBindData>(cfs, backend, root_id, url_prefix, target);
     }
     bool Equals(const FunctionData& other) const override {
         auto& o = other.Cast<DuBindData>();
@@ -417,9 +439,10 @@ static void ProcessDuFolder(const DuBindData& bind, DuScanState& state) {
     if (!frame.listed) {
         std::string err;
         std::vector<CloudItem> batch;
+        const std::string token = CurrentToken(bind.cfs, frame.folder_url);
 
         if (!bind.backend->ListFolder(
-                bind.root_id, frame.folder_id, bind.token,
+                bind.root_id, frame.folder_id, token,
                 [&](const CloudItem& c) { batch.push_back(c); }, frame.cursor, err))
             throw IOException("cloudfs: cannot list '" + frame.folder_url + "': " + err);
 
@@ -479,30 +502,14 @@ static unique_ptr<FunctionData> DuBind(ClientContext&, TableFunctionBindInput& i
     ret_types.emplace_back(LogicalType::VARCHAR);
 
     auto* cfs = GetCFS(input.info);
-    std::string url = input.inputs[0].ToString();
+    std::string url = UrlArgument(input, "du");
 
-    // Validate URL and prepare parameters (no I/O walk)
-    auto* b = cfs->BackendForPublic(url);
-    if (!b)
-        throw InvalidInputException("No backend registered for URL: %s", url);
-
-    std::string raw_root, item_path, err, root_id, tok;
-    if (!b->ParseUrl(url, raw_root, item_path, err))
-        throw InvalidInputException("Failed to parse URL '%s': %s", url, err);
-    if (!cfs->GetRootIdPublic(b, url, raw_root, tok, root_id, err))
-        throw InvalidInputException("Failed to resolve root ID for URL '%s': %s", url, err);
-    if (tok.empty())
-        cfs->GetTokenPublic(url, tok, err);
-
-    CloudItem folder;
-    if (!b->Stat(root_id, item_path, tok, folder, err))
-        throw InvalidInputException("Failed to stat '%s': %s", url, err);
-
-    std::string url_clean = url;
-    while (!url_clean.empty() && url_clean.back() == '/')
-        url_clean.pop_back();
-
-    return make_uniq<DuBindData>(b, root_id, tok, url_clean, folder);
+    // Stat the target (no walk yet): du() sums a folder, not a file.
+    auto target = ResolveTarget(cfs, url);
+    if (!target.item.is_folder)
+        throw InvalidInputException("du: '%s' is a file, not a directory", url);
+    return make_uniq<DuBindData>(cfs, target.backend, target.root_id, WithoutTrailingSlash(url),
+                                 target.item);
 }
 
 static unique_ptr<GlobalTableFunctionState> DuInit(ClientContext&, TableFunctionInitInput& input) {
