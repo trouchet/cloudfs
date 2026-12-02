@@ -37,7 +37,7 @@ class GDriveBackend : public ICloudBackend {
     ProviderCapabilities Capabilities() const override {
         ProviderCapabilities caps;
         caps.supports_recursive_list = false; // ListFolderRecursive is optimised but items lack
-                                              // c.path — GlobRecursive cannot use it yet
+                                              // c.path — GlobDeepList cannot use it yet
         caps.needs_total_size_upfront = false;
         caps.upload_chunk_alignment = 256 * 1024; // 256 KiB (Google requirement)
         caps.min_upload_chunk = 256 * 1024;

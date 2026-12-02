@@ -93,6 +93,24 @@ SELECT name, size, modified FROM stat('odfs://me/report.csv');
 SELECT * FROM du('odfs://me/Projects/');
 ```
 
+### Glob Patterns
+
+Every scheme expands globs the same way, one path segment at a time:
+
+| Pattern                  | Matches                                                      |
+| ------------------------ | ------------------------------------------------------------ |
+| `*`, `?`                 | any run of characters / one character, within a single name  |
+| `[abc]`, `[a-z]`, `[!a]` | one character from (or, with `!` or `^`, not from) the class |
+| `**`                     | zero or more folders, as a whole segment                     |
+
+```sql
+-- Hive partitions: wildcards may appear in any segment, not only the last
+SELECT * FROM read_parquet('vfs://host:8765/sales/*/*/*.parquet', hive_partitioning := true);
+SELECT * FROM glob('vfs://host:8765/logs/**/2024-*/[a-m]*.csv');
+```
+
+A file whose name itself contains `[` or `?` is still found by its exact name.
+
 ### Supported Protocols
 
 | Protocol     | Provider        | Example URL                                                 |
