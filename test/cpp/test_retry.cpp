@@ -9,18 +9,13 @@
 
 #include "core/cloud_http.hpp"
 
-#include <atomic>
+#include "scripted_server.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <string>
-#include <thread>
 #include <vector>
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 using duckdb::CloudHttpClient;
 using duckdb::CloudRetryPolicy;
@@ -42,67 +37,6 @@ static void CheckTrue(const char* what, bool ok, const std::string& detail = "")
         return;
     ++g_failures;
     std::fprintf(stderr, "FAIL %s %s\n", what, detail.c_str());
-}
-
-// Answers request i with script[min(i, size-1)].
-class ScriptedServer {
-  public:
-    explicit ScriptedServer(std::vector<std::string> script) : script_(std::move(script)) {
-        fd_ = socket(AF_INET, SOCK_STREAM, 0);
-        int one = 1;
-        setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        bind(fd_, (sockaddr*)&addr, sizeof(addr));
-        socklen_t len = sizeof(addr);
-        getsockname(fd_, (sockaddr*)&addr, &len);
-        port_ = ntohs(addr.sin_port);
-        listen(fd_, 16);
-        thread_ = std::thread([this] { Serve(); });
-    }
-    ~ScriptedServer() {
-        stop_ = true;
-        shutdown(fd_, SHUT_RDWR);
-        close(fd_);
-        thread_.join();
-    }
-    std::string Url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/x"; }
-    int Requests() const { return requests_; }
-
-  private:
-    void Serve() {
-        while (!stop_) {
-            int c = accept(fd_, nullptr, nullptr);
-            if (c < 0)
-                return;
-            std::string req;
-            char buf[4096];
-            while (req.find("\r\n\r\n") == std::string::npos) {
-                ssize_t n = recv(c, buf, sizeof(buf), 0);
-                if (n <= 0)
-                    break;
-                req.append(buf, (size_t)n);
-            }
-            size_t i = (size_t)requests_++;
-            const std::string& resp = script_[i < script_.size() ? i : script_.size() - 1];
-            send(c, resp.data(), resp.size(), 0);
-            close(c);
-        }
-    }
-
-    std::vector<std::string> script_;
-    int fd_ = -1;
-    int port_ = 0;
-    std::atomic<int> requests_{0};
-    std::atomic<bool> stop_{false};
-    std::thread thread_;
-};
-
-static std::string Response(int status, const std::string& extra_headers, const std::string& body) {
-    return "HTTP/1.1 " + std::to_string(status) +
-           " X\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n" +
-           extra_headers + "\r\n" + body;
 }
 
 static CloudRetryPolicy Recording(std::vector<int>& waits) {

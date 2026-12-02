@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "core/cloud_metrics.hpp"
+
 #include <chrono>
 #include <functional>
 #include <string>
@@ -157,6 +159,9 @@ class CloudHttpClient {
     HttpResponse Patch(const std::string& url, const std::string& token, const std::string& body,
                        const std::string& ct = "application/json");
 
+    // Counters of the requests made through this client; off by default.
+    HttpMetrics& Metrics() { return metrics_; }
+
   private:
     static size_t WriteCb(char* p, size_t s, size_t n, void* ud);
     static size_t WriteBufCb(char* p, size_t s, size_t n, void* ud);
@@ -165,6 +170,8 @@ class CloudHttpClient {
     CURL* MakeCurl(HttpResponse& resp);
 
     bool ShouldRetry(long status, const CloudRetryPolicy& policy);
+
+    HttpMetrics metrics_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

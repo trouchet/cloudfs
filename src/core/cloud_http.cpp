@@ -211,10 +211,12 @@ int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::t
 // when to stop.  Waits follow the server's Retry-After when it sends one and
 // exponential backoff with jitter otherwise.  Both the single wait and the
 // whole call are bounded by the policy.
+// Every wait and early stop is reported to `metrics` when given; injected
+// waits count the same as real ones.
 class RetryClock {
   public:
-    explicit RetryClock(const CloudRetryPolicy& p)
-        : p_(p), start_(std::chrono::steady_clock::now()) {}
+    RetryClock(const CloudRetryPolicy& p, HttpMetrics* metrics)
+        : p_(p), metrics_(metrics), start_(std::chrono::steady_clock::now()) {}
 
     // Waits before attempt `attempt + 1` and returns true, or returns false
     // and explains why in `note` when it must not retry.
@@ -223,8 +225,12 @@ class RetryClock {
         const int64_t asked =
             resp ? ParseRetryAfterMs(resp->header("retry-after"), std::chrono::system_clock::now())
                  : -1;
+        if (asked >= 0 && metrics_)
+            metrics_->RecordRetryAfterReceived();
         if (asked >= 0) {
             if (asked > p_.max_wait_ms) {
+                if (metrics_)
+                    metrics_->RecordRetryStopped(HttpRetryStop::kWaitTooLong);
                 note = "retries stopped: the server asked to wait " + std::to_string(asked / 1000) +
                        " s (Retry-After), more than the limit of " +
                        std::to_string(p_.max_wait_ms / 1000) + " s";
@@ -239,6 +245,8 @@ class RetryClock {
             ms = std::max<int64_t>(0, ms + (rand() % (jitter * 2 + 1)) - jitter);
         }
         if (Elapsed() + ms > p_.max_elapsed_ms) {
+            if (metrics_)
+                metrics_->RecordRetryStopped(HttpRetryStop::kElapsed);
             note = "retries stopped: waiting " + std::to_string(ms) +
                    " ms more would pass the limit of " + std::to_string(p_.max_elapsed_ms) +
                    " ms for the whole request";
@@ -250,6 +258,8 @@ class RetryClock {
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         }
+        if (metrics_)
+            metrics_->RecordRetry(resp != nullptr, asked >= 0, ms);
         return true;
     }
 
@@ -260,13 +270,48 @@ class RetryClock {
     }
 
     const CloudRetryPolicy& p_;
+    HttpMetrics* metrics_;
     std::chrono::steady_clock::time_point start_;
     int64_t injected_ms_ = 0; // waits a test recorded instead of sleeping
 };
 
+// ─── Metrics ──────────────────────────────────────────────────────────────────
+static_assert(CURL_LAST <= kCurlCodeSlots, "kCurlCodeSlots must hold every CURLcode");
+
+static int64_t TimeInfoUs(CURL* c, CURLINFO what) {
+    curl_off_t us = 0;
+    return curl_easy_getinfo(c, what, &us) == CURLE_OK ? (int64_t)us : -1;
+}
+
+// Reports one finished curl_easy_perform() on `c`.
+static void RecordAttempt(HttpMetrics& metrics, CURL* c, HttpEndpoint endpoint, CURLcode rc,
+                          long status) {
+    HttpAttemptSample s;
+    s.endpoint = endpoint;
+    s.curl_code = (int)rc;
+    s.status = status;
+    curl_off_t bytes = 0;
+    if (curl_easy_getinfo(c, CURLINFO_SIZE_UPLOAD_T, &bytes) == CURLE_OK)
+        s.bytes_sent = (int64_t)bytes;
+    if (curl_easy_getinfo(c, CURLINFO_SIZE_DOWNLOAD_T, &bytes) == CURLE_OK)
+        s.bytes_received = (int64_t)bytes;
+    long connects = 0;
+    if (curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &connects) == CURLE_OK)
+        s.new_connections = connects;
+    s.connect_us = TimeInfoUs(c, CURLINFO_CONNECT_TIME_T);
+    s.time_to_first_byte_us = TimeInfoUs(c, CURLINFO_STARTTRANSFER_TIME_T);
+    s.total_us = TimeInfoUs(c, CURLINFO_TOTAL_TIME_T);
+    metrics.RecordAttempt(s);
+}
+
 // ─── Execute ──────────────────────────────────────────────────────────────────
 HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPolicy& policy) {
-    RetryClock clock(policy);
+    // Decided once per call, so its attempts are counted with its request.
+    const bool metered = metrics_.Enabled();
+    const HttpEndpoint endpoint = metered ? ClassifyEndpoint(req.url) : HttpEndpoint::kOther;
+    if (metered)
+        metrics_.RecordRequest(endpoint);
+    RetryClock clock(policy, metered ? &metrics_ : nullptr);
     for (int attempt = 0;; ++attempt) {
         HttpResponse resp;
         CURL* c = MakeCurl(resp);
@@ -301,6 +346,8 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
 
         CURLcode rc = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp.status);
+        if (metered)
+            RecordAttempt(metrics_, c, endpoint, rc, resp.status);
         if (hdrs)
             curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
@@ -328,7 +375,13 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
                                    int64_t offset, int64_t length, char* out_buffer,
                                    std::string& err, const CloudRetryPolicy& policy,
                                    const std::string& ca_info) {
-    RetryClock clock(policy);
+    const bool metered = metrics_.Enabled();
+    const HttpEndpoint endpoint = metered ? ClassifyEndpoint(url) : HttpEndpoint::kOther;
+    if (metered) {
+        metrics_.RecordRequest(endpoint);
+        metrics_.RecordRangeRequest(length);
+    }
+    RetryClock clock(policy, metered ? &metrics_ : nullptr);
     for (int attempt = 0; attempt <= policy.max_retries; ++attempt) {
         int64_t written = 0;
         BufCtx ctx{out_buffer, length, &written};
@@ -367,6 +420,8 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         CURLcode rc = curl_easy_perform(c);
         long status = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        if (metered)
+            RecordAttempt(metrics_, c, endpoint, rc, status);
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
 
@@ -389,6 +444,8 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
 
         // Strict range read handling: we expect 206 Partial Content
         if (status == 206) {
+            if (metered)
+                metrics_.RecordRangeReceived(written);
             return written; // ideal path: server honored Range header
         }
 
@@ -400,6 +457,8 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
             // Check if we requested from offset 0
             if (offset == 0 && written <= length) {
                 // Safe: full file starting at 0 is same as range from 0
+                if (metered)
+                    metrics_.RecordRangeReceived(written);
                 return written;
             }
             // Otherwise, this is a correctness bug - don't silently return wrong data
