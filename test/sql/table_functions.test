@@ -1,0 +1,76 @@
+# name: test/sql/table_functions.test
+# description: ls(), stat(), du() and cloudfs_clear_cache() argument checks (#62)
+# group: [sql]
+
+require cloudfs
+
+# A NULL URL is an invalid argument, named as such
+statement error
+SELECT * FROM ls(NULL);
+----
+Invalid Input Error: ls: URL must not be NULL
+
+statement error
+SELECT * FROM stat(NULL);
+----
+Invalid Input Error: stat: URL must not be NULL
+
+statement error
+SELECT * FROM du(NULL);
+----
+Invalid Input Error: du: URL must not be NULL
+
+# A URL no backend handles is an invalid argument too
+statement error
+SELECT * FROM stat('nope://x/y');
+----
+Invalid Input Error: No backend registered for URL: nope://x/y
+
+# I/O failures are I/O errors, worded like the filesystem's
+# (port 1 refuses connections)
+statement ok
+CREATE OR REPLACE SECRET v (TYPE vfs, PROVIDER token, TOKEN 'tok');
+
+statement error
+SELECT * FROM ls('vfs://127.0.0.1:1/data/');
+----
+IO Error: cloudfs: cannot access 'vfs://127.0.0.1:1/data/'
+
+statement error
+SELECT * FROM stat('vfs://127.0.0.1:1/data/f.csv');
+----
+IO Error: cloudfs: cannot access 'vfs://127.0.0.1:1/data/f.csv'
+
+statement error
+SELECT * FROM du('vfs://127.0.0.1:1/data/');
+----
+IO Error: cloudfs: cannot access 'vfs://127.0.0.1:1/data/'
+
+statement ok
+DROP SECRET v;
+
+# cloudfs_clear_cache() accepts a registered scheme, 'all' or '*'
+query I
+SELECT cloudfs_clear_cache('vfs');
+----
+OK: cache cleared for 'vfs'
+
+query I
+SELECT cloudfs_clear_cache('all');
+----
+OK: all caches cleared
+
+query I
+SELECT cloudfs_clear_cache('*');
+----
+OK: all caches cleared
+
+statement error
+SELECT cloudfs_clear_cache('xyz');
+----
+Invalid Input Error: cloudfs_clear_cache: unknown scheme 'xyz'
+
+statement error
+SELECT cloudfs_clear_cache(NULL);
+----
+Invalid Input Error: cloudfs_clear_cache: scheme must not be NULL
