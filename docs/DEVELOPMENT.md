@@ -7,6 +7,7 @@
 - [Code Style](#code-style)
 - [Pre-commit Hooks](#pre-commit-hooks)
 - [Testing](#testing)
+- [Continuous Integration](#continuous-integration)
 - [Common Tasks](#common-tasks)
 
 ______________________________________________________________________
@@ -273,6 +274,48 @@ npm run lint
 # 3. Verify commit message format
 echo "fix(core): your message" | npx commitlint
 ```
+
+______________________________________________________________________
+
+## 🤖 Continuous Integration
+
+`.github/workflows/MainDistributionPipeline.yml` runs on pull requests, on
+pushes to `main`, on `v*` tags and by hand (`workflow_dispatch`). Branches are
+not built on push: open a pull request.
+
+A pull request runs only the jobs its changed paths need. The first job, *Select
+jobs*, lists the changed files and applies the rules in
+`.github/scripts/ci_changes.py`; its log shows which jobs each path turned on.
+
+| Changed path                                                                                                                    | Jobs                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `src/`                                                                                                                          | Linux build (with `test/sql`), both unit test jobs, VFS and SFTP integration       |
+| `test/sql/`                                                                                                                     | Linux build                                                                        |
+| `test/cpp/`                                                                                                                     | Unit tests (helpers), Unit tests (upload and OAuth persistence)                    |
+| `test/test_suite.py`                                                                                                            | Linux build, VFS integration                                                       |
+| `test/test_sftp_suite.py`                                                                                                       | Linux build, SFTP integration                                                      |
+| `agent/`                                                                                                                        | Agent tests, Linux build, VFS integration, benchmark tests                         |
+| `benchmarks/`                                                                                                                   | Benchmark tests                                                                    |
+| `.github/`, `CMakeLists.txt`, `Makefile`, `extension_config.cmake`, `vcpkg.json`, `duckdb`, `extension-ci-tools`, `.gitmodules` | Everything, including the other nine platforms (Linux arm64, macOS, Windows, Wasm) |
+| `docs/`, `scripts/`, top-level `*.md`, `LICENSE`, editor, hook and commitlint configuration                                     | None                                                                               |
+| Anything else                                                                                                                   | Every Linux job                                                                    |
+
+The format check always runs, and so do pre-commit.ci and GitGuardian.
+
+Every push to `main` and every tag builds all ten platforms. To build all of
+them on a pull request:
+
+- add the `ci:full` label; it applies from the next push to the pull request
+  (the workflow does not run when a label is added), or
+- run the workflow on the branch now:
+  `gh workflow run "Main Extension Distribution Pipeline" --ref <branch>`.
+
+The last job, *CI result*, fails when any job that ran failed or was cancelled.
+It is the one check to require if `main` gets branch protection.
+
+When you add a directory, add a rule for it to `ci_changes.py` and a test to
+`.github/scripts/test_ci_changes.py`
+(`python -m unittest discover -s .github/scripts -p 'test_*.py'`).
 
 ______________________________________________________________________
 
