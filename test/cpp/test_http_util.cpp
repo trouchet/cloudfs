@@ -8,8 +8,11 @@
 #include "core/cloud_http.hpp"
 
 #include <cstdio>
+#include <map>
+#include <set>
 #include <string>
 
+using duckdb::FindCABundle;
 using duckdb::JsonUtil;
 using duckdb::UrlUtil;
 
@@ -143,6 +146,42 @@ int main() {
     Check("describe: trims long body", Resp(500, std::string(400, 'x').c_str()).Describe(16),
           "500: " + std::string(16, 'x') + "\xe2\x80\xa6");
     Check("describe: body of only whitespace", Resp(502, "   \n  ").Describe(), "502");
+
+    // ── FindCABundle ─────────────────────────────────────────────────────────
+    // The Linux binary is built on a RHEL-family image, so the CA path compiled
+    // into its curl does not exist on Debian or Ubuntu: the bundle is looked up
+    // at run time instead.
+    {
+        std::map<std::string, std::string> env;
+        std::set<std::string> files;
+        auto getenv_fn = [&](const char* k) {
+            auto it = env.find(k);
+            return it == env.end() ? std::string() : it->second;
+        };
+        auto is_file = [&](const std::string& p) { return files.count(p) > 0; };
+        auto find = [&]() { return FindCABundle(getenv_fn, is_file); };
+
+        Check("ca: nothing found leaves curl's default", find(), "");
+        files = {"/etc/ssl/certs/ca-certificates.crt"};
+        Check("ca: debian/ubuntu", find(), "/etc/ssl/certs/ca-certificates.crt");
+        files = {"/etc/pki/tls/certs/ca-bundle.crt"};
+        Check("ca: fedora/rhel", find(), "/etc/pki/tls/certs/ca-bundle.crt");
+        files = {"/etc/ssl/ca-bundle.pem"};
+        Check("ca: opensuse", find(), "/etc/ssl/ca-bundle.pem");
+        files = {"/etc/ssl/cert.pem"};
+        Check("ca: alpine/macos", find(), "/etc/ssl/cert.pem");
+        files = {"/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"};
+        Check("ca: distro bundle first", find(), "/etc/ssl/certs/ca-certificates.crt");
+
+        files.insert("/opt/corp/ca.pem");
+        env["CURL_CA_BUNDLE"] = "/opt/corp/ca.pem";
+        Check("ca: CURL_CA_BUNDLE wins", find(), "/opt/corp/ca.pem");
+        files.insert("/opt/corp/ssl.pem");
+        env["SSL_CERT_FILE"] = "/opt/corp/ssl.pem";
+        Check("ca: SSL_CERT_FILE wins over CURL_CA_BUNDLE", find(), "/opt/corp/ssl.pem");
+        env["SSL_CERT_FILE"] = "/missing.pem";
+        Check("ca: a missing env file is skipped", find(), "/opt/corp/ca.pem");
+    }
 
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

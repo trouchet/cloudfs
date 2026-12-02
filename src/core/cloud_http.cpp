@@ -10,6 +10,10 @@
 #include <sstream>
 #include <thread>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include <curl/curl.h>
 
 namespace duckdb {
@@ -65,6 +69,7 @@ CURL* CloudHttpClient::MakeCurl(HttpResponse& resp) {
     // Security: verify both peer certificate AND hostname
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L); // Verify hostname matches cert
+    UseTrustStore(c);
 
     // Timeout strategy: separate connection and total timeouts
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L); // 30s connection timeout
@@ -91,6 +96,57 @@ CloudHttpClient::~CloudHttpClient() {}
 
 bool CloudHttpClient::ShouldRetry(long status, const CloudRetryPolicy& p) {
     return std::find(p.retryable.begin(), p.retryable.end(), (int)status) != p.retryable.end();
+}
+
+// ─── Trust store ──────────────────────────────────────────────────────────────
+// The Linux binary is built on a RHEL-family image and links curl statically,
+// so the CA path compiled into it is /etc/pki/tls/certs/ca-bundle.crt.  On
+// Debian, Ubuntu, Alpine or openSUSE that file does not exist and every HTTPS
+// request failed with "problem with the SSL CA cert".  The bundle is found at
+// run time instead, as DuckDB's httpfs does.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file) {
+    for (const char* var : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
+        const std::string path = getenv_fn(var);
+        if (!path.empty() && is_file(path))
+            return path;
+    }
+    static const char* kBundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Gentoo
+        "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL, CentOS
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL 7+
+        "/etc/ssl/ca-bundle.pem",                            // openSUSE
+        "/etc/pki/tls/cacert.pem",                           // OpenELEC
+        "/etc/ssl/cert.pem",                                 // Alpine, macOS, BSD
+    };
+    for (const char* path : kBundles)
+        if (is_file(path))
+            return path;
+    return "";
+}
+
+const std::string& SystemCABundle() {
+#ifdef _WIN32
+    // curl on Windows verifies against the system certificate store.
+    static const std::string bundle;
+#else
+    static const std::string bundle = FindCABundle(
+        [](const char* var) {
+            const char* v = std::getenv(var);
+            return std::string(v ? v : "");
+        },
+        [](const std::string& path) {
+            struct stat st;
+            return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+        });
+#endif
+    return bundle;
+}
+
+void UseTrustStore(CURL* c, const std::string& ca_info) {
+    const std::string& ca = ca_info.empty() ? SystemCABundle() : ca_info;
+    if (!ca.empty())
+        curl_easy_setopt(c, CURLOPT_CAINFO, ca.c_str());
 }
 
 // ─── Retry timing ─────────────────────────────────────────────────────────────
@@ -281,6 +337,7 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         // Security: verify both peer certificate AND hostname
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+        UseTrustStore(c);
 
         // Timeout strategy: separate connection and total timeouts
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L);

@@ -103,6 +103,22 @@ struct CloudRetryPolicy {
     std::function<void(int ms)> sleep_for_ms;
 };
 
+// The PEM bundle of trusted CAs to give curl: $SSL_CERT_FILE or
+// $CURL_CA_BUNDLE when set to a file, else the first bundle found at the
+// usual Linux and macOS locations.  Empty when there is none, which leaves
+// curl's built-in default.  Takes the environment and the filesystem as
+// arguments so it can be tested; SystemCABundle() is the real thing.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file);
+
+// FindCABundle() over the process environment and filesystem, looked up once.
+const std::string& SystemCABundle();
+
+// Points a curl handle at the CAs to verify servers with: `ca_info` when
+// given, else SystemCABundle().  Every handle that makes an HTTPS request
+// goes through this.
+void UseTrustStore(CURL* c, const std::string& ca_info = "");
+
 // Parses an HTTP Retry-After value (RFC 9110 §10.2.3): delay-seconds or an
 // IMF-fixdate.  Returns the wait in milliseconds (0 for a date in the past),
 // or -1 when the value is absent or invalid.
