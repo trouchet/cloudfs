@@ -164,16 +164,16 @@ ______________________________________________________________________
 
 ## Capability matrix — what to implement vs. what the framework handles
 
-| Task                  | Your code                                 | Framework                          |
-| --------------------- | ----------------------------------------- | ---------------------------------- |
-| URL parsing           | `ParseUrl()`                              | —                                  |
-| Auth / token refresh  | `ICloudAuthProvider`                      | Calls your `GetAccessToken()`      |
-| File metadata         | `Stat()`                                  | Caches result 15 min               |
-| Byte-range reads      | `ReadRange()`                             | Handles fallback, retry, refresh   |
-| Pagination            | `ListFolder()` (cursor loop)              | Drives the loop for Glob           |
-| Glob `**/*.parquet`   | — (free)                                  | Uses `ListFolder()` + `cloud_glob` |
-| Chunked upload        | `CreateUploadSession()` + `UploadChunk()` | Buffers, aligns, flushes           |
-| Error retry           | — (free)                                  | `CloudHttpClient` retries 429/503  |
-| Cache invalidation    | — (free)                                  | Automatic on write/delete          |
-| DuckDB FileSystem API | — (free)                                  | `CloudFileSystem` implements all   |
-| Parquet / CSV / Delta | — (free)                                  | DuckDB format layer, unchanged     |
+| Task                  | Your code                                 | Framework                                                |
+| --------------------- | ----------------------------------------- | -------------------------------------------------------- |
+| URL parsing           | `ParseUrl()`                              | —                                                        |
+| Auth / token refresh  | `ICloudAuthProvider`                      | Calls your `GetAccessToken()`                            |
+| File metadata         | `Stat()`                                  | Caches result 15 min                                     |
+| Byte-range reads      | `ReadRange()`                             | Handles fallback, retry, refresh                         |
+| Pagination            | `ListFolder()` (cursor loop)              | Drives the loop for Glob                                 |
+| Glob `**/*.parquet`   | — (free)                                  | Uses `ListFolder()` + `cloud_glob`                       |
+| Chunked upload        | `CreateUploadSession()` + `UploadChunk()` | Buffers, aligns, flushes                                 |
+| Error retry           | — (free)                                  | `CloudHttpClient` retries 429/5xx, honours `Retry-After` |
+| Cache invalidation    | — (free)                                  | Automatic on write/delete                                |
+| DuckDB FileSystem API | — (free)                                  | `CloudFileSystem` implements all                         |
+| Parquet / CSV / Delta | — (free)                                  | DuckDB format layer, unchanged                           |

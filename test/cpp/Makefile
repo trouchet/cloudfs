@@ -7,9 +7,10 @@ OUT := $(ROOT)/build/unit
 BUILD := $(ROOT)/build/release
 
 .PHONY: test upload oauth clean
-test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_glob
+test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_glob
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
+	$(OUT)/test_retry
 	$(OUT)/test_glob
 
 # cloud_http.cpp parses JSON with the yyjson copy vendored by DuckDB, which
@@ -26,6 +27,12 @@ $(OUT)/test_loopback: test_loopback.cpp $(ROOT)/src/core/cloud_loopback.cpp $(RO
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< \
 		$(ROOT)/src/core/cloud_loopback.cpp -pthread -o $@
+
+$(OUT)/test_retry: test_retry.cpp $(ROOT)/src/core/cloud_http.cpp $(ROOT)/src/include/core/cloud_http.hpp
+	@mkdir -p $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
+		-I$(ROOT)/duckdb/src/include $< \
+		$(ROOT)/src/core/cloud_http.cpp $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
 
 $(OUT)/test_glob: test_glob.cpp $(ROOT)/src/core/cloud_glob.cpp $(ROOT)/src/include/core/cloud_glob.hpp
 	@mkdir -p $(OUT)

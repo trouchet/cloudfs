@@ -182,6 +182,21 @@ SELECT cloudfs_clear_cache();       -- drop all cached metadata
 SELECT cloudfs_clear_cache('spfs'); -- drop cached metadata for one scheme
 ```
 
+### What Is Cached
+
+CloudFS caches metadata only, never file contents:
+
+| Entry                                    | Lifetime | Used by                                  |
+| ---------------------------------------- | -------- | ---------------------------------------- |
+| path → item (size, id, modified time)    | 15 min   | existence checks, `stat`, folder lookups |
+| pre-authenticated download URL           | 50 min   | reads on providers that issue them       |
+| site, drive or server → internal root ID | 24 h     | every request                            |
+
+Opening a file for reading always asks the server for its current size, so a
+file rewritten by another process is read in full by the next query. Existence
+checks and listings can lag behind an outside change for up to 15 minutes;
+`cloudfs_clear_cache()` drops everything immediately.
+
 ## ⚠️ Known Limitations
 
 - **Google service accounts can only write into shared drives.** They can read
@@ -227,7 +242,8 @@ cloudfs/
 - **ICloudAuthProvider**: authentication abstraction (OAuth2, token, key-based)
 - **CloudCache**: TTL cache for path → item (15 min), download URLs (50 min) and
   root IDs (24 h)
-- **CloudHttpClient**: libcurl wrapper with retry and exponential backoff
+- **CloudHttpClient**: libcurl wrapper that retries 429 and 5xx responses with
+  exponential backoff, honours `Retry-After`, and gives up after 2 minutes
 
 See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 

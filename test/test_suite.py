@@ -481,6 +481,37 @@ class UploadLimitTest(unittest.TestCase):
             agent.stop()
 
 
+class ExternalChangeTest(CloudfsTest):
+    """A file rewritten on the server between two queries of one session (#105)."""
+
+    def rewrite(self, rel, content):
+        write_file(self.root, rel, content)
+
+    def total(self, rel):
+        return self.q(f"SELECT sum(x) FROM read_csv('{self.base}/{rel}')")[0][0]
+
+    def test_file_that_grows_is_read_in_full(self):
+        self.rewrite("grow.csv", "x\n1\n")
+        self.assertEqual(self.total("grow.csv"), 1)
+        self.rewrite("grow.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("grow.csv"), 55)
+
+    def test_file_that_shrinks_is_read_in_full(self):
+        self.rewrite("shrink.csv", "x\n" + "".join(f"{i}\n" for i in range(1, 11)))
+        self.assertEqual(self.total("shrink.csv"), 55)
+        self.rewrite("shrink.csv", "x\n7\n")
+        self.assertEqual(self.total("shrink.csv"), 7)
+
+    def test_replaced_parquet_is_read_in_full(self):
+        path = os.path.join(self.root, "p.parquet")
+        local = duckdb.connect()
+        local.execute(f"COPY (SELECT i AS x FROM range(3) t(i)) TO '{path}' (FORMAT parquet)")
+        self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(3,)])
+        local.execute(f"COPY (SELECT i AS x FROM range(1000) t(i)) TO '{path}' (FORMAT parquet)")
+        local.close()
+        self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
+
+
 class ErrorsTest(CloudfsTest):
     @classmethod
     def populate(cls, root):

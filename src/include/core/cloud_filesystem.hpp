@@ -124,9 +124,10 @@ class CloudFileSystem : public FileSystem {
     // Get an access token for a URL, using the secret whose scope matches it
     bool GetToken(const std::string& url, std::string& out_token, std::string& err);
 
-    // Resolve path → CloudItem (with cache)
+    // Resolve path → CloudItem.  The item cache answers unless `revalidate`
+    // is set, in which case the server is asked and the cache refreshed.
     bool ResolvePath(ICloudBackend& backend, const std::string& url, CloudItem& out_item,
-                     std::string& out_root_id, std::string& err);
+                     std::string& out_root_id, std::string& err, bool revalidate = false);
 
     // Ensure download URL is fresh for a CloudItem
     bool EnsureDownloadUrl(ICloudBackend& backend, const std::string& root_id, CloudItem& item,
