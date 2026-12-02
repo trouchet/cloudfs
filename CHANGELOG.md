@@ -5,6 +5,17 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- An HTTP request to a server that accepted the connection and then sent nothing
+  hung for 2 minutes, and a query that made several such requests for much
+  longer (#104). A request now fails after 30 s without data, with an error that
+  says `timed out: no data from the server for 30 s`, and is not retried. The
+  new `cloudfs_http_timeout` setting changes the 30 s
+  (`SET cloudfs_http_timeout = 10`). The 2-minute limit per request now covers
+  its last attempt too, instead of only the waits between attempts. SFTP is not
+  covered yet.
+
 ### Removed
 
 - `CopyItem` from `ICloudBackend` and all five backends that implemented it.

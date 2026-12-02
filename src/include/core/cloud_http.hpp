@@ -89,6 +89,8 @@ struct HttpResponse {
 // Shared libcurl wrapper with:
 //   - retry of 429/5xx with exponential backoff or the server's Retry-After,
 //     bounded per wait (max_wait_ms) and per call (max_elapsed_ms)
+//   - a request that receives nothing for the stall timeout fails, and is
+//     not retried; no attempt outlives the call's max_elapsed_ms
 //   - direct-to-buffer range reads (zero-copy for Parquet footer reads)
 //   - connection reuse (CURLOPT_TCP_KEEPALIVE)
 //   - follow redirects (for pre-auth URL hops)
@@ -99,7 +101,9 @@ struct CloudRetryPolicy {
     int initial_wait_ms = 500;
     double backoff_factor = 2.0;
     int max_wait_ms = 30000;
-    // Upper bound on the whole call, waits included.
+    // Upper bound on the whole call, attempts and waits included: each
+    // attempt's curl timeout is what is left of it, and a retry is only
+    // started with at least a second to run.
     int max_elapsed_ms = 120000;
     std::vector<int> retryable = {429, 500, 502, 503, 504};
     // How to wait between attempts; unset means std::this_thread::sleep_for.
@@ -153,6 +157,15 @@ class CloudHttpClient {
                       const CloudRetryPolicy& policy = CloudRetryPolicy(),
                       const std::string& ca_info = "");
 
+    // Seconds a request may go without receiving any data, connecting
+    // included, before it fails with "timed out: no data from the server".
+    // Read before every attempt, so a setting changed with SET applies to
+    // the next request.  Unset or < 1: kDefaultStallTimeoutS.
+    static constexpr int64_t kDefaultStallTimeoutS = 30;
+    void SetStallTimeout(std::function<int64_t()> seconds) {
+        stall_timeout_s_ = std::move(seconds);
+    }
+
     // Convenience wrappers
     HttpResponse Get(const std::string& url, const std::string& token,
                      const std::string& range_header = "");
@@ -172,6 +185,9 @@ class CloudHttpClient {
     CURL* MakeCurl(HttpResponse& resp);
 
     bool ShouldRetry(long status, const CloudRetryPolicy& policy);
+    int64_t StallTimeoutS() const;
+
+    std::function<int64_t()> stall_timeout_s_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

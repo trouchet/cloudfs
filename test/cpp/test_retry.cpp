@@ -1,9 +1,11 @@
 // Unit tests for CloudHttpClient's retry policy: Retry-After, the total
-// duration limit, and what the caller gets when retries run out (#87).
+// duration limit, and what the caller gets when retries run out (#87); and its
+// timeouts against a server that stops answering (#104).
 //
 // A minimal HTTP server runs on a loopback port in a thread and answers each
 // request with the next scripted response.  The policy's sleep is injected, so
-// waits are recorded instead of slept.
+// waits are recorded instead of slept.  HoldingServer accepts connections and
+// then sends a fixed prefix, a trickle, or nothing at all.
 //
 //   make -C test/cpp
 
@@ -13,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -98,6 +101,85 @@ class ScriptedServer {
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };
+
+// Accepts every connection and never closes it.  Sends `prefix` once (e.g. the
+// headers and the start of a body), then, when `trickle_ms` > 0, one more byte
+// every `trickle_ms`; otherwise nothing.  An empty prefix and no trickle is a
+// server that accepts and never answers.
+class HoldingServer {
+  public:
+    HoldingServer(std::string prefix, int trickle_ms)
+        : prefix_(std::move(prefix)), trickle_ms_(trickle_ms) {
+        fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(fd_, (sockaddr*)&addr, sizeof(addr));
+        socklen_t len = sizeof(addr);
+        getsockname(fd_, (sockaddr*)&addr, &len);
+        port_ = ntohs(addr.sin_port);
+        listen(fd_, 16);
+        accept_thread_ = std::thread([this] { Accept(); });
+        trickle_thread_ = std::thread([this] { Trickle(); });
+    }
+    ~HoldingServer() {
+        stop_ = true;
+        shutdown(fd_, SHUT_RDWR);
+        close(fd_);
+        accept_thread_.join();
+        trickle_thread_.join();
+        for (int c : conns_)
+            close(c);
+    }
+    std::string Url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/x"; }
+    int Connections() const { return connections_; }
+
+  private:
+    void Accept() {
+        while (!stop_) {
+            int c = accept(fd_, nullptr, nullptr);
+            if (c < 0)
+                return;
+            ++connections_;
+            if (!prefix_.empty())
+                send(c, prefix_.data(), prefix_.size(), MSG_NOSIGNAL);
+            std::lock_guard<std::mutex> lk(mu_);
+            conns_.push_back(c);
+        }
+    }
+    void Trickle() {
+        while (!stop_) {
+            const int ms = trickle_ms_ > 0 ? trickle_ms_ : 50;
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            if (trickle_ms_ <= 0)
+                continue;
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int c : conns_)
+                send(c, "x", 1, MSG_NOSIGNAL);
+        }
+    }
+
+    std::string prefix_;
+    int trickle_ms_;
+    int fd_ = -1;
+    int port_ = 0;
+    std::atomic<int> connections_{0};
+    std::atomic<bool> stop_{false};
+    std::mutex mu_;
+    std::vector<int> conns_;
+    std::thread accept_thread_;
+    std::thread trickle_thread_;
+};
+
+static double SecondsSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static bool Contains(const std::string& s, const std::string& part) {
+    return s.find(part) != std::string::npos;
+}
 
 static std::string Response(int status, const std::string& extra_headers, const std::string& body) {
     return "HTTP/1.1 " + std::to_string(status) +
@@ -199,6 +281,84 @@ int main() {
         const std::string line = r.StatusLine();
         CheckTrue("elapsed: message says why", line.find("retries stopped") != std::string::npos,
                   line);
+    }
+
+    // ── A retry that could not finish is not started ────────────────────────
+    {
+        // Each attempt needs at least a second of the budget: after a wait of
+        // ~600 ms only ~900 ms would be left of 1500, so no retry is made.
+        ScriptedServer s({Response(503, "", "busy")});
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        p.initial_wait_ms = 600;
+        p.backoff_factor = 1.0;
+        p.max_elapsed_ms = 1500;
+        auto r = Get(s.Url(), p);
+        Check("no hopeless retry: status", r.status, 503);
+        Check("no hopeless retry: one request", s.Requests(), 1);
+        CheckTrue("no hopeless retry: message says why",
+                  Contains(r.StatusLine(), "retries stopped"), r.StatusLine());
+    }
+
+    // ── A server that accepts and never answers fails within the timeout ────
+    {
+        HoldingServer s("", 0);
+        CloudHttpClient client;
+        client.SetStallTimeout([] { return int64_t(1); });
+        HttpRequest req;
+        req.url = s.Url();
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = client.Execute(req);
+        const double took = SecondsSince(t0);
+        Check("silent: status", r.status, 0);
+        CheckTrue("silent: fails within the 1 s timeout plus margin", took < 3.5,
+                  std::to_string(took) + " s");
+        Check("silent: not retried", s.Connections(), 1);
+        CheckTrue("silent: message names the cause",
+                  Contains(r.StatusLine(), "timed out: no data from the server for 1 s"),
+                  r.StatusLine());
+    }
+
+    // ── Headers, then a body that stops mid-way ─────────────────────────────
+    {
+        HoldingServer s("HTTP/1.1 206 Partial Content\r\nContent-Length: 1000\r\n"
+                        "Content-Range: bytes 0-999/1000\r\n\r\nabc",
+                        0);
+        CloudHttpClient client;
+        client.SetStallTimeout([] { return int64_t(1); });
+        char buf[1000];
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t n = client.ReadRange(s.Url(), "", 0, 1000, buf, err);
+        const double took = SecondsSince(t0);
+        Check("stalled body: error", n, -1);
+        // curl averages the speed over a window of about 5 s, so the bytes
+        // already received keep it above 1 byte/s for a few seconds.
+        CheckTrue("stalled body: fails within the 1 s timeout plus margin", took < 8.0,
+                  std::to_string(took) + " s");
+        Check("stalled body: not retried", s.Connections(), 1);
+        CheckTrue("stalled body: message names the cause",
+                  Contains(err, "timed out: no data from the server for 1 s"), err);
+    }
+
+    // ── A trickle keeps the stall timer quiet; the call's budget still ends it
+    {
+        HoldingServer s("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", 200);
+        CloudHttpClient client; // default stall timeout: 30 s
+        CloudRetryPolicy p;
+        p.max_elapsed_ms = 1500;
+        HttpRequest req;
+        req.url = s.Url();
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = client.Execute(req, p);
+        const double took = SecondsSince(t0);
+        Check("budget: a cut-off body is not a response", r.status, 0);
+        CheckTrue("budget: attempt capped to max_elapsed_ms", took < 3.0,
+                  std::to_string(took) + " s");
+        Check("budget: not retried", s.Connections(), 1);
+        CheckTrue("budget: message names the limit",
+                  Contains(r.StatusLine(), "timed out: the request did not finish within"),
+                  r.StatusLine());
     }
 
     // ── ReadRange checks that a 206 is the range it asked for (#58) ──────────

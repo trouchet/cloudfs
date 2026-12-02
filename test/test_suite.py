@@ -1020,6 +1020,63 @@ class SecretLifecycleTest(unittest.TestCase):
             con_b.close()
 
 
+class SilentServerTest(unittest.TestCase):
+    """A server that accepts the connection and never answers (#104).
+
+    Before the fix each request waited 120 s, and a query makes several, so a
+    hung server or a firewall that drops packets froze the query for minutes.
+    Now a request with no data for cloudfs_http_timeout seconds fails, and
+    says so.
+    """
+
+    def setUp(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+        self.held = []
+        self.accepting = threading.Thread(target=self.accept, daemon=True)
+        self.accepting.start()
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+
+    def tearDown(self):
+        self.listener.close()
+        for conn in self.held:
+            conn.close()
+
+    def test_silent_server_fails_with_a_timeout(self):
+        url = f"vfs://127.0.0.1:{self.port}/x.csv"
+        code = (
+            "import duckdb\n"
+            "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+            f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+            "con.execute('SET cloudfs_http_timeout = 3')\n"
+            f"con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')\")\n"
+            "try:\n"
+            f"    con.execute(\"SELECT * FROM read_csv('{url}')\").fetchall()\n"
+            "except duckdb.Error as e:\n"
+            "    print(e)\n"
+            "else:\n"
+            "    print('no error')\n"
+        )
+        start = time.monotonic()
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        took = time.monotonic() - start
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        message = proc.stdout
+        self.assertIn("timed out: no data from the server for 3 s", message)
+        self.assertIn(url, message)
+        # 3 s of silence, plus loading DuckDB and the extension in the child.
+        self.assertLess(took, 15, message)
+
+
 # ─── Scenarios from the VFS/SFTP functional validation (#109) ─────────────────
 # Each class covers one group of the validation report.  Scenarios that fail
 # today because of an open defect are expectedFailure and name the issue;
@@ -1142,7 +1199,7 @@ class ConcurrentReadTest(CloudfsTest):
         self.assertEqual(rows, [(n, n * (n - 1) // 2, n * (n - 1))])
 
 
-class ExternalChangeTest(CloudfsTest):
+class CachedMetadataChangeTest(CloudfsTest):
     """A file changed outside CloudFS while its metadata is cached."""
 
     @classmethod
@@ -1249,16 +1306,18 @@ class AgentFailureTest(unittest.TestCase):
             if agent.proc.poll() is None:
                 agent.stop()
 
-    @unittest.expectedFailure  # #104: no effective timeout; the query hangs for ~10 minutes
-    def test_silent_agent_fails_within_30_seconds(self):
-        # Accepts connections and never answers.
+    def test_silent_agent_fails_after_the_default_timeout(self):
+        # Accepts connections and never answers.  With the default
+        # cloudfs_http_timeout of 30 s the query must fail soon after it; the
+        # margin covers starting DuckDB in the child.
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(8)
             port = listener.getsockname()[1]
             url = f"vfs://127.0.0.1:{port}/a.csv"
-            finished, code, out = self.run_query(f"SELECT * FROM read_csv('{url}')", timeout=30)
-        self.assertTrue(finished, "the query was still waiting after 30 s")
+            finished, code, out = self.run_query(f"SELECT * FROM read_csv('{url}')", timeout=45)
+        self.assertTrue(finished, "the query was still waiting after 45 s")
+        self.assertIn("timed out", out)
         # It must fail because of the agent, not before reaching it (a child
         # that cannot load the extension also finishes quickly).
         self.assertNotEqual(code, 0)

@@ -4,6 +4,7 @@
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/main/config.hpp"
 
 #include "core/cloud_glob.hpp"
 
@@ -61,7 +62,17 @@ void CloudFileHandle::Close() {
 }
 
 // ─── CloudFileSystem ──────────────────────────────────────────────────────────
-CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {}
+CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {
+    // The database owns this file system, so it outlives the client.
+    DatabaseInstance* instance = &db;
+    http_.SetStallTimeout([instance]() -> int64_t {
+        Value v;
+        if (!DBConfig::GetConfig(*instance).TryGetCurrentSetting(kHttpTimeoutSetting, v) ||
+            v.IsNull())
+            return 0; // the client's default
+        return v.GetValue<int64_t>();
+    });
+}
 CloudFileSystem::~CloudFileSystem() = default;
 
 void CloudFileSystem::RegisterBackend(unique_ptr<ICloudBackend> b) {
