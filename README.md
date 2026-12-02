@@ -317,6 +317,17 @@ scope both the root and the listen address:
 | `--tls`       | off       | With `--cert` and `--key`. Plain HTTP sends the token in the clear |
 | `--read-only` | off       | Rejects every write operation                                      |
 
+Symbolic links inside the root are followed only when their target, with every
+link resolved, is still inside the root. Such a link is served as its target:
+`stat`, `ls` and reads report the target's size and type, and writing to the
+link writes its target. A link that leads outside the root, or to nothing,
+answers `403` (or `404` when dangling), is left out of listings and is never
+written through. Deleting or moving a link acts on the link itself. Links to
+folders are listed as folders but not descended into by recursive listings, so
+link cycles cannot loop. This is a path check, not a sandbox: anything that can
+change the tree while the agent runs can still race it, so run the agent as a
+user that cannot read what it must not serve.
+
 ## 🤝 Contributing
 
 1. Fork the repository

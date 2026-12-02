@@ -491,6 +491,48 @@ class RootProtectionTest(CloudfsTest):
                 self.assertRootIntact()
 
 
+class SymlinkTest(CloudfsTest):
+    """Links inside the export root never lead out of it (#97)."""
+
+    @classmethod
+    def populate(cls, root):
+        cls.outside = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(cls.outside, "secret.txt", "top secret")
+        write_file(root, "real.txt", "hello world")
+        os.symlink(os.path.join(root, "real.txt"), os.path.join(root, "link_in"))
+        os.symlink(os.path.join(cls.outside, "secret.txt"), os.path.join(root, "link_out"))
+        os.symlink(cls.outside, os.path.join(root, "dirlink_out"))
+
+    def assertOutsideIntact(self):
+        self.assertEqual(os.listdir(self.outside), ["secret.txt"])
+        with open(os.path.join(self.outside, "secret.txt")) as f:
+            self.assertEqual(f.read(), "top secret")
+
+    def test_links_to_outside_cannot_be_read(self):
+        for rel in ("link_out", "dirlink_out/secret.txt"):
+            with self.subTest(rel=rel):
+                message = self.assertFails(f"SELECT content FROM read_text('{self.base}/{rel}')", "403")
+                self.assertNotIn("top secret", message)
+                self.assertFails(f"SELECT * FROM stat('{self.base}/{rel}')", "403")
+
+    def test_link_inside_reports_the_size_it_serves(self):
+        content = self.q(f"SELECT content FROM read_text('{self.base}/link_in')")[0][0]
+        self.assertEqual(content, "hello world")
+        size = self.q(f"SELECT size FROM stat('{self.base}/link_in')")[0][0]
+        self.assertEqual(size, len(content))
+
+    def test_listings_leave_out_links_to_outside(self):
+        names = {row[0] for row in self.q(f"SELECT name FROM ls('{self.base}/')")}
+        self.assertIn("link_in", names)
+        self.assertNotIn("link_out", names)
+        self.assertNotIn("dirlink_out", names)
+
+    def test_writes_through_a_link_to_outside_fail(self):
+        self.assertFails(f"COPY (SELECT 1 AS x) TO '{self.base}/dirlink_out/planted.csv' (FORMAT CSV)", "403")
+        self.assertFails(f"COPY (SELECT 1 AS x) TO '{self.base}/link_out' (FORMAT CSV)", "403")
+        self.assertOutsideIntact()
+
+
 class SecretLifecycleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
