@@ -361,6 +361,35 @@ int main() {
                   r.StatusLine());
     }
 
+    // ── ReadRange checks that a 206 is the range it asked for (#58) ──────────
+    {
+        CloudHttpClient client;
+        std::string err;
+        char buf[16];
+        ScriptedServer ok({Response(206, "Content-Range: bytes 4-7/20\r\n", "abcd")});
+        Check("206 at the offset: bytes", client.ReadRange(ok.Url(), "", 4, 4, buf, err), 4);
+        CheckTrue("206 at the offset: data", std::string(buf, 4) == "abcd");
+
+        ScriptedServer partial({Response(206, "Content-Range: bytes 4-5/20\r\n", "ab")});
+        Check("shorter 206: bytes it holds", client.ReadRange(partial.Url(), "", 4, 4, buf, err),
+              2);
+
+        ScriptedServer bare({Response(206, "", "abcd")});
+        Check("206 without Content-Range", client.ReadRange(bare.Url(), "", 4, 4, buf, err), 4);
+
+        ScriptedServer moved({Response(206, "Content-Range: bytes 0-3/20\r\n", "wxyz")});
+        err.clear();
+        Check("206 at another offset: error", client.ReadRange(moved.Url(), "", 4, 4, buf, err),
+              -1);
+        CheckTrue("206 at another offset: message names Content-Range",
+                  err.find("Content-Range") != std::string::npos, err);
+
+        ScriptedServer bad({Response(206, "Content-Range: bytes */20\r\n", "")});
+        err.clear();
+        Check("206 with an invalid Content-Range: error",
+              client.ReadRange(bad.Url(), "", 4, 4, buf, err), -1);
+    }
+
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
