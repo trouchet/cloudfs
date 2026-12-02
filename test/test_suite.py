@@ -694,6 +694,30 @@ class SecretLifecycleTest(unittest.TestCase):
         finally:
             con.close()
 
+    def test_cached_metadata_does_not_outlive_its_secret(self):
+        # glob() without a wildcard is an existence check answered by the
+        # metadata cache; it must not answer for a secret that is gone or for
+        # other credentials (issue #59).
+        a, _ = self.agents
+        con = connect()
+        url = f"{a.base}/data/v.csv"
+        exists = f"SELECT count(*) FROM glob('{url}')"
+        try:
+            con.execute("CREATE SECRET s (TYPE vfs, TOKEN 'token-a')")
+            self.assertEqual(self.read(con, a), [(1,)])
+            self.assertEqual(con.execute(exists).fetchall(), [(1,)])
+            con.execute("DROP SECRET s")
+            for sql in (exists, f"SELECT n FROM read_csv('{url}')"):
+                with self.assertRaises(duckdb.Error) as ctx:
+                    con.execute(sql).fetchall()
+                self.assertIn("no secret matches", str(ctx.exception))
+            con.execute("CREATE SECRET s (TYPE vfs, TOKEN 'wrong')")
+            with self.assertRaises(duckdb.Error) as ctx:
+                con.execute(exists).fetchall()
+            self.assertIn("403", str(ctx.exception))
+        finally:
+            con.close()
+
     def test_persistent_secret_survives_a_new_database(self):
         a, _ = self.agents
         secret_dir = tempfile.mkdtemp(dir=WORKDIR)

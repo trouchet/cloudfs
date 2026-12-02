@@ -6,7 +6,7 @@ OUT := $(ROOT)/build/unit
 
 BUILD := $(ROOT)/build/release
 
-.PHONY: test upload oauth clean
+.PHONY: test upload oauth cache clean
 test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_glob
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
@@ -47,6 +47,9 @@ EXT_INCLUDES := -I$(ROOT)/duckdb/src/include -I$(ROOT)/src/include
 
 upload: $(OUT)/test_upload
 	$(OUT)/test_upload
+
+cache: $(OUT)/test_cache_identity
+	$(OUT)/test_cache_identity
 
 oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth
 	$(OUT)/test_oauth_persistence

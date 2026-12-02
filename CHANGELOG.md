@@ -22,6 +22,14 @@ All notable changes to CloudFS are recorded here. The format follows
 - [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
   evidence level per cell.
 
+### Fixed
+
+- Cached metadata is kept per secret. Two secrets scoped to different paths of
+  the same root (`odfs://me/a` and `odfs://me/b` for two OneDrive accounts) no
+  longer share one drive ID for 24 hours, and an existence check (`glob()`
+  without wildcards) no longer answers from the cache after `DROP SECRET` or for
+  a secret replaced with other credentials.
+
 ### Note on v0.2.0
 
 The v0.2.0 notes below announce server-side `CopyItem` across providers and
