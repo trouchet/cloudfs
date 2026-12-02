@@ -51,6 +51,45 @@ jobs:
           go vet ./...
           go test ./...
 
+  # Tests that link the static extension and libduckdb: the chunked/spooled
+  # upload path shared by every provider, and OAuth refresh-token persistence.
+  # They need a release build of this tree (system curl, OpenSSL and libssh2),
+  # so they cannot reuse the loadable binary from duckdb-stable-build. ccache
+  # keeps rebuilds of the DuckDB sources cheap after the first run.
+  extension-unit-tests:
+    name: Unit tests (upload and OAuth persistence)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GEN: ninja
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache libcurl4-openssl-dev libssh2-1-dev libssl-dev zlib1g-dev
+      - name: Identify the DuckDB sources
+        id: duckdb
+        run: echo "sha=$(git -C duckdb rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-extension-unit-${{ steps.duckdb.outputs.sha }}-${{ github.sha }}
+          restore-keys: ccache-extension-unit-${{ steps.duckdb.outputs.sha }}-
+      - name: Build the static extension and libduckdb
+        run: make release
+      - name: Upload and OAuth persistence tests
+        run: make -C test/cpp upload oauth
+      - name: ccache statistics
+        if: always()
+        run: ccache --show-stats
+
   # End-to-end tests through vfs:// against a real cloudfs-agent, using the
   # extension binary built above and the released DuckDB Python package.
   # The DuckDB version below must match duckdb_version in duckdb-stable-build.
