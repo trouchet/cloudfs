@@ -28,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -801,6 +802,63 @@ class SecretLifecycleTest(unittest.TestCase):
         finally:
             con_a.close()
             con_b.close()
+
+
+class SilentServerTest(unittest.TestCase):
+    """A server that accepts the connection and never answers (#104).
+
+    Before the fix each request waited 120 s, and a query makes several, so a
+    hung server or a firewall that drops packets froze the query for minutes.
+    Now a request with no data for cloudfs_http_timeout seconds fails, and
+    says so.
+    """
+
+    def setUp(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+        self.held = []
+        self.accepting = threading.Thread(target=self.accept, daemon=True)
+        self.accepting.start()
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+
+    def tearDown(self):
+        self.listener.close()
+        for conn in self.held:
+            conn.close()
+
+    def test_silent_server_fails_with_a_timeout(self):
+        url = f"vfs://127.0.0.1:{self.port}/x.csv"
+        code = (
+            "import duckdb\n"
+            "con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})\n"
+            f"con.execute({'LOAD ' + repr(os.path.abspath(EXTENSION))!r})\n"
+            "con.execute('SET cloudfs_http_timeout = 3')\n"
+            f"con.execute(\"CREATE SECRET v (TYPE vfs, TOKEN '{TOKEN}')\")\n"
+            "try:\n"
+            f"    con.execute(\"SELECT * FROM read_csv('{url}')\").fetchall()\n"
+            "except duckdb.Error as e:\n"
+            "    print(e)\n"
+            "else:\n"
+            "    print('no error')\n"
+        )
+        start = time.monotonic()
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        took = time.monotonic() - start
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        message = proc.stdout
+        self.assertIn("timed out: no data from the server for 3 s", message)
+        self.assertIn(url, message)
+        # 3 s of silence, plus loading DuckDB and the extension in the child.
+        self.assertLess(took, 15, message)
 
 
 if __name__ == "__main__":

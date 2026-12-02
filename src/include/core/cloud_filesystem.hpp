@@ -41,6 +41,10 @@ class CloudFileHandle;
 // ─────────────────────────────────────────────────────────────────────────────
 class CloudFileSystem : public FileSystem {
   public:
+    // The database setting with the seconds an HTTP request may go without
+    // data (CloudHttpClient::SetStallTimeout).  Registered by the extension.
+    static constexpr const char* kHttpTimeoutSetting = "cloudfs_http_timeout";
+
     explicit CloudFileSystem(DatabaseInstance& db);
     ~CloudFileSystem() override;
 
