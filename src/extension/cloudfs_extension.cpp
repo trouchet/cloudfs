@@ -16,6 +16,8 @@
 #include "providers/sharepoint_backend.hpp"
 #include "providers/vfs_backend.hpp"
 
+#include <fstream>
+
 namespace duckdb {
 
 // Reject a missing required option with a uniform message.
@@ -24,6 +26,23 @@ static std::string Require(const SecretParams& p, const char* key, const char* w
     if (v.empty())
         throw InvalidInputException("%s: %s required", what, StringUtil::Upper(key));
     return v;
+}
+
+// vfs secret: TOKEN, and CA_CERT, a PEM file of the certificates to trust for
+// vfs+tls:// agents with a self-signed or private-CA certificate.  The file is
+// checked here so that a wrong path fails CREATE SECRET, not the first query.
+static std::shared_ptr<ICloudAuthProvider> MakeVFSAuth(const SecretParams& p) {
+    VFSCredential cred;
+    cred.token = Require(p, "token", "vfs");
+    if (cred.token.find_first_of("\r\n") != std::string::npos)
+        throw InvalidInputException("vfs: TOKEN must not contain a line break");
+    cred.ca_cert = p.Get("ca_cert");
+    if (!cred.ca_cert.empty()) {
+        std::ifstream pem(cred.ca_cert);
+        if (!pem)
+            throw InvalidInputException("vfs: CA_CERT '%s' cannot be read", cred.ca_cert);
+    }
+    return std::make_shared<VFSAuth>(std::move(cred));
 }
 
 // Fallback client for the Microsoft device-code login when CLIENT_ID is not
@@ -154,9 +173,7 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
                      });
 
     // ── VFS (cloudfs-agent) ───────────────────────────────────────────────────
-    secrets.Register(loader, "vfs", "token", {"token"}, [](const SecretParams& p) -> AuthPtr {
-        return std::make_shared<VFSAuth>(Require(p, "token", "vfs"));
-    });
+    secrets.Register(loader, "vfs", "token", {"token", "ca_cert"}, MakeVFSAuth);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

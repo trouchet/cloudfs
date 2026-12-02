@@ -105,11 +105,18 @@ SELECT * FROM du('odfs://me/Projects/');
 | `vfs://`     | VFS Agent       | `vfs://localhost:8765/data/file.csv`                        |
 | `vfs+tls://` | VFS Agent (TLS) | `vfs+tls://localhost:8766/data/file.csv`                    |
 
-`vfs+tls://` talks to an agent started with `--tls`. The certificate must be
-trusted by the system CA store — CloudFS does not yet accept a custom CA bundle,
-so a self-signed certificate is rejected. Note also that DuckDB matches secrets
-by URL prefix: a secret scoped `vfs://` does not cover `vfs+tls://`, so scope it
-to the form you use (or leave the scope unset).
+`vfs+tls://` talks to an agent started with `--tls`. By default its certificate
+must be trusted by the system CA store. For a self-signed certificate, or one
+from a private CA, give the secret the PEM file to trust with `CA_CERT`:
+
+```sql
+CREATE SECRET v (TYPE vfs, TOKEN '...', CA_CERT '/etc/cloudfs/agent.pem');
+```
+
+The file applies only to that secret's agents; the cloud providers always use
+the system store. Note also that DuckDB matches secrets by URL prefix: a secret
+scoped `vfs://` does not cover `vfs+tls://`, so scope it to the form you use (or
+leave the scope unset).
 
 The first path segment is not a folder for every scheme:
 

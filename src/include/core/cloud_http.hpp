@@ -26,6 +26,10 @@ struct HttpRequest {
     std::string body; // for POST/PUT with string body
     const char* body_data = nullptr;
     int64_t body_size = 0; // for PUT with binary body
+    // PEM file of CA certificates to verify the server with, instead of the
+    // system store (CURLOPT_CAINFO).  Empty: the system store.  Only the VFS
+    // backend sets it, from the vfs secret's CA_CERT.
+    std::string ca_info;
 
     // Range request helpers
     void SetRange(int64_t offset, int64_t length) {
@@ -103,6 +107,22 @@ struct CloudRetryPolicy {
     std::function<void(int ms)> sleep_for_ms;
 };
 
+// The PEM bundle of trusted CAs to give curl: $SSL_CERT_FILE or
+// $CURL_CA_BUNDLE when set to a file, else the first bundle found at the
+// usual Linux and macOS locations.  Empty when there is none, which leaves
+// curl's built-in default.  Takes the environment and the filesystem as
+// arguments so it can be tested; SystemCABundle() is the real thing.
+std::string FindCABundle(const std::function<std::string(const char*)>& getenv_fn,
+                         const std::function<bool(const std::string&)>& is_file);
+
+// FindCABundle() over the process environment and filesystem, looked up once.
+const std::string& SystemCABundle();
+
+// Points a curl handle at the CAs to verify servers with: `ca_info` when
+// given, else SystemCABundle().  Every handle that makes an HTTPS request
+// goes through this.
+void UseTrustStore(CURL* c, const std::string& ca_info = "");
+
 // Parses an HTTP Retry-After value (RFC 9110 §10.2.3): delay-seconds or an
 // IMF-fixdate.  Returns the wait in milliseconds (0 for a date in the past),
 // or -1 when the value is absent or invalid.
@@ -120,9 +140,11 @@ class CloudHttpClient {
     // Optimized range read: writes directly into caller's buffer.
     // Returns bytes written, or -1 on error.
     // Falls back to full download if server returns 200 instead of 206.
+    // `ca_info` as in HttpRequest.
     int64_t ReadRange(const std::string& url, const std::string& access_token, int64_t offset,
                       int64_t length, char* out_buffer, std::string& err,
-                      const CloudRetryPolicy& policy = CloudRetryPolicy());
+                      const CloudRetryPolicy& policy = CloudRetryPolicy(),
+                      const std::string& ca_info = "");
 
     // Convenience wrappers
     HttpResponse Get(const std::string& url, const std::string& token,
