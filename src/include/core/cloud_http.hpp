@@ -128,6 +128,11 @@ void UseTrustStore(CURL* c, const std::string& ca_info = "");
 // or -1 when the value is absent or invalid.
 int64_t ParseRetryAfterMs(const std::string& value, std::chrono::system_clock::time_point now);
 
+// The first byte position of a Content-Range value of the form
+// "bytes <first>-<last>/<total or *>" (RFC 9110 §14.4), or -1 when the value
+// is absent, unsatisfied ("bytes */<total>") or malformed.
+int64_t ParseContentRangeStart(const std::string& value);
+
 class CloudHttpClient {
   public:
     CloudHttpClient();
@@ -138,8 +143,10 @@ class CloudHttpClient {
                          const CloudRetryPolicy& policy = CloudRetryPolicy());
 
     // Optimized range read: writes directly into caller's buffer.
-    // Returns bytes written, or -1 on error.
-    // Falls back to full download if server returns 200 instead of 206.
+    // Returns bytes written, or -1 on error.  A 206 may hold fewer bytes than
+    // asked for: the caller checks the count.  A 206 whose Content-Range does
+    // not start at `offset` is an error.  A 200 (Range ignored) is accepted
+    // only at offset 0.
     // `ca_info` as in HttpRequest.
     int64_t ReadRange(const std::string& url, const std::string& access_token, int64_t offset,
                       int64_t length, char* out_buffer, std::string& err,

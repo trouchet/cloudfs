@@ -22,6 +22,20 @@ All notable changes to CloudFS are recorded here. The format follows
 - [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
   evidence level per cell.
 
+### Fixed
+
+- A read that gets fewer bytes than it asked for is an error, never data
+  ([#58](https://github.com/trouchet/cloudfs/issues/58)). A file that changed on
+  the server while DuckDB was reading it used to come back with the wrong
+  content, or hang `read_csv` in a loop of empty requests. A partial response is
+  now completed with further requests, and if the bytes still fall short the
+  query fails with "the file changed while being read". This covers SFTP end of
+  file as well.
+- A `206 Partial Content` response whose `Content-Range` does not start at the
+  requested offset is rejected instead of copied into the buffer.
+- HTTP 416 and 404 while reading an open file now say that the file changed or
+  was removed while being read, with the file's URL.
+
 ### Note on v0.2.0
 
 The v0.2.0 notes below announce server-side `CopyItem` across providers and
