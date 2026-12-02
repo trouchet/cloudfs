@@ -1,4 +1,4 @@
-"""Deterministic generators for the non-Parquet benchmark files.
+"""Deterministic generators for the benchmark files (Parquet: see ``parquet.py``).
 
 Every file draws from its own ``random.Random`` seeded with the dataset seed
 and the file's path, so the same seed and configuration always produce
@@ -12,8 +12,10 @@ Usage::
     python -m benchmarks.datasets.files --seed 1 --out /tmp/bench-data
     python -m benchmarks.datasets.files --seed 1 --out /tmp/bench-data --config my.json
 
-The configuration is JSON; see ``DEFAULT_CONFIG`` for its shape.  Parquet and
-the Smoke/Standard/Stress profiles come with BENCH-003B.
+The configuration is JSON; see ``DEFAULT_CONFIG`` for its shape.  A
+``parquet`` list (``path``, ``rows``, ``row_group_size``, ``compression``)
+adds Parquet files written by ``parquet.py``.  The Smoke/Standard/Stress
+profiles are complete configurations in ``profiles.toml``.
 """
 
 import argparse
@@ -171,6 +173,20 @@ def generate(out, seed, config=None):
         entries.append(write_json(out, spec["path"], seed, spec["rows"], spec.get("layout", "ndjson")))
     for spec in config.get("binary", []):
         entries.append(write_binary(out, spec["path"], seed, spec["size"]))
+    if config.get("parquet"):
+        from benchmarks.datasets import parquet  # needs the duckdb package
+
+        for spec in config["parquet"]:
+            entries.append(
+                parquet.write_parquet(
+                    out,
+                    spec["path"],
+                    seed,
+                    spec["rows"],
+                    spec["row_group_size"],
+                    spec.get("compression", "zstd"),
+                )
+            )
 
     m = manifest.build(out, config.get("id", "files"), seed, config, entries)
     manifest.write(out, m)

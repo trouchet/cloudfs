@@ -146,8 +146,8 @@ jobs:
           test -n "$CLOUDFS_EXTENSION"
           python test/test_sftp_suite.py
 
-  # Unit tests of the benchmark framework (RFC-BENCH-001). They use only the
-  # Python standard library and need neither DuckDB nor the extension.
+  # Unit tests of the benchmark framework (RFC-BENCH-001). They need the
+  # duckdb package (Parquet generation) but not the extension.
   bench-unit:
     name: Benchmark framework unit tests
     runs-on: ubuntu-24.04
@@ -156,5 +156,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install DuckDB
+        run: pip install duckdb==1.5.4
       - name: Run the tests
         run: python -m unittest discover -s benchmarks/tests -t . -v
