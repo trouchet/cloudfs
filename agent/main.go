@@ -28,6 +28,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net"
@@ -362,6 +363,28 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
+// listError reports an entry a listing could not read, by the path the client
+// knows it under (never the absolute path on the host).
+type listError struct {
+	path string
+	err  error
+}
+
+func (e *listError) Error() string {
+	rel := strings.TrimPrefix(e.path, filepath.Clean(*flagRoot))
+	if !strings.HasPrefix(rel, "/") {
+		rel = "/" + rel
+	}
+	cause := e.err
+	var pe *fs.PathError
+	if errors.As(cause, &pe) {
+		cause = pe.Err // drop the absolute path PathError carries
+	}
+	return fmt.Sprintf("cannot list %s: %v", filepath.ToSlash(rel), cause)
+}
+
+func (e *listError) Unwrap() error { return e.err }
+
 // listEntry is one directory entry found by handleList.
 type listEntry struct {
 	abs  string
@@ -397,17 +420,19 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 		err = filepath.WalkDir(real, func(walked string, d os.DirEntry, walkErr error) error {
 			abs := p + strings.TrimPrefix(walked, real)
 			if walkErr != nil {
-				if walked == real {
-					return walkErr
-				}
-				return nil // unreadable subtree: skip it, keep the rest
+				// Skipping an unreadable folder would return a partial
+				// listing as if it were complete (#106): fail instead.
+				return &listError{path: abs, err: walkErr}
 			}
 			if walked == real {
 				return nil
 			}
 			info, infoErr := d.Info()
+			if errors.Is(infoErr, fs.ErrNotExist) {
+				return nil // removed while the listing ran
+			}
 			if infoErr != nil {
-				return nil
+				return &listError{path: abs, err: infoErr}
 			}
 			// A link to a directory is reported as a directory but not
 			// descended into, so link cycles cannot loop.
@@ -421,12 +446,19 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var dirEntries []os.DirEntry
 		dirEntries, err = os.ReadDir(real)
+		if err != nil {
+			err = &listError{path: p, err: err}
+		}
 		for _, e := range dirEntries {
-			info, infoErr := e.Info()
-			if infoErr != nil {
-				continue
-			}
 			abs := filepath.Join(p, e.Name())
+			info, infoErr := e.Info()
+			if errors.Is(infoErr, fs.ErrNotExist) {
+				continue // removed while the listing ran
+			}
+			if infoErr != nil {
+				err = &listError{path: abs, err: infoErr}
+				break
+			}
 			info, ok := followEntry(filepath.Join(real, e.Name()), info)
 			if !ok {
 				continue
@@ -434,12 +466,16 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 			entries = append(entries, listEntry{abs: abs, name: e.Name(), info: info})
 		}
 	}
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		http.Error(w, "not found", 404)
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		status := http.StatusInternalServerError
+		if errors.Is(err, fs.ErrPermission) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
