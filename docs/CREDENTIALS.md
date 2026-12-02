@@ -351,6 +351,32 @@ The token is whatever you start `cloudfs-agent` with:
 CREATE SECRET v (TYPE vfs, TOKEN 'choose-a-long-random-string');
 ```
 
+| Option    | Required | Meaning                                                                                               |
+| --------- | -------- | ----------------------------------------------------------------------------------------------------- |
+| `TOKEN`   | yes      | The agent's `--token`.                                                                                |
+| `CA_CERT` | no       | Path of a PEM file with the certificate(s) to trust for `vfs+tls://`, instead of the system CA store. |
+
+**An agent with its own certificate.** Started with `--tls`, the agent serves
+`vfs+tls://`. If its certificate is self-signed or issued by a private CA, point
+`CA_CERT` at the agent's certificate (self-signed) or at the CA's:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 365 -subj /CN=my-agent -addext subjectAltName=DNS:my-agent.example \
+  -keyout agent.key -out agent.pem
+./cloudfs-agent --token '...' --tls --cert agent.pem --key agent.key --port 8766 --root /data
+```
+
+```sql
+CREATE SECRET v (TYPE vfs, TOKEN '...', CA_CERT '/path/to/agent.pem',
+                 SCOPE 'vfs+tls://my-agent.example:8766');
+SELECT * FROM 'vfs+tls://my-agent.example:8766/data/file.csv';
+```
+
+The certificate's subject alternative name must match the host in the URL. The
+file is checked when the secret is created, and is used only for that secret's
+agents. Certificate verification cannot be turned off.
+
 ## Storing secrets
 
 - **Several accounts of one type.** Give each secret a `SCOPE` (a URL prefix);

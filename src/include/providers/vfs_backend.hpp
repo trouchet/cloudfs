@@ -27,7 +27,8 @@ namespace duckdb {
 //   PUT  /v1/upload/chunk?session=...   → 202 Accepted
 //   POST /v1/upload/finish?session=...  → 201 Created
 //
-// The agent token is passed as the "access token" via CREATE SECRET.
+// The agent token is passed as the "access token" via CREATE SECRET, together
+// with the secret's optional CA_CERT (see VFSCredential).
 //
 // Key advantages over SFTP:
 //   ✓ No SSH key management — one bearer token per agent
@@ -38,6 +39,29 @@ namespace duckdb {
 //   ✓ Rate limiting and access control in the agent
 //   ✓ Same agent binary works on EC2, DigitalOcean, Hetzner, bare metal
 // ─────────────────────────────────────────────────────────────────────────────
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VFSCredential
+// What a vfs secret gives the backend: the bearer token and, for an agent
+// whose TLS certificate the system store does not trust (self-signed, or from
+// a private CA), the path of a PEM file to verify it with.  ICloudBackend
+// passes credentials as one string, so the two travel joined by a newline,
+// which an HTTP header value cannot contain.
+// ─────────────────────────────────────────────────────────────────────────────
+struct VFSCredential {
+    std::string token;
+    std::string ca_cert;
+
+    std::string Join() const { return ca_cert.empty() ? token : token + "\n" + ca_cert; }
+    static VFSCredential Split(const std::string& joined) {
+        VFSCredential c;
+        const auto nl = joined.find('\n');
+        c.token = joined.substr(0, nl);
+        if (nl != std::string::npos)
+            c.ca_cert = joined.substr(nl + 1);
+        return c;
+    }
+};
 
 class VFSBackend : public ICloudBackend {
   public:
@@ -123,28 +147,31 @@ class VFSBackend : public ICloudBackend {
 
   private:
     CloudItem ParseItem(const std::string& json) const;
+    // Sends `req` with the credential's bearer token and CA file.
+    HttpResponse Send(HttpRequest req, const std::string& credential);
     CloudHttpClient& http_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VFSAuth — just a bearer token (set by the agent admin)
+// VFSAuth — a bearer token (set by the agent admin) and an optional CA file
 // ─────────────────────────────────────────────────────────────────────────────
 class VFSAuth : public ICloudAuthProvider {
   public:
-    explicit VFSAuth(std::string token) : token_(std::move(token)) {}
+    explicit VFSAuth(VFSCredential cred) : cred_(std::move(cred)) {}
 
+    // The "access token" is the joined VFSCredential.
     bool GetAccessToken(std::string& out, std::string& err) override {
-        if (token_.empty()) {
+        if (cred_.token.empty()) {
             err = "vfs: token is empty";
             return false;
         }
-        out = token_;
+        out = cred_.Join();
         return true;
     }
     std::string ProviderName() const override { return "vfs"; }
 
   private:
-    std::string token_;
+    VFSCredential cred_;
 };
 
 } // namespace duckdb

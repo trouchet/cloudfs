@@ -563,6 +563,86 @@ class UnreadableFolderTest(CloudfsTest):
         self.assertEqual(rows, [(1,)])
 
 
+def make_self_signed_cert(directory):
+    """A self-signed certificate for 127.0.0.1, or None when openssl is missing."""
+    if not shutil.which("openssl"):
+        return None
+    cert, key = os.path.join(directory, "agent.pem"), os.path.join(directory, "agent.key")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+         "-nodes", "-days", "1", "-subj", "/CN=cloudfs-test", "-addext", "subjectAltName=IP:127.0.0.1",
+         "-keyout", key, "-out", cert],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
+class TLSTest(unittest.TestCase):
+    """vfs+tls:// against an agent with a self-signed certificate (#148)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(dir=WORKDIR)
+        pair = make_self_signed_cert(cls.dir)
+        if pair is None:
+            raise unittest.SkipTest("openssl not found")
+        cls.cert, key = pair
+        cls.agents = []
+        for value in (1, 2):
+            root = tempfile.mkdtemp(dir=WORKDIR)
+            write_file(root, "data/v.csv", f"n\n{value}\n")
+            agent = Agent(AGENT_BIN, root, extra_args=("--tls", "--cert", cls.cert, "--key", key))
+            agent.base = agent.base.replace("vfs://", "vfs+tls://")
+            cls.agents.append(agent)
+
+    @classmethod
+    def tearDownClass(cls):
+        for agent in cls.agents:
+            agent.stop()
+
+    def setUp(self):
+        self.con = connect()
+
+    def tearDown(self):
+        self.con.close()
+
+    def read(self, agent, rel="data/v.csv"):
+        return self.con.execute(f"SELECT n FROM read_csv('{agent.base}/{rel}')").fetchall()
+
+    def assertTLSFailure(self, sql):
+        with self.assertRaises(duckdb.Error) as ctx:
+            self.con.execute(sql).fetchall()
+        message = str(ctx.exception)
+        self.assertIn("certificate", message.lower())
+        self.assertIn("CA_CERT", message)  # says how to fix it
+        self.assertNotIn("No files found", message)
+
+    def test_ca_cert_trusts_the_agent(self):
+        a, _ = self.agents
+        self.con.execute(f"CREATE SECRET s (TYPE vfs, TOKEN '{TOKEN}', CA_CERT '{self.cert}')")
+        self.assertEqual(self.read(a), [(1,)])
+        self.assertEqual(self.read(a, "data/*.csv"), [(1,)])
+
+    def test_without_ca_cert_the_error_is_about_the_certificate(self):
+        a, _ = self.agents
+        self.con.execute(f"CREATE SECRET s (TYPE vfs, TOKEN '{TOKEN}')")
+        self.assertTLSFailure(f"SELECT * FROM read_csv('{a.base}/data/v.csv')")
+        self.assertTLSFailure(f"SELECT * FROM read_csv('{a.base}/data/*.csv')")
+
+    def test_ca_cert_applies_only_to_its_secret(self):
+        a, b = self.agents
+        self.con.execute(f"CREATE SECRET sa (TYPE vfs, TOKEN '{TOKEN}', CA_CERT '{self.cert}', SCOPE '{a.base}')")
+        self.con.execute(f"CREATE SECRET sb (TYPE vfs, TOKEN '{TOKEN}', SCOPE '{b.base}')")
+        self.assertEqual(self.read(a), [(1,)])
+        self.assertTLSFailure(f"SELECT * FROM read_csv('{b.base}/data/v.csv')")
+
+    def test_missing_ca_cert_file_is_rejected_when_the_secret_is_created(self):
+        missing = os.path.join(self.dir, "missing.pem")
+        with self.assertRaises(duckdb.Error) as ctx:
+            self.con.execute(f"CREATE SECRET s (TYPE vfs, TOKEN '{TOKEN}', CA_CERT '{missing}')")
+        self.assertIn(missing, str(ctx.exception))
+
+
 class SecretLifecycleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

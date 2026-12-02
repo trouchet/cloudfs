@@ -17,6 +17,33 @@ static std::string AgentError(const std::string& what, const HttpResponse& resp)
     return msg;
 }
 
+// ─── Requests ─────────────────────────────────────────────────────────────────
+HttpResponse VFSBackend::Send(HttpRequest req, const std::string& credential) {
+    const auto cred = VFSCredential::Split(credential);
+    req.SetBearerAuth(cred.token);
+    req.ca_info = cred.ca_cert;
+    auto resp = http_.Execute(req);
+    if (resp.status == 0 && resp.error.find("certificate") != std::string::npos)
+        resp.error +=
+            cred.ca_cert.empty()
+                ? "; if the agent's certificate is self-signed or from a private CA, "
+                  "give the vfs secret CA_CERT '<path to its PEM>'"
+                : "; the agent's certificate is not signed by CA_CERT '" + cred.ca_cert + "'";
+    return resp;
+}
+
+static HttpRequest Request(const std::string& method, const std::string& url,
+                           const std::string& json_body = "") {
+    HttpRequest r;
+    r.method = method;
+    r.url = url;
+    if (!json_body.empty()) {
+        r.body = json_body;
+        r.headers["Content-Type"] = "application/json";
+    }
+    return r;
+}
+
 // ─── URL parsing ──────────────────────────────────────────────────────────────
 bool VFSBackend::ParseUrl(const std::string& url, std::string& out_root, std::string& out_path,
                           std::string& err) const {
@@ -52,7 +79,7 @@ CloudItem VFSBackend::ParseItem(const std::string& json) const {
 bool VFSBackend::Stat(const std::string& root, const std::string& path, const std::string& token,
                       CloudItem& out, std::string& err) {
     std::string url = root + "/v1/stat?" + UrlUtil::BuildQuery({{"path", path}});
-    auto resp = http_.Get(url, token);
+    auto resp = Send(Request("GET", url), token);
     if (resp.status == 404) {
         err = CloudError::NotFound(path);
         return false;
@@ -70,7 +97,8 @@ int64_t VFSBackend::ReadRange(const CloudItem& item, const std::string& root,
                               const std::string& token, int64_t off, int64_t len, char* buf,
                               std::string& err) {
     std::string url = root + "/v1/read?" + UrlUtil::BuildQuery({{"path", item.path}});
-    return http_.ReadRange(url, token, off, len, buf, err);
+    const auto cred = VFSCredential::Split(token);
+    return http_.ReadRange(url, cred.token, off, len, buf, err, CloudRetryPolicy(), cred.ca_cert);
 }
 
 // ─── ListFolder ───────────────────────────────────────────────────────────────
@@ -83,7 +111,7 @@ bool VFSBackend::ListFolder(const std::string& root, const std::string& folder_i
         params.push_back({"cursor", cursor});
     std::string url = root + "/v1/list?" + UrlUtil::BuildQuery(params);
 
-    auto resp = http_.Get(url, token);
+    auto resp = Send(Request("GET", url), token);
     if (!resp.ok()) {
         err = AgentError("list", resp);
         return false;
@@ -102,7 +130,7 @@ bool VFSBackend::CreateUploadSession(const std::string& root, const std::string&
                                      std::string& err) {
     std::string path = parent_id + "/" + name;
     std::string body = JsonUtil::MakeObject({{"path", path}, {"size", std::to_string(total_size)}});
-    auto resp = http_.Post(root + "/v1/upload/start", token, body);
+    auto resp = Send(Request("POST", root + "/v1/upload/start", body), token);
     if (!resp.ok()) {
         err = AgentError("upload start", resp);
         return false;
@@ -124,7 +152,11 @@ bool VFSBackend::UploadChunk(const CloudUploadSession& s, const char* data, int6
         endpoint = s.upload_url + "/v1/upload/chunk?" +
                    UrlUtil::BuildQuery({{"session", s.item_id}, {"offset", std::to_string(off)}});
     }
-    auto resp = http_.Put(endpoint, data, size, {{"Authorization", "Bearer " + token}});
+    HttpRequest req = Request("PUT", endpoint);
+    req.body_data = data;
+    req.body_size = size;
+    req.headers["Content-Length"] = std::to_string(size);
+    auto resp = Send(req, token);
     if (resp.status == 202 || resp.status == 201 || resp.status == 200)
         return true;
     err = AgentError("upload chunk", resp);
@@ -135,7 +167,7 @@ bool VFSBackend::UploadChunk(const CloudUploadSession& s, const char* data, int6
 bool VFSBackend::DeleteItem(const std::string& root, const std::string& id,
                             const std::string& token, std::string& err) {
     std::string url = root + "/v1/delete?" + UrlUtil::BuildQuery({{"path", id}});
-    auto resp = http_.Delete(url, token);
+    auto resp = Send(Request("DELETE", url), token);
     if (resp.status == 204 || resp.status == 200)
         return true;
     err = AgentError("delete", resp);
@@ -147,7 +179,7 @@ bool VFSBackend::CreateFolder(const std::string& root, const std::string& parent
                               std::string& err) {
     std::string path = parent_id + "/" + name;
     std::string body = JsonUtil::MakeObject({{"path", path}});
-    auto resp = http_.Post(root + "/v1/mkdir", token, body);
+    auto resp = Send(Request("POST", root + "/v1/mkdir", body), token);
     if (!resp.ok()) {
         err = AgentError("mkdir", resp);
         return false;
@@ -164,7 +196,7 @@ bool VFSBackend::MoveItem(const std::string& root, const CloudItem& src_item,
                           const std::string& token, std::string& err) {
     std::string dst_path = dst_parent.id + "/" + dst_name;
     std::string body = JsonUtil::MakeObject({{"from", src_item.id}, {"to", dst_path}});
-    auto resp = http_.Post(root + "/v1/move", token, body);
+    auto resp = Send(Request("POST", root + "/v1/move", body), token);
     if (!resp.ok()) {
         err = "move failed (" + std::to_string(resp.status) + ")";
         return false;
@@ -185,7 +217,7 @@ bool VFSBackend::ListFolderRecursive(const std::string& root, const std::string&
                                                                    {"recursive", "true"}};
         if (!cursor.empty())
             params.push_back({"cursor", cursor});
-        auto resp = http_.Get(root + "/v1/list?" + UrlUtil::BuildQuery(params), token);
+        auto resp = Send(Request("GET", root + "/v1/list?" + UrlUtil::BuildQuery(params)), token);
         if (!resp.ok()) {
             err = AgentError("list recursive", resp);
             return false;
@@ -211,7 +243,7 @@ bool VFSBackend::AbortUpload(const CloudUploadSession& session, const std::strin
     // upload_url = agent root, item_id = session_id
     std::string url = session.upload_url + "/v1/upload/abort?" +
                       UrlUtil::BuildQuery({{"session", session.item_id}});
-    auto resp = http_.Delete(url, token);
+    auto resp = Send(Request("DELETE", url), token);
     if (resp.status != 204 && resp.status != 200 && resp.status != 404) {
         err = "abort upload failed (" + std::to_string(resp.status) + ")";
         return false;
@@ -221,7 +253,7 @@ bool VFSBackend::AbortUpload(const CloudUploadSession& session, const std::strin
 
 bool VFSBackend::Ping(const std::string& root, const std::string& token, std::string& out_version,
                       std::string& err) {
-    auto resp = http_.Get(root + "/v1/ping", token);
+    auto resp = Send(Request("GET", root + "/v1/ping"), token);
     if (!resp.ok()) {
         err = "agent unreachable at " + root;
         return false;

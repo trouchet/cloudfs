@@ -134,6 +134,8 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
         auto* hdrs = BuildHeaders(req.headers);
         if (hdrs)
             curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+        if (!req.ca_info.empty())
+            curl_easy_setopt(c, CURLOPT_CAINFO, req.ca_info.c_str());
 
         CURLcode rc = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp.status);
@@ -163,7 +165,8 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
 // ─── ReadRange ────────────────────────────────────────────────────────────────
 int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& access_token,
                                    int64_t offset, int64_t length, char* out_buffer,
-                                   std::string& err, const CloudRetryPolicy& policy) {
+                                   std::string& err, const CloudRetryPolicy& policy,
+                                   const std::string& ca_info) {
     for (int attempt = 0; attempt <= policy.max_retries; ++attempt) {
         int64_t written = 0;
         BufCtx ctx{out_buffer, length, &written};
@@ -175,6 +178,8 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         // Security: verify both peer certificate AND hostname
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+        if (!ca_info.empty())
+            curl_easy_setopt(c, CURLOPT_CAINFO, ca_info.c_str());
 
         // Timeout strategy: separate connection and total timeouts
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 30000L);
