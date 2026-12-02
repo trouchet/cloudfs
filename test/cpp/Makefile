@@ -7,32 +7,44 @@ OUT := $(ROOT)/build/unit
 BUILD := $(ROOT)/build/release
 
 .PHONY: test upload oauth clean
-test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_glob
+test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
 	$(OUT)/test_retry
+	$(OUT)/test_metrics
 	$(OUT)/test_glob
 
 # cloud_http.cpp parses JSON with the yyjson copy vendored by DuckDB, which
 # includes a few header-only DuckDB helpers.
 YYJSON := $(ROOT)/duckdb/third_party/yyjson
 
-$(OUT)/test_http_util: test_http_util.cpp $(ROOT)/src/core/cloud_http.cpp $(ROOT)/src/include/core/cloud_http.hpp
+# cloud_http.cpp and the metrics collector it reports to.
+HTTP_SRC := $(ROOT)/src/core/cloud_http.cpp $(ROOT)/src/core/cloud_metrics.cpp
+HTTP_DEPS := $(HTTP_SRC) $(ROOT)/src/include/core/cloud_http.hpp \
+	$(ROOT)/src/include/core/cloud_metrics.hpp
+
+$(OUT)/test_http_util: test_http_util.cpp $(HTTP_DEPS)
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
 		-I$(ROOT)/duckdb/src/include $< \
-		$(ROOT)/src/core/cloud_http.cpp $(YYJSON)/yyjson.cpp -lcurl -o $@
+		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -o $@
 
 $(OUT)/test_loopback: test_loopback.cpp $(ROOT)/src/core/cloud_loopback.cpp $(ROOT)/src/include/core/cloud_loopback.hpp
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< \
 		$(ROOT)/src/core/cloud_loopback.cpp -pthread -o $@
 
-$(OUT)/test_retry: test_retry.cpp $(ROOT)/src/core/cloud_http.cpp $(ROOT)/src/include/core/cloud_http.hpp
+$(OUT)/test_retry: test_retry.cpp scripted_server.hpp $(HTTP_DEPS)
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
 		-I$(ROOT)/duckdb/src/include $< \
-		$(ROOT)/src/core/cloud_http.cpp $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
+		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
+
+$(OUT)/test_metrics: test_metrics.cpp scripted_server.hpp $(HTTP_DEPS)
+	@mkdir -p $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
+		-I$(ROOT)/duckdb/src/include $< \
+		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
 
 $(OUT)/test_glob: test_glob.cpp $(ROOT)/src/core/cloud_glob.cpp $(ROOT)/src/include/core/cloud_glob.hpp
 	@mkdir -p $(OUT)

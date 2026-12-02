@@ -2,6 +2,7 @@
 #include "cloudfs_extension.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -200,6 +201,20 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
     secrets.Register(loader, "vfs", "token", {"token", "ca_cert"}, MakeVFSAuth);
 }
 
+// SET cloudfs_http_timeout.  The HTTP client is shared by every session of the
+// database and reads the database-wide value, so a session-only value would
+// show in current_setting() and do nothing: it is refused.  A plain RESET
+// only resets the session's copy, so the database's is written here too.
+static void SetHttpTimeout(ClientContext& context, SetScope scope, Value& parameter) {
+    if (scope == SetScope::SESSION || scope == SetScope::LOCAL)
+        throw InvalidInputException("%s applies to the whole database: use SET or SET GLOBAL",
+                                    CloudFileSystem::kHttpTimeoutSetting);
+    if (parameter.IsNull() || parameter.GetValue<int64_t>() < 1)
+        throw InvalidInputException("%s must be at least 1 (seconds)",
+                                    CloudFileSystem::kHttpTimeoutSetting);
+    DBConfig::GetConfig(context).SetOption(CloudFileSystem::kHttpTimeoutSetting, parameter);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // LoadInternal
 // Wires together the CloudFileSystem, its backends, the secret providers and
@@ -225,6 +240,13 @@ static void LoadInternal(ExtensionLoader& loader) {
     cfs->RegisterBackend(make_uniq<DropboxBackend>(cfs->GetHttpClient()));
     cfs->RegisterBackend(make_uniq<SFTPBackend>());
     cfs->RegisterBackend(make_uniq<VFSBackend>(cfs->GetHttpClient()));
+
+    DBConfig::GetConfig(db).AddExtensionOption(
+        CloudFileSystem::kHttpTimeoutSetting,
+        "Seconds an HTTP request (vfs://, spfs://, odfs://, gdfs://, dbxfs://) may go without "
+        "receiving data, connecting included, before it fails with a timeout",
+        LogicalType::BIGINT, Value::BIGINT(CloudHttpClient::kDefaultStallTimeoutS), SetHttpTimeout,
+        SetScope::GLOBAL);
 
     // ── 3. Register secret types for each provider ────────────────────────────
     RegisterSecretProviders(loader, cfs->GetSecrets());
