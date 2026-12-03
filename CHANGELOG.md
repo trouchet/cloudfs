@@ -7,6 +7,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: the L1 access paths. `raw-http` reads a file straight from the
+  agent over HTTP (`benchmarks/transport.py`, no DuckDB, no CloudFS) and runs
+  `full-transfer`; `download-then-local` downloads each file through L1 and runs
+  the same SQL on the local copy, recording `download_ms`, `sql_ms` and
+  `total_ms` per sample. Both record their own HTTP counts, are checked against
+  the manifest and the other paths like L0 and L2, and never write the token
+  (#77).
 - Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
   which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the
