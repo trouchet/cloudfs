@@ -280,8 +280,9 @@ CloudFS can count the HTTP requests it makes (`vfs://`, `spfs://`, `odfs://`,
 `gdfs://`, `dbxfs://`; not `sftp://`): requests, attempts, statuses, transport
 errors, retries and their waits, bytes, range reads, new connections and
 durations. It also counts the file system operations DuckDB asks for, for every
-scheme (`sftp://` included). Counting is off by default and applies to the whole
-database.
+scheme (`sftp://` included), and the lookups of its
+[metadata cache](#what-is-cached). Counting is off by default and applies to the
+whole database.
 
 ```sql
 SET cloudfs_metrics = true;          -- start counting (default false)
@@ -321,6 +322,16 @@ SET cloudfs_metrics = false;         -- stop counting; the values stay readable
   (on close), `upload_abort` each one given up (a failed write, a failed finish,
   or the file removed while being written), so a finish that fails is counted
   under both.
+- The metadata cache, always present: `cache_<cache>_hits_total`,
+  `_misses_total`, `_expirations_total` and `_evictions_total` for each
+  `<cache>` of `metadata` (path → item), `download_url` and `root` (see
+  [What Is Cached](#what-is-cached)); and `cache_invalidate_item_total`,
+  `cache_invalidate_prefix_total` (writes, deletes and moves),
+  `cache_clear_scheme_total` and `cache_clear_all_total`
+  (`cloudfs_clear_cache()`). A lookup that finds an expired entry counts as an
+  expiration and a miss, never a hit; an entry dropped to make room is an
+  eviction. The cache holds metadata only, never file contents, so a cache hit
+  never means that data was read without a request.
 - These appear only when non-zero (absent means 0): `http_status_<code>_total`,
   `http_transport_errors_curl_<CURLcode>_total`, and per endpoint of the VFS
   agent (`stat`, `read`, `list`, `upload_start`, `upload_chunk`,
@@ -328,6 +339,23 @@ SET cloudfs_metrics = false;         -- stop counting; the values stay readable
   for every other URL) `endpoint_<name>_requests_total`, `_attempts_total`,
   `_duration_us_sum`, `_duration_count` and the duration histogram
   `_duration_us_lt_<upper bound in µs>` (`_lt_inf` for the last bucket).
+
+For a cold run, clear the cache, then zero the counters, then run the query; for
+a warm run, run it again without clearing:
+
+```sql
+SELECT cloudfs_clear_cache();    -- cold: no cached metadata...
+SELECT cloudfs_metrics_reset();  -- ...and every counter at 0 (in this order)
+SELECT count(*) FROM 'vfs://host:8765/data/*.parquet';
+SELECT cloudfs_metrics_snapshot();
+SELECT cloudfs_metrics_reset();  -- warm: keep the cache
+SELECT count(*) FROM 'vfs://host:8765/data/*.parquet';
+SELECT cloudfs_metrics_snapshot();
+```
+
+This clears only CloudFS's own metadata cache. It does not clear the operating
+system's page cache, DuckDB's buffers or any cache on the server or agent side,
+so a "cold" run can still be served from those.
 
 No URL, path, query string, header or token is ever recorded. Counters are exact
 under concurrency; a snapshot taken while requests are running is not a single

@@ -46,7 +46,8 @@ class CloudFileSystem : public FileSystem {
     // data (CloudHttpClient::SetStallTimeout).  Registered by the extension.
     static constexpr const char* kHttpTimeoutSetting = "cloudfs_http_timeout";
     // The database setting that turns the metrics on: the HTTP requests
-    // (CloudHttpClient::SetMetricsSwitch) and this file system's operations.
+    // (CloudHttpClient::SetMetricsSwitch), this file system's operations and
+    // its cache's lookups.
     // Registered by the extension.
     static constexpr const char* kMetricsSetting = "cloudfs_metrics";
 

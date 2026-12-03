@@ -22,6 +22,11 @@ All notable changes to CloudFS are recorded here. The format follows
   `fs_read_total`, `fs_glob_total`, ...), the bytes handed to DuckDB
   (`fs_read_bytes`) and the upload chunks sent (`fs_upload_chunks_total`) (#69).
   See [Metrics](README.md#metrics-experimental).
+- The metrics snapshot also counts the metadata cache: hits, misses, expirations
+  and evictions of the item, download URL and root caches
+  (`cache_metadata_hits_total`, ...) and its invalidations, with a documented
+  cold/warm procedure (`cloudfs_clear_cache()` then `cloudfs_metrics_reset()`).
+  The cache holds metadata only, never file contents (#70).
 - `cloudfs-agent` flags `--bind` (listen address), `--allow-root-export` and
   `--allow-plaintext` (#98; see Changed).
 - Benchmark comparison paths L0 (`local`) and L2 (`cloudfs-vfs`) and the

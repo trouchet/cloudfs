@@ -1,7 +1,9 @@
 #pragma once
 #include "cloud_item.hpp"
+#include "cloud_metrics.hpp"
 
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -19,6 +21,9 @@ namespace duckdb {
 // account, and a secret replaced with other credentials starts afresh.
 // Entries of a secret that no longer exists are never looked up again and age
 // out with their TTL.
+//
+// Metadata only: item metadata, download URLs and root IDs.  No file content
+// is ever cached here.
 // ─────────────────────────────────────────────────────────────────────────────
 class CloudCache {
   public:
@@ -27,6 +32,17 @@ class CloudCache {
     static constexpr int kDownloadUrlTtl = 3000; // 50 min: pre-auth URL
     static constexpr int kRootTtl = 86400;       // 24 h:  root → internal ID
     static constexpr size_t kMaxItems = 512;
+
+    using Clock = std::chrono::system_clock;
+
+    // Where hits, misses, expirations, evictions and invalidations are counted
+    // (#70): `source` is called once per cache call, outside the cache's lock,
+    // and returns nullptr when they are not to be counted.  Unset, nothing is.
+    // Set before the cache is shared between threads.
+    void SetMetrics(std::function<HttpMetrics*()> source) { metrics_ = std::move(source); }
+    // The clock the TTLs run on; tests inject one.  Unset, the system clock.
+    // Set before the cache is shared between threads.
+    void SetClock(std::function<Clock::time_point()> now) { now_ = std::move(now); }
 
     // ── Item (path → CloudItem) ───────────────────────────────────────────────
     bool GetItem(const std::string& scheme, const std::string& identity,
@@ -66,8 +82,9 @@ class CloudCache {
   private:
     template <typename V> struct Entry {
         V value;
-        std::chrono::system_clock::time_point expires_at;
+        Clock::time_point expires_at;
     };
+    template <typename V> using Map = std::unordered_map<std::string, Entry<V>>;
 
     // "scheme:<length of identity>:<identity><sub>".  The length prefix lets
     // InvalidateItem/InvalidatePrefix find `sub` whatever the identity holds.
@@ -76,14 +93,30 @@ class CloudCache {
         return scheme + ":" + std::to_string(identity.size()) + ":" + identity + sub;
     }
 
-    template <typename Map> void EvictExpired(Map& map);
+    HttpMetrics* Metrics() const { return metrics_ ? metrics_() : nullptr; }
+    Clock::time_point Now() const { return now_ ? now_() : Clock::now(); }
 
-    template <typename Map> void EvictOldest(Map& map, size_t target_size);
+    // The value under `key` if there and fresh; an expired entry is dropped.
+    // Counts the hit, or the miss (and the expiration), as `kind`.
+    template <typename V> bool Lookup(Map<V>& map, CacheKind kind, const std::string& key, V& out);
+    // Store `value` under `key` for `ttl` seconds, first cutting the map to
+    // `target` entries when it holds `limit` or more (limit 0: no limit).
+    template <typename V>
+    void Store(Map<V>& map, CacheKind kind, const std::string& key, V value, int ttl, size_t limit,
+               size_t target);
+    // An invalidation: `drop` runs under the lock.
+    template <typename F> void Invalidate(CacheInvalidation what, F drop);
 
-    std::unordered_map<std::string, Entry<CloudItem>> items_;
-    std::unordered_map<std::string, Entry<std::string>> urls_;
-    std::unordered_map<std::string, Entry<std::string>> roots_;
+    // Each returns how many entries it removed.
+    template <typename M> size_t EvictExpired(M& map);
+    template <typename M> size_t EvictOldest(M& map, size_t target_size);
+
+    Map<CloudItem> items_;
+    Map<std::string> urls_;
+    Map<std::string> roots_;
     mutable std::mutex mu_;
+    std::function<HttpMetrics*()> metrics_;
+    std::function<Clock::time_point()> now_;
 };
 
 } // namespace duckdb

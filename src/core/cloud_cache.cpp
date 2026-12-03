@@ -38,103 +38,127 @@ void EraseSubs(Map& map, const std::string& scheme_pfx, Pred match) {
 }
 } // namespace
 
-using Clock = std::chrono::system_clock;
+// ── Shared paths ──────────────────────────────────────────────────────────────
+template <typename V>
+bool CloudCache::Lookup(Map<V>& map, CacheKind kind, const std::string& key, V& out) {
+    HttpMetrics* m = Metrics();
+    bool hit = false, expired = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map.find(key);
+        if (it != map.end()) {
+            if (Now() > it->second.expires_at) {
+                map.erase(it);
+                expired = true;
+            } else {
+                out = it->second.value;
+                hit = true;
+            }
+        }
+    }
+    if (m) {
+        if (expired)
+            m->RecordCache(kind, CacheEvent::kExpiration);
+        m->RecordCache(kind, hit ? CacheEvent::kHit : CacheEvent::kMiss);
+    }
+    return hit;
+}
+
+template <typename V>
+void CloudCache::Store(Map<V>& map, CacheKind kind, const std::string& key, V value, int ttl,
+                       size_t limit, size_t target) {
+    HttpMetrics* m = Metrics();
+    size_t expired = 0, evicted = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (limit && map.size() >= limit) {
+            expired = EvictExpired(map);
+            evicted = EvictOldest(map, target);
+        }
+        map[key] = {std::move(value), Now() + std::chrono::seconds(ttl)};
+    }
+    if (m) {
+        m->RecordCache(kind, CacheEvent::kExpiration, (int64_t)expired);
+        m->RecordCache(kind, CacheEvent::kEviction, (int64_t)evicted);
+    }
+}
+
+template <typename F> void CloudCache::Invalidate(CacheInvalidation what, F drop) {
+    HttpMetrics* m = Metrics();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        drop();
+    }
+    if (m)
+        m->RecordCacheInvalidation(what);
+}
 
 // ── Item cache ────────────────────────────────────────────────────────────────
 bool CloudCache::GetItem(const std::string& scheme, const std::string& identity,
                          const std::string& path, CloudItem& out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto k = MakeKey(scheme, identity, path);
-    auto it = items_.find(k);
-    if (it == items_.end())
-        return false;
-    if (Clock::now() > it->second.expires_at) {
-        items_.erase(it);
-        return false;
-    }
-    out = it->second.value;
-    return true;
+    return Lookup(items_, CacheKind::kMetadata, MakeKey(scheme, identity, path), out);
 }
 
 void CloudCache::PutItem(const std::string& scheme, const std::string& identity,
                          const std::string& path, const CloudItem& item) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (items_.size() >= kMaxItems)
-        EvictOldest(items_, kMaxItems * 3 / 4);
-    items_[MakeKey(scheme, identity, path)] = {item, Clock::now() + std::chrono::seconds(kItemTtl)};
+    Store(items_, CacheKind::kMetadata, MakeKey(scheme, identity, path), item, kItemTtl, kMaxItems,
+          kMaxItems * 3 / 4);
 }
 
 void CloudCache::InvalidateItem(const std::string& scheme, const std::string& path) {
-    std::lock_guard<std::mutex> lk(mu_);
-    EraseSubs(items_, scheme + ":", [&](const char* sub) { return path == sub; });
+    Invalidate(CacheInvalidation::kItem, [&]() {
+        EraseSubs(items_, scheme + ":", [&](const char* sub) { return path == sub; });
+    });
 }
 
 void CloudCache::InvalidatePrefix(const std::string& scheme, const std::string& prefix) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto under = [&](const char* sub) {
-        return std::strncmp(sub, prefix.c_str(), prefix.size()) == 0;
-    };
-    EraseSubs(items_, scheme + ":", under);
+    Invalidate(CacheInvalidation::kPrefix, [&]() {
+        EraseSubs(items_, scheme + ":", [&](const char* sub) {
+            return std::strncmp(sub, prefix.c_str(), prefix.size()) == 0;
+        });
+    });
 }
 
 // ── Download URL cache ────────────────────────────────────────────────────────
 bool CloudCache::GetDownloadUrl(const std::string& scheme, const std::string& identity,
                                 const std::string& item_id, std::string& out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = urls_.find(MakeKey(scheme, identity, item_id));
-    if (it == urls_.end())
-        return false;
-    if (Clock::now() > it->second.expires_at) {
-        urls_.erase(it);
-        return false;
-    }
-    out = it->second.value;
-    return true;
+    return Lookup(urls_, CacheKind::kDownloadUrl, MakeKey(scheme, identity, item_id), out);
 }
 
 void CloudCache::PutDownloadUrl(const std::string& scheme, const std::string& identity,
                                 const std::string& item_id, const std::string& url, int ttl) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (urls_.size() >= kMaxItems * 2)
-        EvictOldest(urls_, kMaxItems);
-    urls_[MakeKey(scheme, identity, item_id)] = {url, Clock::now() + std::chrono::seconds(ttl)};
+    Store(urls_, CacheKind::kDownloadUrl, MakeKey(scheme, identity, item_id), url, ttl,
+          kMaxItems * 2, kMaxItems);
 }
 
 // ── Root ID cache ─────────────────────────────────────────────────────────────
 bool CloudCache::GetRootId(const std::string& scheme, const std::string& identity,
                            const std::string& key, std::string& out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = roots_.find(MakeKey(scheme, identity, key));
-    if (it == roots_.end())
-        return false;
-    if (Clock::now() > it->second.expires_at) {
-        roots_.erase(it);
-        return false;
-    }
-    out = it->second.value;
-    return true;
+    return Lookup(roots_, CacheKind::kRoot, MakeKey(scheme, identity, key), out);
 }
 
 void CloudCache::PutRootId(const std::string& scheme, const std::string& identity,
                            const std::string& key, const std::string& id) {
-    std::lock_guard<std::mutex> lk(mu_);
-    roots_[MakeKey(scheme, identity, key)] = {id, Clock::now() + std::chrono::seconds(kRootTtl)};
+    // Few roots: no limit.
+    Store(roots_, CacheKind::kRoot, MakeKey(scheme, identity, key), id, kRootTtl, 0, 0);
 }
 
 // ── Bulk ops ──────────────────────────────────────────────────────────────────
 void CloudCache::ClearScheme(const std::string& scheme) {
-    std::lock_guard<std::mutex> lk(mu_);
-    std::string pfx = scheme + ":";
-    StripPrefix(items_, pfx);
-    StripPrefix(urls_, pfx);
-    StripPrefix(roots_, pfx);
+    Invalidate(CacheInvalidation::kScheme, [&]() {
+        std::string pfx = scheme + ":";
+        StripPrefix(items_, pfx);
+        StripPrefix(urls_, pfx);
+        StripPrefix(roots_, pfx);
+    });
 }
 
 void CloudCache::ClearAll() {
-    std::lock_guard<std::mutex> lk(mu_);
-    items_.clear();
-    urls_.clear();
-    roots_.clear();
+    Invalidate(CacheInvalidation::kAll, [&]() {
+        items_.clear();
+        urls_.clear();
+        roots_.clear();
+    });
 }
 
 CloudCache::Stats CloudCache::GetStats() const {
@@ -143,26 +167,31 @@ CloudCache::Stats CloudCache::GetStats() const {
 }
 
 // ── Eviction helpers ──────────────────────────────────────────────────────────
-template <typename Map> void CloudCache::EvictExpired(Map& map) {
-    auto now = Clock::now();
+template <typename M> size_t CloudCache::EvictExpired(M& map) {
+    const auto now = Now();
+    size_t removed = 0;
     for (auto it = map.begin(); it != map.end();)
-        if (now > it->second.expires_at)
+        if (now > it->second.expires_at) {
             it = map.erase(it);
-        else
+            ++removed;
+        } else
             ++it;
+    return removed;
 }
 
-template <typename Map> void CloudCache::EvictOldest(Map& map, size_t target) {
-    EvictExpired(map);
+template <typename M> size_t CloudCache::EvictOldest(M& map, size_t target) {
     // Note: O(n) eviction is acceptable for small caches (kMaxItems=512).
     // For larger caches, consider a priority queue or LRU list.
+    size_t removed = 0;
     while (map.size() > target) {
         auto oldest = map.begin();
         for (auto it = map.begin(); it != map.end(); ++it)
             if (it->second.expires_at < oldest->second.expires_at)
                 oldest = it;
         map.erase(oldest);
+        ++removed;
     }
+    return removed;
 }
 
 } // namespace duckdb

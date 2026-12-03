@@ -109,6 +109,30 @@ SELECT cloudfs_metrics_snapshot() = s FROM before;
 ----
 true
 
+# The cache (#70): cloudfs_clear_cache() is counted, and clearing it then
+# zeroing the counters is the cold start of a benchmark.
+statement ok
+SET cloudfs_metrics = true;
+
+query I
+SELECT cloudfs_clear_cache();
+----
+OK: all caches cleared
+
+query I
+SELECT regexp_matches(s, '"cache_clear_all_total":1[,}]') FROM (SELECT cloudfs_metrics_snapshot() AS s);
+----
+true
+
+statement ok
+SELECT cloudfs_metrics_reset();
+
+query II
+SELECT regexp_matches(s, '"cache_clear_all_total":0[,}]'), s LIKE '%"cache_metadata_misses_total":0,%'
+FROM (SELECT cloudfs_metrics_snapshot() AS s);
+----
+true	true
+
 # RESET goes back to the default, off.
 statement ok
 SET cloudfs_metrics = true;

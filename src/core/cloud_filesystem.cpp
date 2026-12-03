@@ -109,6 +109,15 @@ CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {
         return DBConfig::GetConfig(*instance).TryGetCurrentSetting(kMetricsSetting, v) &&
                !v.IsNull() && v.GetValue<bool>();
     });
+    // The cache's lookups count under the same switch (#70).  The cache is
+    // only used through this file system, while both members are alive.
+    cache_.SetMetrics([this]() -> HttpMetrics* {
+        try {
+            return http_.MetricsOn() ? &http_.Metrics() : nullptr;
+        } catch (...) {
+            return nullptr; // reading the setting failed: count nothing
+        }
+    });
 }
 CloudFileSystem::~CloudFileSystem() = default;
 
