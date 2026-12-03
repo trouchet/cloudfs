@@ -205,6 +205,10 @@ def sample_metrics(duration_ns, result, snapshot):
     of the SQL result: with HTTP metrics (L2) the bytes are the snapshot's
     ``response_bytes_received``; without (L0) they are the size of the files
     the sample read (``result.source_bytes``).
+
+    With HTTP metrics, ``open_latency_ms`` is the mean time CloudFS took to open
+    a file in the sample (the snapshot's ``fs_open`` counters, W3, RFC §5); on
+    L0 the time to first row stands for it.
     """
     seconds = duration_ns / 1e9
     metrics = {"duration_ms": duration_ns / 1e6, "rows": result.rows}
@@ -226,4 +230,8 @@ def sample_metrics(duration_ns, result, snapshot):
             metrics["mib_per_second"] = transferred / MiB / seconds
     if seconds > 0:
         metrics["rows_per_second"] = result.rows / seconds
+    if snapshot is not None:
+        opens = snapshot["metrics"].get("fs_open_total", 0)
+        if opens:
+            metrics["open_latency_ms"] = snapshot["metrics"].get("fs_open_duration_us_total", 0) / opens / 1000
     return metrics

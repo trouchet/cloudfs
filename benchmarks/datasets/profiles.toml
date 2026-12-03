@@ -15,29 +15,44 @@ seed = 1
 # small_tree puts `files` files in `dir` and in each folder of a tree of
 # `depth` levels and `fanout` folders per level, so small/nested below holds
 # files x (1 + fanout + ... + fanout^depth) files.
+#
+# The csv/json row counts give files of about 1, 16 and 256 MiB (the W3 sizes,
+# BENCH-007B): a CSV row is about 51 bytes and an NDJSON row about 102, a little
+# more as the ids get longer. The manifest records the exact size.
 
-# Smoke: 100 small files, a 16 MiB binary, a ~32 MiB Parquet. Runs in CI.
+# Smoke: 100 small files, CSV, NDJSON and binary files of 1 and 16 MiB, a
+# ~32 MiB Parquet. Runs in CI.
 [profiles.smoke]
 id = "smoke"
 small_tree = [
   { dir = "small/flat", files = 80, min_size = 0, max_size = 4096 },
   { dir = "small/nested", files = 4, depth = 1, fanout = 4, min_size = 1, max_size = 1024 },
 ]
-csv = [{ path = "csv/rows-10k.csv", rows = 10_000 }]
-json = [{ path = "json/rows-5k.ndjson", rows = 5_000, layout = "ndjson" }]
-binary = [{ path = "binary/16MiB.bin", size = 16_777_216 }]
+csv = [
+  { path = "csv/seq-1MiB.csv", rows = 20_980 },
+  { path = "csv/seq-16MiB.csv", rows = 327_830 },
+]
+json = [
+  { path = "json/seq-1MiB.ndjson", rows = 10_430, layout = "ndjson" },
+  { path = "json/seq-16MiB.ndjson", rows = 164_620, layout = "ndjson" },
+]
+binary = [
+  { path = "binary/1MiB.bin", size = 1_048_576 },
+  { path = "binary/16MiB.bin", size = 16_777_216 },
+]
 parquet = [{ path = "parquet/wide-32MiB.parquet", rows = 348_000, row_group_size = 122_880, compression = "zstd" }]
 
 # Standard: 1000 small files in one folder (a full page of the agent's
-# listing), a 256 MiB binary and a Parquet of about the same size.
+# listing), CSV, NDJSON and binary files of 256 MiB and a Parquet of about the
+# same size.
 [profiles.standard]
 id = "standard"
 small_tree = [
   { dir = "small/wide", files = 1_000, min_size = 1, max_size = 256 },
 ]
-csv = [{ path = "csv/rows-100k.csv", rows = 100_000 }]
+csv = [{ path = "csv/seq-256MiB.csv", rows = 5_132_740 }]
 json = [
-  { path = "json/rows-50k.ndjson", rows = 50_000, layout = "ndjson" },
+  { path = "json/seq-256MiB.ndjson", rows = 2_602_150, layout = "ndjson" },
   { path = "json/rows-10k.json", rows = 10_000, layout = "array" },
 ]
 binary = [{ path = "binary/256MiB.bin", size = 268_435_456 }]

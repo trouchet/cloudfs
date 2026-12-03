@@ -7,6 +7,11 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
+  which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
+  and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the
+  metrics snapshot. Smoke now has CSV, NDJSON and binary files of 1 and 16 MiB,
+  and Standard has CSV and NDJSON files of 256 MiB (#80).
 - [Credentials guide](docs/CREDENTIALS.md#token-lifecycle-and-revocation): how
   long each provider's tokens last, what happens when a refresh fails, how to
   switch account, remove a stored refresh token or revoke CloudFS's access, and

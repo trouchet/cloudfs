@@ -205,16 +205,38 @@ Each sample of a run on paths (result schema 1.1) records:
   and the snapshot is read after it, both outside the timed call;
 - the metrics `duration_ms`, `time_to_first_row_ms` (until `fetchmany(1)`
   returned), `rows`, `rows_per_second`, `bytes_transferred` and
-  `mib_per_second`, plus `bytes_received` and `http_requests` on L2.
-  `mib_per_second` is `bytes_transferred` over the duration, never the size of
-  the SQL result: on L2 the bytes are the snapshot's `response_bytes_received`;
-  on L0, which transfers nothing, they are the size of the files the sample
-  read, from the manifest.
+  `mib_per_second`, plus `bytes_received`, `http_requests` and, when the sample
+  opened a file, `open_latency_ms` on L2. `mib_per_second` is
+  `bytes_transferred` over the duration, never the size of the SQL result: on L2
+  the bytes are the snapshot's `response_bytes_received`; on L0, which transfers
+  nothing, they are the size of the files the sample read, from the manifest.
 
 The run is `invalid` when a path read a manifest other than the validated one or
 when the paths disagree on the row count or checksum of any sample. `run.json`
 records `topology` and `paths`, and `environment.json` where the run ran.
 `summarize` aggregates each path on its own, in `by_path`.
+
+### W3: sequential reads
+
+Three workloads read one whole file through DuckDB's readers: `w3-csv`
+(`read_csv` with the manifest's columns and a fixed dialect), `w3-json`
+(`read_json` of an NDJSON or JSON array file) and `w3-blob` (`read_blob`). The
+file is `params.file`, or the one of the format nearest `params.size_mib`
+(within 25%), or the largest. Smoke has each format at about 1 and 16 MiB,
+Standard at about 256 MiB, and Stress has a 1 GiB binary.
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke     --workload w3-csv --path local,cloudfs-vfs   # params = { size_mib = 16 }
+```
+
+The result is the row count and the XOR of DuckDB's `hash()` of every row, or
+for a blob its length and the `hash()` of its content: cheap, so the run
+measures I/O, not CPU. The expected value is computed over the local dataset
+when the run starts and checked against the manifest's rows or size. Each sample
+records `file_bytes`; `mib_per_second` is the bytes transferred over the
+duration (on L2 the bytes received). On L2, `open_latency_ms` is the mean time
+CloudFS took to open the file (`fs_open` counters); on L0 use
+`time_to_first_row_ms`. CPU and memory are in `resources.json`.
 
 ## Summaries
 

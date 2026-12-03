@@ -27,6 +27,7 @@ from benchmarks import paths
 from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
 from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
+from benchmarks.workloads import sequential  # noqa: F401 - registers the W3 workloads
 
 
 def _parser(registry):
