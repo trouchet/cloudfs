@@ -19,6 +19,15 @@ All notable changes to CloudFS are recorded here. The format follows
   default; the names and output may change without notice (#68).
 - `cloudfs-agent` flags `--bind` (listen address), `--allow-root-export` and
   `--allow-plaintext` (#98; see Changed).
+- Benchmark comparison paths L0 (`local`) and L2 (`cloudfs-vfs`) and the
+  reference workloads `full-transfer` and `parquet-full-scan`:
+  `python -m benchmarks run --workload parquet-full-scan --path local,cloudfs-vfs`
+  runs the same workload on the same dataset through the local disk and through
+  `vfs://`, records per-sample time to first row, bytes transferred, MiB/s,
+  rows/s and, on L2, that sample's HTTP metrics, and marks the run invalid when
+  the paths read different manifests or return different results. Result and
+  summary schemas move to 1.1 (per-path statistics); 1.0 runs are still read
+  (#76). See [Access paths](benchmarks/README.md#access-paths-l0-and-l2).
 
 ### Changed
 

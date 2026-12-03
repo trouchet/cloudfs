@@ -326,7 +326,7 @@ class ExecuteTest(TempDirTest):
         self.assertEqual(schema.result_errors(run, "run"), [])
         for s in samples:
             self.assertEqual(schema.result_errors(s, "sample"), [])
-        self.assertEqual(run["schema_version"], "1.0")
+        self.assertEqual(run["schema_version"], results.SCHEMA_VERSION)
         if schema.HAVE_JSONSCHEMA:
             import jsonschema
 

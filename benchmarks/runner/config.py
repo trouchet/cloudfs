@@ -36,8 +36,12 @@ _SCENARIO_KEYS = {
     "rtt_pings",
     "resource_interval_ms",
     "temp_dir",
+    "paths",
 }
 TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
+# Access paths of benchmarks/paths.py; listed here so the configuration can be
+# checked without importing duckdb.  test_baseline checks the two agree.
+ACCESS_PATHS = ("cloudfs-vfs", "local")
 DEFAULT_TOKEN_ENV = "CLOUDFS_VFS_TOKEN"
 
 
@@ -69,6 +73,8 @@ class RunConfig:
     rtt_pings: int = 10
     resource_interval_ms: int = 50
     temp_dir: str = None
+    # Access path IDs (BENCH-005A), in the order they alternate; () for none.
+    paths: tuple = ()
 
 
 def _table(value, key):
@@ -113,6 +119,19 @@ def _select(data, section, chosen, default_key):
     return chosen, _table(tables[chosen], f"{section}.{chosen}")
 
 
+def check_paths(value, key):
+    """Raise ConfigError unless value is a list of distinct known access path IDs; return it as a tuple."""
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError(key, f"must be a list of access paths, got {value!r}")
+    for name in value:
+        if name not in ACCESS_PATHS:
+            raise ConfigError(key, f"unknown access path {name!r} (known: {', '.join(ACCESS_PATHS)})")
+    for name in value:
+        if list(value).count(name) > 1:
+            raise ConfigError(key, f"access path {name!r} is listed twice")
+    return tuple(value)
+
+
 def parse(data, scenario=None, profile=None, source="<memory>"):
     """Validate a decoded TOML document and resolve the selected scenario and profile."""
     _check_keys(data, _TOP_LEVEL, "")
@@ -149,6 +168,7 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
                 raise ConfigError(f"{prefix}.endpoint", f"must start with http:// or https://, got {endpoint!r}")
         elif endpoint is not None:
             raise ConfigError(f"{prefix}.endpoint", f"only applies to topology 'vfs-remote', not {topology!r}")
+        check_paths(table.get("paths", []), f"{prefix}.paths")
         _int(table, "rtt_pings", prefix, 1, default=10)
         _int(table, "resource_interval_ms", prefix, 1, default=50)
 
@@ -171,6 +191,7 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         rtt_pings=s.get("rtt_pings", 10),
         resource_interval_ms=s.get("resource_interval_ms", 50),
         temp_dir=s.get("temp_dir"),
+        paths=tuple(s.get("paths", ())),
     )
 
 

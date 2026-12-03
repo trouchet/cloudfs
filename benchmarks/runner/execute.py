@@ -12,15 +12,26 @@ import shutil
 import tempfile
 import time
 
+from benchmarks import paths
+from benchmarks.datasets import manifest
 from benchmarks.runner import BENCHMARK_VERSION, environment, resources, results, scenarios
-from benchmarks.runner.workload import Context, Correctness, Output
+from benchmarks.runner.workload import Context, Correctness, Output, QueryResult
 
 
-def _iterate(wl, ctx):
-    """One iteration: ``(duration_ns, metrics, correctness)``."""
+def _iterate(wl, ctx, path=None):
+    """One iteration: ``(duration_ns, metrics, correctness, fields)``.
+
+    With an access path, its ``begin_sample`` and ``end_sample`` bracket the
+    timed call (untimed), the workload must return a ``QueryResult``, and
+    ``fields`` holds what the sample records about the path.
+    """
+    ctx.path = path
+    if path is not None:
+        path.begin_sample()
     start = time.perf_counter_ns()
     output = wl.run_sample(ctx)
     duration = time.perf_counter_ns() - start
+    snapshot = path.end_sample() if path is not None else None
 
     if isinstance(output, Output):
         value, metrics = output.value, dict(output.metrics)
@@ -32,12 +43,56 @@ def _iterate(wl, ctx):
         if name.startswith("resources."):
             raise TypeError(f"metric {name!r}: the resources. prefix is reserved for the resource sampler")
 
+    fields = {}
+    if path is not None:
+        if not isinstance(value, QueryResult):
+            raise TypeError(
+                f"{type(wl).__name__}.run_sample must return a QueryResult on an access path, got {value!r}"
+            )
+        derived = paths.sample_metrics(duration, value, snapshot)
+        clash = sorted(set(derived) & set(metrics))
+        if clash:
+            raise TypeError(
+                f"metrics {clash} are computed by the runner on access paths; the workload may not set them"
+            )
+        metrics.update(derived)
+        fields = {
+            "path": path.id,
+            "dataset_manifest_sha256": path.manifest_sha256,
+            "result": {"rows": int(value.rows), "checksum": str(value.checksum)},
+        }
+        if snapshot is not None:
+            fields["http_metrics"] = snapshot
+
     correctness = wl.verify(ctx, value)
     if isinstance(correctness, bool):
         correctness = Correctness(correctness)
     if not isinstance(correctness, Correctness):
         raise TypeError(f"{type(wl).__name__}.verify must return a Correctness, got {correctness!r}")
-    return duration, metrics, correctness
+    return duration, metrics, correctness, fields
+
+
+def _compare_paths(samples, expected_manifest):
+    """Reasons the samples of different access paths are not comparable (RFC §7.7); [] when they are."""
+    reasons = []
+    manifests = {}
+    outcomes = {}
+    for s in samples:
+        manifests.setdefault(s["path"], set()).add(s["dataset_manifest_sha256"])
+        outcomes.setdefault(s["path"], set()).add((s["result"]["rows"], s["result"]["checksum"]))
+    for path_id, shas in manifests.items():
+        if shas != {expected_manifest}:
+            reasons.append(
+                f"access path {path_id!r} read dataset manifest {', '.join(sorted(map(str, shas)))}, "
+                f"not the validated one ({expected_manifest}): the run failed its integrity check"
+            )
+    if len(set().union(*outcomes.values())) > 1:
+        described = "; ".join(
+            f"{path_id}: " + ", ".join(f"rows={r} checksum={c}" for r, c in sorted(found))
+            for path_id, found in outcomes.items()
+        )
+        reasons.append(f"access paths disagree on the logical result ({described}): the run failed its integrity check")
+    return reasons
 
 
 def _describe(correctness):
@@ -93,7 +148,15 @@ def _write_resources(run_dir, sampler, topology):
     os.replace(path + ".tmp", path)
 
 
-def run(cfg, wl, results_dir, provenance=None):
+def check_paths(cfg, wl):
+    """Raise ValueError if the workload and the run's access paths do not go together."""
+    if wl.uses_access_paths and not cfg.paths:
+        raise ValueError(f"workload {wl.id!r} runs on access paths: choose them with --path (e.g. local,cloudfs-vfs)")
+    if cfg.paths and not wl.uses_access_paths:
+        raise ValueError(f"workload {wl.id!r} does not use access paths; drop --path")
+
+
+def run(cfg, wl, results_dir, provenance=None, path_factory=None):
     """Run workload instance ``wl`` under ``cfg``; return the run directory.
 
     Before the first iteration the scenario's dataset is checked against its
@@ -104,7 +167,13 @@ def run(cfg, wl, results_dir, provenance=None):
     is interrupted or a workload method raises; except for an integrity
     check, the exception propagates after run.json has been finalised and
     ``teardown`` has run.
+
+    With access paths (``cfg.paths``), each iteration runs once per path, the
+    paths alternating, and the run is invalid unless every path read the
+    validated manifest and returned the same logical result.
+    ``path_factory(ids)`` makes the path objects (default ``paths.create``).
     """
+    check_paths(cfg, wl)
     prov = (provenance or results.provenance)()
     writer = results.RunWriter(results_dir)
     doc = {
@@ -122,7 +191,7 @@ def run(cfg, wl, results_dir, provenance=None):
         "threads": cfg.threads,
         "cache_state": cfg.cache_state,
         "warmup_iterations": cfg.warmup,
-        "samples_planned": cfg.samples,
+        "samples_planned": cfg.samples * max(1, len(cfg.paths)),
         "samples_recorded": 0,
         "params": dict(cfg.params),
         "config_source": cfg.source,
@@ -130,6 +199,8 @@ def run(cfg, wl, results_dir, provenance=None):
         "finished_at": None,
         "status": "running",
         "invalid_reasons": [],
+        "topology": cfg.topology,
+        "paths": list(cfg.paths),
     }
     writer.write_run(doc)
     reasons = doc["invalid_reasons"]
@@ -140,6 +211,9 @@ def run(cfg, wl, results_dir, provenance=None):
     topology = scenarios.open_topology(cfg, workdir)
     set_up = False
     sampler = None
+    path_list = (path_factory or paths.create)(cfg.paths) if cfg.paths else []
+    schedule = path_list or [None]
+    recorded = []
 
     def finish():
         doc["finished_at"] = results.now()
@@ -150,27 +224,34 @@ def run(cfg, wl, results_dir, provenance=None):
     try:
         try:
             ctx.endpoint = _prepare(cfg, wl, writer.dir, writer.run_id, workdir, topology)
+            for path in path_list:
+                path.open(ctx)
             set_up = True
             sampler = _sampler(cfg, topology, ctx.temp_dir)
             wl.setup(ctx)
             for i in range(cfg.warmup):
-                _, _, correctness = _iterate(wl, ctx)
-                if not correctness.passed:
-                    reasons.append(f"warm-up iteration {i} failed its integrity check: {_describe(correctness)}")
-            for i in range(cfg.samples):
-                started_at = results.now()
-                sampler.begin()
-                try:
-                    duration, metrics, correctness = _iterate(wl, ctx)
-                finally:
-                    usage = sampler.end()
-                metrics.update(usage)
-                writer.append_sample(
-                    {
+                for path in schedule:
+                    _, _, correctness, _ = _iterate(wl, ctx, path)
+                    if not correctness.passed:
+                        where = f" on {path.id}" if path else ""
+                        reasons.append(
+                            f"warm-up iteration {i}{where} failed its integrity check: {_describe(correctness)}"
+                        )
+            index = 0
+            for _ in range(cfg.samples):
+                for path in schedule:
+                    started_at = results.now()
+                    sampler.begin()
+                    try:
+                        duration, metrics, correctness, fields = _iterate(wl, ctx, path)
+                    finally:
+                        usage = sampler.end()
+                    metrics.update(usage)
+                    sample = {
                         "schema_version": results.SCHEMA_VERSION,
                         "kind": "sample",
                         "run_id": writer.run_id,
-                        "index": i,
+                        "index": index,
                         "started_at": started_at,
                         "duration_ns": duration,
                         "correctness": {
@@ -178,16 +259,28 @@ def run(cfg, wl, results_dir, provenance=None):
                             "detail": None if correctness.detail is None else str(correctness.detail),
                         },
                         "metrics": metrics,
+                        **fields,
                     }
-                )
-                doc["samples_recorded"] += 1
-                if not correctness.passed:
-                    reasons.append(f"sample {i} failed its integrity check: {_describe(correctness)}")
+                    writer.append_sample(sample)
+                    recorded.append(sample)
+                    doc["samples_recorded"] += 1
+                    if not correctness.passed:
+                        reasons.append(f"sample {index} failed its integrity check: {_describe(correctness)}")
+                    index += 1
+            if path_list:
+                expected = manifest.sha256_file(os.path.join(cfg.dataset, manifest.MANIFEST_NAME))
+                reasons.extend(_compare_paths(recorded, expected))
         finally:
             try:
                 if set_up:
                     wl.teardown(ctx)
             finally:
+                ctx.path = None
+                for path in path_list:
+                    try:
+                        path.close()
+                    except Exception:  # noqa: BLE001 - closing must not hide the run's own error
+                        pass
                 try:
                     if sampler is not None:
                         sampler.stop()

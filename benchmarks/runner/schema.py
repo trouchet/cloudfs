@@ -1,4 +1,7 @@
-"""Validation of results against ``benchmarks/schema/result-1.0.json``.
+"""Validation of results against ``benchmarks/schema/result-<version>.json``.
+
+Results are written with ``SCHEMA_VERSION``; documents of every version in
+``SUPPORTED_VERSIONS`` are read, each against the schema of its own version.
 
 The benchmark framework depends only on the Python standard library, so this
 module carries a small validator for the subset of JSON Schema (draft
@@ -25,10 +28,16 @@ try:  # Optional: only used by the tests, as a cross-check.
 except ImportError:
     HAVE_JSONSCHEMA = False
 
-SCHEMA_VERSION = "1.0"
-RESULT_SCHEMA_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schema", f"result-{SCHEMA_VERSION}.json"
-)
+SCHEMA_VERSION = "1.1"
+SUPPORTED_VERSIONS = ("1.0", "1.1")
+SCHEMA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schema")
+
+
+def result_schema_path(version=SCHEMA_VERSION):
+    return os.path.join(SCHEMA_DIR, f"result-{version}.json")
+
+
+RESULT_SCHEMA_PATH = result_schema_path()
 
 _ANNOTATIONS = {"$schema", "$id", "$defs", "title", "description", "format"}
 _ASSERTIONS = {
@@ -68,8 +77,8 @@ def _load(path):
         return json.load(f)
 
 
-def load_result_schema():
-    return _load(RESULT_SCHEMA_PATH)
+def load_result_schema(version=SCHEMA_VERSION):
+    return _load(result_schema_path(version))
 
 
 def check_supported(schema, where="#"):
@@ -164,6 +173,11 @@ def errors(instance, schema, root=None):
 
 
 def result_errors(document, kind):
-    """Errors of a ``run.json`` (``kind="run"``) or ``samples.jsonl`` line (``kind="sample"``)."""
-    root = load_result_schema()
+    """Errors of a ``run.json`` (``kind="run"``) or ``samples.jsonl`` line (``kind="sample"``).
+
+    The document is checked against the schema of its own ``schema_version``
+    when that version is supported, otherwise against the current one.
+    """
+    version = document.get("schema_version") if isinstance(document, dict) else None
+    root = load_result_schema(version if version in SUPPORTED_VERSIONS else SCHEMA_VERSION)
     return errors(document, root["$defs"][kind], root)

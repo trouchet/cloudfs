@@ -11,7 +11,8 @@ A run writes ``<results-dir>/<run-id>/``:
     One document per line (``kind: "sample"``), one per measured iteration,
     appended as each iteration ends.  Warm-up iterations are not written.
 
-Both follow ``benchmarks/schema/result-1.0.json``.  Only runs whose status is
+Both follow ``benchmarks/schema/result-<SCHEMA_VERSION>.json``; runs written
+with an earlier supported version are still read.  Only runs whose status is
 ``valid`` may be aggregated: ``load_for_aggregation`` is the single entry
 point for that and refuses anything else.
 """
@@ -173,9 +174,13 @@ def load_for_aggregation(run_dir):
         raise InvalidRunError(run_dir, [f"unreadable: {e}"]) from e
 
     problems = []
-    if run.get("schema_version") != SCHEMA_VERSION:
+    if run.get("schema_version") not in schema.SUPPORTED_VERSIONS:
         raise InvalidRunError(
-            run_dir, [f"schema_version {run.get('schema_version')!r} is not supported (expected {SCHEMA_VERSION!r})"]
+            run_dir,
+            [
+                f"schema_version {run.get('schema_version')!r} is not supported "
+                f"(supported: {', '.join(schema.SUPPORTED_VERSIONS)})"
+            ],
         )
     problems += [f"run.json {e}" for e in schema.result_errors(run, "run")]
     status = run.get("status")

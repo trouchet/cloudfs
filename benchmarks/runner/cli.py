@@ -3,6 +3,8 @@
 Usage::
 
     python -m benchmarks run --workload noop
+    python -m benchmarks run --scenario vfs-local --profile smoke --workload parquet-full-scan \\
+        --path local,cloudfs-vfs
     python -m benchmarks run --scenario default --profile standard --workload noop \\
         [--config my.toml] [--results-dir results]
     python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
@@ -15,13 +17,16 @@ written, without statistics), 2 when a directory does not exist.
 """
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
 import traceback
 
+from benchmarks import paths
 from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
+from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
 
 
 def _parser(registry):
@@ -32,6 +37,10 @@ def _parser(registry):
     run.add_argument("--scenario", help="scenario of the config (default: its [defaults].scenario)")
     run.add_argument("--profile", help="profile of the config (default: its [defaults].profile)")
     run.add_argument("--config", help=f"TOML configuration (default: {config.DEFAULT_CONFIG_PATH})")
+    run.add_argument(
+        "--path",
+        help=f"comma-separated access paths ({', '.join(paths.ids())}); overrides the scenario's paths",
+    )
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
     summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
     summarize.add_argument("run_dirs", nargs="+", metavar="RUN_DIR", help="results/<run-id> directory")
@@ -66,8 +75,11 @@ def main(argv=None, registry=None):
 
     try:
         cfg = config.load(args.config, scenario=args.scenario, profile=args.profile)
+        if args.path is not None:
+            cfg = dataclasses.replace(cfg, paths=config.check_paths(list(paths.parse(args.path)), "--path"))
         workload_cls = registry.get(args.workload)
-    except (config.ConfigError, workload.UnknownWorkload) as e:
+        execute.check_paths(cfg, workload_cls)
+    except (config.ConfigError, workload.UnknownWorkload, paths.UnknownPath, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
