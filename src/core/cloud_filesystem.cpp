@@ -9,6 +9,7 @@
 #include "core/cloud_glob.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -28,6 +29,37 @@ static void ThrowUnlessNotFound(const std::string& url, const std::string& err) 
         return;
     throw IOException("cloudfs: cannot access '" + url + "': " + err);
 }
+
+// Counts one operation and its duration in the metrics (#69), however it
+// ends, when they are on as it starts.
+class FsOpScope {
+  public:
+    FsOpScope(CloudHttpClient& http, FsOp op) noexcept : op_(op) {
+        try {
+            if (http.MetricsOn()) {
+                metrics_ = &http.Metrics();
+                start_ = std::chrono::steady_clock::now();
+            }
+        } catch (...) {
+            metrics_ = nullptr; // reading the setting failed: count nothing
+        }
+    }
+    ~FsOpScope() {
+        if (!metrics_)
+            return;
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - start_)
+                            .count();
+        metrics_->RecordFsOp(op_, (int64_t)us);
+    }
+    FsOpScope(const FsOpScope&) = delete;
+    FsOpScope& operator=(const FsOpScope&) = delete;
+
+  private:
+    FsOp op_;
+    HttpMetrics* metrics_ = nullptr;
+    std::chrono::steady_clock::time_point start_;
+};
 
 // ─── CloudFileHandle ──────────────────────────────────────────────────────────
 CloudFileHandle::CloudFileHandle(CloudFileSystem& fs, const std::string& path,
@@ -76,6 +108,15 @@ CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {
         Value v;
         return DBConfig::GetConfig(*instance).TryGetCurrentSetting(kMetricsSetting, v) &&
                !v.IsNull() && v.GetValue<bool>();
+    });
+    // The cache's lookups count under the same switch (#70).  The cache is
+    // only used through this file system, while both members are alive.
+    cache_.SetMetrics([this]() -> HttpMetrics* {
+        try {
+            return http_.MetricsOn() ? &http_.Metrics() : nullptr;
+        } catch (...) {
+            return nullptr; // reading the setting failed: count nothing
+        }
     });
 }
 CloudFileSystem::~CloudFileSystem() = default;
@@ -210,6 +251,7 @@ bool CloudFileSystem::EnsureDownloadUrl(ICloudBackend& backend, const std::strin
 // ─── OpenFile ─────────────────────────────────────────────────────────────────
 unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFlags flags,
                                                  optional_ptr<FileOpener> opener) {
+    FsOpScope op(http_, FsOp::kOpen);
     auto& backend = BackendFor(path);
     std::string err;
 
@@ -299,8 +341,11 @@ static std::string DescribeReadError(const CloudFileHandle& h, int64_t off,
 }
 
 void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc) {
-    auto& h = dynamic_cast<CloudFileHandle&>(handle);
-    const int64_t off = (int64_t)loc;
+    FsOpScope op(http_, FsOp::kRead);
+    ReadAt(dynamic_cast<CloudFileHandle&>(handle), buf, nr, (int64_t)loc);
+}
+
+void CloudFileSystem::ReadAt(CloudFileHandle& h, void* buf, int64_t nr, int64_t off) {
     // DuckDB expects exactly nr bytes.  The file has file_size bytes (asked
     // of the server when it was opened), so a request past its end can never
     // be met.
@@ -355,16 +400,18 @@ void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc)
               std::to_string(nr) + " bytes at offset " + std::to_string(off) + " (file size " +
               std::to_string(h.file_size) + "); the file changed while being read");
     h.position = off + nr;
+    http_.Metrics().RecordFsReadBytes(nr);
 }
 
 int64_t CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr) {
+    FsOpScope op(http_, FsOp::kRead);
     auto& h = dynamic_cast<CloudFileHandle&>(handle);
     const int64_t start = h.position;
     int64_t rem = h.file_size - start;
     if (rem <= 0)
         return 0; // end of file: DuckDB stops reading on 0
     // Reads exactly this many bytes or throws, and moves position past them.
-    Read(handle, buf, std::min(nr, rem), (idx_t)start);
+    ReadAt(h, buf, std::min(nr, rem), start);
     return h.position - start;
 }
 
@@ -386,11 +433,15 @@ static int64_t AlignedChunkSize(const ProviderCapabilities& caps, int64_t reques
 static constexpr int64_t kDefaultChunk = 8LL * 1024 * 1024;
 
 void CloudFileSystem::Write(FileHandle& handle, void* buf, int64_t nr, idx_t loc) {
-    auto& h = dynamic_cast<CloudFileHandle&>(handle);
+    FsOpScope op(http_, FsOp::kWrite);
+    WriteAt(dynamic_cast<CloudFileHandle&>(handle), buf, nr, (int64_t)loc);
+}
+
+void CloudFileSystem::WriteAt(CloudFileHandle& h, void* buf, int64_t nr, int64_t loc) {
     Throw(!h.upload_active ? "cloudfs: write on a handle that is not open for writing" : "");
     // Upload sessions are append-only: there is no way to rewrite bytes that
     // were already sent, so only sequential writes can be supported.
-    if ((int64_t)loc != h.bytes_written)
+    if (loc != h.bytes_written)
         throw NotImplementedException(
             "cloudfs: non-sequential write to '%s' (offset %llu, expected %lld); cloud uploads "
             "are append-only",
@@ -426,8 +477,9 @@ void CloudFileSystem::Write(FileHandle& handle, void* buf, int64_t nr, idx_t loc
 }
 
 int64_t CloudFileSystem::Write(FileHandle& handle, void* buf, int64_t nr) {
+    FsOpScope op(http_, FsOp::kWrite);
     auto& h = dynamic_cast<CloudFileHandle&>(handle);
-    Write(handle, buf, nr, (idx_t)h.bytes_written);
+    WriteAt(h, buf, nr, h.bytes_written);
     return nr;
 }
 
@@ -459,6 +511,7 @@ void CloudFileSystem::UploadChunk(CloudFileHandle& h, const char* data, int64_t 
     if (!h.backend.UploadChunk(h.upload_session, data, h.bytes_uploaded, size, last, tok, err))
         Throw("cloudfs upload: " + (err.empty() ? std::string("chunk rejected") : err));
     h.bytes_uploaded += size;
+    http_.Metrics().RecordFsUploadChunk();
 }
 
 void CloudFileSystem::UploadFullChunks(CloudFileHandle& h) {
@@ -484,6 +537,7 @@ void CloudFileSystem::UploadFullChunks(CloudFileHandle& h) {
 void CloudFileSystem::FinishUpload(CloudFileHandle& h) {
     if (!h.upload_active)
         return;
+    FsOpScope op(http_, FsOp::kUploadFinish);
     try {
         if (h.spooling) {
             const int64_t total = h.bytes_written;
@@ -526,6 +580,7 @@ void CloudFileSystem::FinishUpload(CloudFileHandle& h) {
 void CloudFileSystem::AbortUpload(CloudFileHandle& h) noexcept {
     if (!h.upload_active)
         return;
+    FsOpScope op(http_, FsOp::kUploadAbort);
     h.upload_active = false;
     UntrackUpload(h);
     try {
@@ -584,19 +639,16 @@ idx_t CloudFileSystem::SeekPosition(FileHandle& h) {
 
 // ─── Existence ────────────────────────────────────────────────────────────────
 bool CloudFileSystem::FileExists(const string& path, optional_ptr<FileOpener>) {
-    auto* b = BackendForNoThrow(path);
-    if (!b)
-        return false;
-    CloudItem item;
-    std::string root_id, err;
-    if (!ResolvePath(*b, path, item, root_id, err)) {
-        ThrowUnlessNotFound(path, err);
-        return false;
-    }
-    return !item.is_folder;
+    FsOpScope op(http_, FsOp::kFileExists);
+    return ExistsAs(path, false);
 }
 
 bool CloudFileSystem::DirectoryExists(const string& path, optional_ptr<FileOpener>) {
+    FsOpScope op(http_, FsOp::kDirectoryExists);
+    return ExistsAs(path, true);
+}
+
+bool CloudFileSystem::ExistsAs(const string& path, bool folder) {
     auto* b = BackendForNoThrow(path);
     if (!b)
         return false;
@@ -606,11 +658,12 @@ bool CloudFileSystem::DirectoryExists(const string& path, optional_ptr<FileOpene
         ThrowUnlessNotFound(path, err);
         return false;
     }
-    return item.is_folder;
+    return item.is_folder == folder;
 }
 
 // ─── Directory ops ────────────────────────────────────────────────────────────
 void CloudFileSystem::CreateDirectory(const string& path, optional_ptr<FileOpener>) {
+    FsOpScope op(http_, FsOp::kCreateDirectory);
     auto& b = BackendFor(path);
     std::string raw_root, item_path, err;
     Throw(!b.ParseUrl(path, raw_root, item_path, err) ? err : "");
@@ -637,6 +690,7 @@ void CloudFileSystem::CreateDirectory(const string& path, optional_ptr<FileOpene
 }
 
 void CloudFileSystem::RemoveDirectory(const string& path, optional_ptr<FileOpener>) {
+    FsOpScope op(http_, FsOp::kRemoveDirectory);
     auto& b = BackendFor(path);
     CloudItem item;
     std::string root_id, err;
@@ -683,7 +737,7 @@ bool CloudFileSystem::TryRemoveFile(const string& path, optional_ptr<FileOpener>
     // byte reached the server.
     if (AbortUploadsTo(path)) {
         // The abort may already have removed it.
-        if (FileExists(path, opener))
+        if (ExistsAs(path, false))
             RemoveFile(path, opener);
         return true;
     }
@@ -691,6 +745,7 @@ bool CloudFileSystem::TryRemoveFile(const string& path, optional_ptr<FileOpener>
 }
 
 void CloudFileSystem::RemoveFile(const string& path, optional_ptr<FileOpener>) {
+    FsOpScope op(http_, FsOp::kRemoveFile);
     const bool was_writing = AbortUploadsTo(path);
     auto& b = BackendFor(path);
     CloudItem item;
@@ -710,6 +765,7 @@ void CloudFileSystem::RemoveFile(const string& path, optional_ptr<FileOpener>) {
 
 void CloudFileSystem::MoveFile(const string& src_url, const string& dst_url,
                                optional_ptr<FileOpener>) {
+    FsOpScope op(http_, FsOp::kMoveFile);
     auto& b = BackendFor(src_url);
     if (!b.CanHandle(dst_url))
         Throw("cloudfs: move across providers is not supported");
@@ -763,6 +819,7 @@ void CloudFileSystem::MoveFile(const string& src_url, const string& dst_url,
 
 bool CloudFileSystem::ListFiles(const string& dir,
                                 const std::function<void(const string&, bool)>& cb, FileOpener*) {
+    FsOpScope op(http_, FsOp::kListFiles);
     auto* b = BackendForNoThrow(dir);
     if (!b)
         return false;
@@ -827,6 +884,7 @@ void CloudFileSystem::GlobDeepList(ICloudBackend& backend, const std::string& ro
 }
 
 vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
+    FsOpScope op(http_, FsOp::kGlob);
     vector<OpenFileInfo> results;
     auto* b = BackendForNoThrow(path);
     if (!b)
@@ -835,7 +893,7 @@ vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
     // No glob chars — just test existence
     bool has_glob = path.find_first_of("*?[") != std::string::npos;
     if (!has_glob) {
-        if (FileExists(path))
+        if (ExistsAs(path, false))
             results.emplace_back(path);
         return results;
     }

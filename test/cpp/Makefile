@@ -8,7 +8,7 @@ BUILD := $(ROOT)/build/release
 
 .PHONY: test upload oauth cache clean
 test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob \
-		$(OUT)/test_sftp_util $(OUT)/test_sftp_pool
+		$(OUT)/test_sftp_util $(OUT)/test_sftp_pool $(OUT)/test_cache_metrics
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
 	$(OUT)/test_retry
@@ -16,6 +16,7 @@ test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_m
 	$(OUT)/test_glob
 	$(OUT)/test_sftp_util
 	$(OUT)/test_sftp_pool
+	$(OUT)/test_cache_metrics
 
 # cloud_http.cpp parses JSON with the yyjson copy vendored by DuckDB, which
 # includes a few header-only DuckDB helpers.
@@ -50,6 +51,13 @@ $(OUT)/test_metrics: test_metrics.cpp scripted_server.hpp $(HTTP_DEPS)
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
 		-I$(ROOT)/duckdb/src/include $< \
 		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
+
+# CloudCache and the collector it reports to (#70); no network, no DuckDB.
+CACHE_SRC := $(ROOT)/src/core/cloud_cache.cpp $(ROOT)/src/core/cloud_metrics.cpp
+$(OUT)/test_cache_metrics: test_cache_metrics.cpp $(CACHE_SRC) \
+		$(ROOT)/src/include/core/cloud_cache.hpp $(ROOT)/src/include/core/cloud_metrics.hpp
+	@mkdir -p $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< $(CACHE_SRC) -pthread -o $@
 
 $(OUT)/test_glob: test_glob.cpp $(ROOT)/src/core/cloud_glob.cpp $(ROOT)/src/include/core/cloud_glob.hpp
 	@mkdir -p $(OUT)

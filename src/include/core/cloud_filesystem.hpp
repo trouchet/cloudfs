@@ -45,8 +45,10 @@ class CloudFileSystem : public FileSystem {
     // The database setting with the seconds an HTTP request may go without
     // data (CloudHttpClient::SetStallTimeout).  Registered by the extension.
     static constexpr const char* kHttpTimeoutSetting = "cloudfs_http_timeout";
-    // The database setting that turns the HTTP metrics on
-    // (CloudHttpClient::SetMetricsSwitch).  Registered by the extension.
+    // The database setting that turns the metrics on: the HTTP requests
+    // (CloudHttpClient::SetMetricsSwitch), this file system's operations and
+    // its cache's lookups.
+    // Registered by the extension.
     static constexpr const char* kMetricsSetting = "cloudfs_metrics";
 
     explicit CloudFileSystem(DatabaseInstance& db);
@@ -125,6 +127,14 @@ class CloudFileSystem : public FileSystem {
     string PathSeparator(const string&) override { return "/"; }
 
   private:
+    // Read() and Write() without counting the call in the metrics: the
+    // overloads without a location call these, so that each counts once.
+    void ReadAt(CloudFileHandle& h, void* buf, int64_t n, int64_t loc);
+    void WriteAt(CloudFileHandle& h, void* buf, int64_t n, int64_t loc);
+    // FileExists() (folder = false) and DirectoryExists() (folder = true),
+    // not counted in the metrics.
+    bool ExistsAs(const string& path, bool folder);
+
     // Find the right backend for a URL (throws if none found)
     ICloudBackend& BackendFor(const std::string& path);
     ICloudBackend* BackendForNoThrow(const std::string& path);

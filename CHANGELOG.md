@@ -17,8 +17,27 @@ All notable changes to CloudFS are recorded here. The format follows
   HTTP scheme; `cloudfs_metrics_snapshot()` returns them as versioned JSON
   (`schema_version` "1.0") and `cloudfs_metrics_reset()` zeroes them. Off by
   default; the names and output may change without notice (#68).
+- The metrics snapshot also counts the file system operations DuckDB asks for,
+  for every scheme: calls and total duration of each (`fs_open_total`,
+  `fs_read_total`, `fs_glob_total`, ...), the bytes handed to DuckDB
+  (`fs_read_bytes`) and the upload chunks sent (`fs_upload_chunks_total`) (#69).
+  See [Metrics](README.md#metrics-experimental).
+- The metrics snapshot also counts the metadata cache: hits, misses, expirations
+  and evictions of the item, download URL and root caches
+  (`cache_metadata_hits_total`, ...) and its invalidations, with a documented
+  cold/warm procedure (`cloudfs_clear_cache()` then `cloudfs_metrics_reset()`).
+  The cache holds metadata only, never file contents (#70).
 - `cloudfs-agent` flags `--bind` (listen address), `--allow-root-export` and
   `--allow-plaintext` (#98; see Changed).
+- Benchmark comparison paths L0 (`local`) and L2 (`cloudfs-vfs`) and the
+  reference workloads `full-transfer` and `parquet-full-scan`:
+  `python -m benchmarks run --workload parquet-full-scan --path local,cloudfs-vfs`
+  runs the same workload on the same dataset through the local disk and through
+  `vfs://`, records per-sample time to first row, bytes transferred, MiB/s,
+  rows/s and, on L2, that sample's HTTP metrics, and marks the run invalid when
+  the paths read different manifests or return different results. Result and
+  summary schemas move to 1.1 (per-path statistics); 1.0 runs are still read
+  (#76). See [Access paths](benchmarks/README.md#access-paths-l0-and-l2).
 
 ### Changed
 

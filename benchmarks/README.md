@@ -1,8 +1,8 @@
 # CloudFS benchmarks
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
-this directory currently holds the dataset generators, the runner and the
-aggregator.
+this directory currently holds the dataset generators, the runner, the
+comparison paths L0 and L2 with their reference workloads, and the aggregator.
 
 ## Datasets
 
@@ -103,13 +103,14 @@ Each run writes `results/<run-id>/`:
   agent binary versions or SHA-256. A value this platform cannot provide is
   `null` and `unavailable` says why. The agent token is never written.
 
-`run.json` and `samples.jsonl` follow `benchmarks/schema/result-1.0.json`.
-`status` is `running` until the run ends, so a killed run is never taken for a
-finished one. A run is `invalid` when any iteration fails its integrity check,
-the run is interrupted or the workload raises. Exit status: 0 valid, 1 invalid,
-2 configuration or usage error, 130 interrupted. Anything that aggregates
-results must read runs through `benchmarks.runner.results.load_for_aggregation`,
-which refuses every run that is not `valid` and complete.
+`run.json` and `samples.jsonl` follow `benchmarks/schema/result-1.1.json` (runs
+written with 1.0 are still read). `status` is `running` until the run ends, so a
+killed run is never taken for a finished one. A run is `invalid` when any
+iteration fails its integrity check, the run is interrupted or the workload
+raises. Exit status: 0 valid, 1 invalid, 2 configuration or usage error, 130
+interrupted. Anything that aggregates results must read runs through
+`benchmarks.runner.results.load_for_aggregation`, which refuses every run that
+is not `valid` and complete.
 
 ### Resources
 
@@ -156,6 +157,65 @@ a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
 workload that sets `needs_extension = True` refuses to start unless
 `$CLOUDFS_EXTENSION` or a build of the checkout exists.
 
+### Access paths (L0 and L2)
+
+The cost of the CloudFS abstraction is measured by running the same workload on
+the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
+§4.1) and comparing them:
+
+- `local` (L0): DuckDB reads the dataset directory from the local disk, without
+  the extension;
+- `cloudfs-vfs` (L2): DuckDB with the CloudFS extension reads `vfs://` from the
+  run's agent (topology `vfs-local` or `vfs-remote`), which must serve the
+  dataset at its root.
+
+L0 reads the scenario's `dataset`, so a `vfs-remote` run also needs a local copy
+of the dataset the remote agent serves; the manifest check below proves they are
+the same. Over HTTPS (`vfs+tls://`) the agent's certificate must be one the
+extension trusts by default: a private `CA_CERT` cannot be set here yet.
+
+```bash
+python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke
+# a scenario with topology = "vfs-local" and dataset = "/tmp/smoke", then:
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload parquet-full-scan --path local,cloudfs-vfs
+```
+
+`--path` (or a scenario's `paths = ["local", "cloudfs-vfs"]`) runs each
+iteration once per path, the paths alternating, so `samples_planned` is the
+profile's `samples` times the number of paths. Each path has its own DuckDB
+database with the scenario's `threads`. With `cache_state = "cold"` DuckDB's
+external file cache is off and L2 runs `cloudfs_clear_cache()` before each
+iteration; the operating system's page cache is not dropped.
+
+Two reference workloads use paths and take their file and its expected result
+from the manifest (`params.file` chooses another file):
+
+- `full-transfer`: the whole largest `binary` file through `read_blob`; its
+  result is one row whose checksum is the file's SHA-256;
+- `parquet-full-scan`: every row and column of the largest Parquet file; its
+  result is the row count and the manifest's `logical_checksum`.
+
+Each sample of a run on paths (result schema 1.1) records:
+
+- `path`, `dataset_manifest_sha256` (the dataset's `manifest.json` read through
+  that path, `vfs://` included) and `result` (`rows`, `checksum`);
+- `http_metrics` on L2 only: `cloudfs_metrics_snapshot()` of that sample alone,
+  since `cloudfs_metrics_reset()` runs before every iteration (warm-up included)
+  and the snapshot is read after it, both outside the timed call;
+- the metrics `duration_ms`, `time_to_first_row_ms` (until `fetchmany(1)`
+  returned), `rows`, `rows_per_second`, `bytes_transferred` and
+  `mib_per_second`, plus `bytes_received` and `http_requests` on L2.
+  `mib_per_second` is `bytes_transferred` over the duration, never the size of
+  the SQL result: on L2 the bytes are the snapshot's `response_bytes_received`;
+  on L0, which transfers nothing, they are the size of the files the sample
+  read, from the manifest.
+
+The run is `invalid` when a path read a manifest other than the validated one or
+when the paths disagree on the row count or checksum of any sample. `run.json`
+records `topology` and `paths`, and `environment.json` where the run ran.
+`summarize` aggregates each path on its own, in `by_path`.
+
 ## Summaries
 
 ```bash
@@ -163,7 +223,7 @@ python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 ```
 
 writes `results/<run-id>/summary.json` (schema
-`benchmarks/schema/summary-1.0.json`). Every run gets a summary with a
+`benchmarks/schema/summary-1.1.json`). Every run gets a summary with a
 `classification`:
 
 - `valid`: the run passes `load_for_aggregation`, and only then is it

@@ -568,8 +568,8 @@ class ExternalChangeTest(CloudfsTest):
         self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
 
 
-class MetricsTest(CloudfsTest):
-    """cloudfs_metrics, cloudfs_metrics_reset() and cloudfs_metrics_snapshot() (#68)."""
+class MetricsBase(CloudfsTest):
+    """A tree to read, and the snapshot as a dict; metrics off and zeroed before each test."""
 
     @classmethod
     def populate(cls, root):
@@ -594,6 +594,10 @@ class MetricsTest(CloudfsTest):
 
     def read(self):
         self.assertEqual(self.q(f"SELECT sum(i) FROM '{self.base}/rows.parquet'"), [(12497500,)])
+
+
+class MetricsTest(MetricsBase):
+    """cloudfs_metrics, cloudfs_metrics_reset() and cloudfs_metrics_snapshot() (#68)."""
 
     def test_a_query_shows_its_requests(self):
         self.con.execute("SET cloudfs_metrics = true")
@@ -645,6 +649,127 @@ class MetricsTest(CloudfsTest):
         other.execute(f"SELECT count(*) FROM '{self.base}/rows.parquet'").fetchall()
         self.assertGreater(self.snapshot()["http_requests_total"], 0)
         other.close()
+
+
+class FsMetricsTest(MetricsBase):
+    """The CloudFileSystem operations in the metrics snapshot: the fs_ keys (#69)."""
+
+    BLOB = bytes(range(256)) * 41 + b"tail"  # 10500 bytes
+
+    @classmethod
+    def populate(cls, root):
+        super().populate(root)
+        write_file(root, "blob.bin", cls.BLOB)
+        os.makedirs(os.path.join(root, "out"))
+
+    def test_read_blob_counts_one_open_and_its_bytes(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.assertEqual(self.q(f"SELECT content FROM read_blob('{self.base}/blob.bin')"), [(self.BLOB,)])
+        m = self.snapshot()
+        self.assertEqual(m["fs_open_total"], 1)
+        self.assertGreaterEqual(m["fs_read_total"], 1)
+        self.assertEqual(m["fs_read_bytes"], len(self.BLOB))
+        self.assertGreater(m["fs_open_duration_us_total"], 0)
+        # What DuckDB got, not what came over the wire (headers, JSON included).
+        self.assertGreater(m["response_bytes_received"], m["fs_read_bytes"])
+        self.assertEqual(m["fs_upload_finish_total"], 0)
+
+    def test_copy_of_three_chunks(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        # ~20 MB: two full 8 MiB chunks and the rest as the final one.
+        self.q(f"COPY (SELECT i AS id, repeat('x', 100) AS pad FROM range(190000) t(i)) TO '{self.base}/out/three.csv'")
+        size = os.path.getsize(os.path.join(self.root, "out", "three.csv"))
+        self.assertGreater(size, 2 * 8 * 1024 * 1024)
+        self.assertLessEqual(size, 3 * 8 * 1024 * 1024)
+        m = self.snapshot()
+        self.assertEqual(m["fs_upload_chunks_total"], 3)
+        self.assertEqual(m["fs_upload_finish_total"], 1)
+        self.assertEqual(m["fs_upload_abort_total"], 0)
+        self.assertEqual(m["fs_open_total"], 1)
+        self.assertGreater(m["fs_write_total"], 0)
+        # The agent takes the final chunk with the finish request.
+        self.assertEqual(m["endpoint_upload_chunk_requests_total"], 2)
+        self.assertEqual(m["endpoint_upload_finish_requests_total"], 1)
+
+    def test_rejected_upload_counts_an_abort(self):
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        os.makedirs(os.path.join(root, "out"))
+        agent = Agent(AGENT_BIN, root, extra_args=["--max-upload-mb", "10"])
+        try:
+            self.con.execute("SET cloudfs_metrics = true")
+            self.assertFails(
+                f"COPY (SELECT i AS id, repeat('x', 100) AS pad FROM range(300000) t(i)) TO '{agent.base}/out/big.csv'",
+                "413",
+            )
+            m = self.snapshot()
+            self.assertEqual(m["fs_upload_abort_total"], 1)
+            self.assertEqual(m["fs_upload_finish_total"], 0)
+        finally:
+            agent.stop()
+
+    def test_no_path_or_url_in_the_keys(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q(f"SELECT content FROM read_blob('{self.base}/blob.bin')")
+        self.q(f"SELECT * FROM glob('{self.base}/*.parquet')")
+        self.q(f"COPY (SELECT 1 AS n) TO '{self.base}/out/one.csv'")
+        m = self.snapshot()
+        self.assertGreater(m["fs_glob_total"], 0)
+        for key in m:
+            self.assertRegex(key, r"^[a-z0-9_]+$")
+            for fragment in ("blob", "parquet", "127", str(self.agent.port)):
+                self.assertNotIn(fragment, key)
+
+
+class CacheMetricsTest(MetricsBase):
+    """The CloudCache in the metrics snapshot: the cache_ keys, cold and warm runs (#70)."""
+
+    def cache(self):
+        return {k: v for k, v in self.snapshot().items() if k.startswith("cache_")}
+
+    def cold(self):
+        self.q("SELECT cloudfs_clear_cache()")
+        self.q("SELECT cloudfs_metrics_reset()")
+
+    def test_cold_then_warm(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.cold()
+        self.assertTrue(all(v == 0 for v in self.cache().values()))
+        self.read()
+        cold = self.cache()
+        self.assertGreater(cold["cache_metadata_misses_total"], 0)
+        self.assertGreater(cold["cache_root_misses_total"], 0)
+        self.assertEqual(cold["cache_metadata_hits_total"], 0)
+        self.q("SELECT cloudfs_metrics_reset()")
+        self.read()
+        warm = self.cache()
+        self.assertGreater(warm["cache_metadata_hits_total"], 0)
+        self.assertGreater(warm["cache_root_hits_total"], 0)
+        self.assertEqual(warm["cache_metadata_misses_total"], 0)
+        self.assertEqual(warm["cache_root_misses_total"], 0)
+
+    def test_cold_runs_count_the_same(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        runs = []
+        for _ in range(2):
+            self.cold()
+            self.read()
+            runs.append(self.cache())
+        self.assertEqual(len(runs[0]), 16, runs[0])
+        self.assertGreater(runs[0]["cache_metadata_misses_total"], 0)
+        self.assertEqual(runs[0], runs[1])
+
+    def test_clear_cache_counts_as_an_invalidation(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.q("SELECT cloudfs_clear_cache('vfs')")
+        m = self.cache()
+        self.assertEqual(m["cache_clear_all_total"], 1)
+        self.assertEqual(m["cache_clear_scheme_total"], 1)
+
+    def test_a_write_invalidates_its_path(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q(f"COPY (SELECT 1 AS n) TO '{self.base}/written.csv'")
+        self.assertGreater(self.cache()["cache_invalidate_item_total"], 0)
 
 
 class MockAgent:

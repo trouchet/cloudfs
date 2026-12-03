@@ -320,8 +320,9 @@ static void LoadInternal(ExtensionLoader& loader) {
         SetScope::GLOBAL);
     DBConfig::GetConfig(db).AddExtensionOption(
         CloudFileSystem::kMetricsSetting,
-        "Count the HTTP requests of every scheme (experimental, for benchmarks): read them with "
-        "cloudfs_metrics_snapshot(), zero them with cloudfs_metrics_reset()",
+        "Count the HTTP requests of every scheme, the file system operations and the metadata "
+        "cache lookups (experimental, for benchmarks): read them with cloudfs_metrics_snapshot(), "
+        "zero them with cloudfs_metrics_reset()",
         LogicalType::BOOLEAN, Value::BOOLEAN(false), SetMetrics, SetScope::GLOBAL);
 
     // ── 3. Register secret types for each provider ────────────────────────────
