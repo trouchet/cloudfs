@@ -312,6 +312,12 @@ paths disagreeing, a dataset that does not match its manifest, a workload
 error), never because of a performance number: hosted runners are too noisy for
 that. It takes about 5 minutes and times out at 10.
 
+Longer benchmarks (Standard and Stress profiles, fault injection, any workload)
+run in a separate workflow, *Benchmark* (`.github/workflows/benchmark.yml`), by
+hand or every Monday. It is not part of pull requests or of *CI result* and
+gates nothing; see "Running benchmarks" in
+[benchmarks/README.md](../benchmarks/README.md#running-benchmarks).
+
 Every push to `main` and every tag builds all ten platforms. To build all of
 them on a pull request:
 

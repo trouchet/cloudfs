@@ -7,6 +7,14 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: a *Benchmark* workflow, run by hand with a profile, workloads,
+  scenario, access paths and an optional earlier run to compare with, and every
+  Monday on the Standard profile in the main repository only. It runs,
+  summarizes and reports each workload (`.github/scripts/bench_run.sh`, usable
+  locally) and keeps `results/` as the `bench-results` artifact; it gates
+  nothing. `benchmarks/README.md` gains step-by-step local and remote (VPS)
+  runbooks, how to read the results, their limitations and where release results
+  are kept (#92).
 - Benchmarks: `python -m benchmarks report results/<run-id>` writes `report.md`
   with the ten sections of RFC-BENCH-001 §12 (environment, baselines, latency,
   throughput, requests and bytes, retries and throttling, resources, integrity,
