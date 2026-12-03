@@ -1,6 +1,7 @@
 #include "providers/gdrive_backend.hpp"
 
 #include "core/cloud_http.hpp"
+#include "core/provider_error.hpp"
 
 #include <sstream>
 
@@ -86,7 +87,7 @@ bool GDriveBackend::ResolvePathWalk(const std::string& start_folder_id,
                     kItemFields);
         auto resp = http_.Get(q_url, tok);
         if (!resp.ok()) {
-            err = "walk failed at '" + seg + "': " + std::to_string(resp.status);
+            err = ProviderError("gdrive", "lookup of '" + seg + "'", resp);
             return false;
         }
 
@@ -151,7 +152,7 @@ bool GDriveBackend::ListFolder(const std::string& root, const std::string& folde
         ListUrl(DriveLiteral(folder_id) + " in parents and trashed = false", kPageFields, cursor);
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
-        err = "list failed " + std::to_string(resp.status);
+        err = ProviderError("gdrive", "list", resp);
         return false;
     }
     for (auto& j : JsonUtil::GetArray(resp.body, "files")) {
@@ -179,7 +180,7 @@ bool GDriveBackend::FindChildByName(const std::string& parent_id, const std::str
                 kItemFields);
     auto resp = http_.Get(q_url, tok);
     if (!resp.ok()) {
-        err = "lookup of '" + name + "' failed (" + resp.StatusLine() + ")";
+        err = ProviderError("gdrive", "lookup of '" + name + "'", resp);
         return false;
     }
     auto files = JsonUtil::GetArray(resp.body, "files");
@@ -242,8 +243,7 @@ bool GDriveBackend::CreateUploadSession(const std::string& root, const std::stri
     }
     auto resp = http_.Execute(req);
     if (resp.status != 200) {
-        err = std::string(exists ? "initiate overwrite failed (" : "initiate upload failed (") +
-              resp.StatusLine() + ")";
+        err = ProviderError("gdrive", exists ? "initiate overwrite" : "initiate upload", resp);
         return false;
     }
 
@@ -269,7 +269,7 @@ bool GDriveBackend::UploadChunk(const CloudUploadSession& s, const char* data, i
     auto resp = http_.Put(s.upload_url, data, sz, hdrs);
     if (resp.status == 200 || resp.status == 201 || resp.status == 308)
         return true;
-    err = "uploadChunk " + std::to_string(resp.status);
+    err = ProviderError("gdrive", "upload chunk", resp);
     return false;
 }
 
@@ -277,7 +277,7 @@ bool GDriveBackend::DeleteItem(const std::string&, const std::string& id, const 
                                std::string& err) {
     auto resp = http_.Delete(kApiBase + "/files/" + id + "?supportsAllDrives=true", tok);
     if (resp.status != 204) {
-        err = "delete failed " + std::to_string(resp.status);
+        err = ProviderError("gdrive", "delete", resp);
         return false;
     }
     return true;
@@ -308,7 +308,7 @@ bool GDriveBackend::CreateFolder(const std::string&, const std::string& parent_i
                        JsonUtil::Quote(parent_id) + "]}";
     auto resp = http_.Post(url, tok, body);
     if (!resp.ok()) {
-        err = "createFolder failed (" + resp.StatusLine() + ")";
+        err = ProviderError("gdrive", "createFolder", resp);
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");
@@ -325,7 +325,7 @@ bool GDriveBackend::MoveItem(const std::string&, const CloudItem& src_item,
         kApiBase + "/files/" + src_item.id + "?fields=parents&supportsAllDrives=true";
     auto meta_resp = http_.Get(meta_url, tok);
     if (!meta_resp.ok()) {
-        err = "move: failed to fetch file metadata (" + std::to_string(meta_resp.status) + ")";
+        err = ProviderError("gdrive", "move (reading the parents)", meta_resp);
         return false;
     }
     std::string remove_parents;
@@ -340,7 +340,7 @@ bool GDriveBackend::MoveItem(const std::string&, const CloudItem& src_item,
     std::string body = "{\"name\":\"" + JsonUtil::EscapeJsonString(dst_name) + "\"}";
     auto resp = http_.Patch(url, tok, body);
     if (!resp.ok()) {
-        err = "move failed (" + std::to_string(resp.status) + ")";
+        err = ProviderError("gdrive", "move", resp);
         return false;
     }
     return true;
@@ -354,7 +354,7 @@ bool GDriveBackend::AbortUpload(const CloudUploadSession& session, const std::st
     auto resp = http_.Delete(session.upload_url, tok);
     // 499 = session already completed/expired per Google API
     if (resp.status != 204 && resp.status != 499) {
-        err = "abort upload failed (" + std::to_string(resp.status) + ")";
+        err = ProviderError("gdrive", "abort upload", resp);
         return false;
     }
     return true;

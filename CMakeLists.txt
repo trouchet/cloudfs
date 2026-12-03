@@ -30,7 +30,8 @@ set(CORE_SOURCES
     src/core/cloud_glob.cpp
     src/core/cloud_secret.cpp
     src/core/cloud_table_functions.cpp
-    src/core/cloud_loopback.cpp)
+    src/core/cloud_loopback.cpp
+    src/core/provider_error.cpp)
 
 set(PROVIDER_SOURCES
     src/providers/sharepoint/sharepoint_backend.cpp
