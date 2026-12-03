@@ -147,8 +147,8 @@ jobs:
           restore-keys: ccache-extension-unit-${{ steps.duckdb.outputs.sha }}-
       - name: Build the static extension and libduckdb
         run: make release
-      - name: Upload, OAuth persistence and cache identity tests
-        run: make -C test/cpp upload oauth cache
+      - name: Upload, OAuth persistence, cache identity and read retry tests
+        run: make -C test/cpp upload oauth cache read
       - name: ccache statistics
         if: always()
         run: ccache --show-stats
