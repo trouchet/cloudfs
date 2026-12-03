@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/trouchet/cloudfs/benchmarks/schema/result-1.1.json",
+  "title": "CloudFS benchmark result, schema version 1.1",
+  "description": "A run directory holds run.json (one 'run' document) and samples.jsonl (one 'sample' document per line, measured iterations only). Validate each document against its definition in $defs. Any new field means a new schema version. 1.1 adds the topology and access paths of a run and, on access paths, the path, dataset manifest SHA-256, logical result and HTTP metrics of each sample (BENCH-005A).",
+  "oneOf": [
+    {"$ref": "#/$defs/run"},
+    {"$ref": "#/$defs/sample"}
+  ],
+  "$defs": {
+    "run_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$"
+    },
+    "timestamp": {
+      "description": "UTC, ISO 8601, microseconds.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run": {
+      "description": "run.json: what was run, with what, and whether its samples may be aggregated.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version", "kind", "run_id", "benchmark_version", "cloudfs_commit_sha", "cloudfs_worktree_dirty",
+        "versions", "scenario", "profile", "workload_id", "concurrency", "threads", "cache_state",
+        "warmup_iterations", "samples_planned", "samples_recorded", "params", "config_source",
+        "started_at", "finished_at", "status", "invalid_reasons", "topology", "paths"
+      ],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "kind": {"const": "run"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "benchmark_version": {"$ref": "#/$defs/name"},
+        "cloudfs_commit_sha": {
+          "description": "git HEAD of the CloudFS checkout the runner ran from; null when it is not a git checkout.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "cloudfs_worktree_dirty": {
+          "description": "Whether that checkout had uncommitted changes; null when unknown.",
+          "type": ["boolean", "null"]
+        },
+        "versions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["python", "duckdb", "cloudfs", "platform"],
+          "properties": {
+            "python": {"$ref": "#/$defs/name"},
+            "duckdb": {"description": "Installed duckdb Python package; null when absent.", "type": ["string", "null"]},
+            "cloudfs": {"description": "Extension version from description.yml; null when unknown.", "type": ["string", "null"]},
+            "platform": {"$ref": "#/$defs/name"}
+          }
+        },
+        "scenario": {"$ref": "#/$defs/name"},
+        "profile": {"$ref": "#/$defs/name"},
+        "workload_id": {"$ref": "#/$defs/name"},
+        "concurrency": {"type": "integer", "minimum": 1},
+        "threads": {"type": "integer", "minimum": 1},
+        "cache_state": {"enum": ["cold", "warm"]},
+        "warmup_iterations": {"description": "Run and discarded; never in samples.jsonl.", "type": "integer", "minimum": 0},
+        "samples_planned": {"type": "integer", "minimum": 1},
+        "samples_recorded": {"description": "Lines written to samples.jsonl.", "type": "integer", "minimum": 0},
+        "params": {"description": "The scenario's workload parameters.", "type": "object"},
+        "config_source": {"$ref": "#/$defs/name"},
+        "started_at": {"$ref": "#/$defs/timestamp"},
+        "finished_at": {
+          "description": "null while the run is in progress.",
+          "type": ["string", "null"],
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$"
+        },
+        "status": {
+          "description": "'running' until the run ends; a run left 'running' was killed. Only 'valid' runs may be aggregated.",
+          "enum": ["running", "valid", "invalid"]
+        },
+        "invalid_reasons": {"type": "array", "items": {"type": "string"}},
+        "topology": {"description": "How the workload reached CloudFS; environment.json has the details.", "enum": ["none", "vfs-local", "vfs-remote"]},
+        "paths": {
+          "description": "Access paths (benchmarks/paths.py) the samples alternate between, in order; empty for a workload without paths. samples_planned is the profile's samples times their number.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/name"}
+        }
+      }
+    },
+    "sample": {
+      "description": "One measured iteration (a line of samples.jsonl).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "kind", "run_id", "index", "started_at", "duration_ns", "correctness", "metrics"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "kind": {"const": "sample"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "index": {"description": "0-based among measured iterations.", "type": "integer", "minimum": 0},
+        "started_at": {"$ref": "#/$defs/timestamp"},
+        "duration_ns": {"description": "Wall time of run_sample, monotonic clock.", "type": "integer", "minimum": 0},
+        "correctness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["passed", "detail"],
+          "properties": {
+            "passed": {"type": "boolean"},
+            "detail": {"type": ["string", "null"]}
+          }
+        },
+        "metrics": {
+          "description": "Numeric metrics the workload attached to this iteration.",
+          "type": "object",
+          "additionalProperties": {"type": "number"}
+        },
+        "path": {"description": "The access path of this iteration; present only when the run has paths.", "$ref": "#/$defs/name"},
+        "dataset_manifest_sha256": {
+          "description": "SHA-256 of the dataset's manifest.json as read through the path.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "result": {
+          "description": "The logical result of the iteration; identical on every path of a valid run.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rows", "checksum"],
+          "properties": {
+            "rows": {"type": "integer", "minimum": 0},
+            "checksum": {"type": "string"}
+          }
+        },
+        "http_metrics": {
+          "description": "cloudfs_metrics_snapshot() of this iteration only (reset before it); absent on paths without HTTP metrics.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema_version", "metrics"],
+          "properties": {
+            "schema_version": {"type": "string"},
+            "metrics": {"type": "object", "additionalProperties": {"type": "integer"}}
+          }
+        }
+      }
+    }
+  }
+}

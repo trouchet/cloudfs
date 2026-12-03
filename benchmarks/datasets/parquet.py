@@ -137,14 +137,18 @@ def inspect(path, con=None):
     return {"rows": rows, "columns": columns, "row_groups": row_groups, "compressions": codecs}
 
 
+# The logical checksum over the rows ``t`` of a Parquet file: shared with the
+# parquet-full-scan workload, so the value it computes through any access path
+# is comparable with the manifest's.
+LOGICAL_CHECKSUM_EXPR = "md5(string_agg(md5(CAST(t AS VARCHAR)), '' ORDER BY t.id))"
+
+
 def logical_checksum(path, con=None):
     """MD5 of the rows of a Parquet file in ``id`` order; independent of how the bytes were encoded."""
     own = con is None
     con = con or _connect()
     try:
-        return con.execute(
-            f"SELECT md5(string_agg(md5(CAST(t AS VARCHAR)), '' ORDER BY t.id)) FROM read_parquet({_quote(path)}) t"
-        ).fetchone()[0]
+        return con.execute(f"SELECT {LOGICAL_CHECKSUM_EXPR} FROM read_parquet({_quote(path)}) t").fetchone()[0]
     finally:
         if own:
             con.close()

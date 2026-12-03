@@ -36,6 +36,10 @@ number of values it was computed from (``n``):
 each numeric metric the workload recorded, over the samples that have it.
 ``throughput`` divides the iteration count and each metric's total by the sum of
 the sample durations (time spent in ``verify`` and warm-up is excluded).
+
+A run on access paths (BENCH-005A) is aggregated per path, in ``by_path``:
+L0 and L2 samples are never mixed into one statistic, so the top-level
+``duration_ns`` and ``throughput`` are then ``null`` and ``metrics`` empty.
 """
 
 import json
@@ -45,7 +49,7 @@ import statistics
 from benchmarks.runner import results, schema
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = "1.0"
+SUMMARY_SCHEMA_VERSION = "1.1"
 SUMMARY_SCHEMA_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schema", f"summary-{SUMMARY_SCHEMA_VERSION}.json"
 )
@@ -194,9 +198,19 @@ def summarize(run_dir):
         "duration_ns": None,
         "metrics": {},
         "throughput": None,
+        "by_path": None,
     }
     if summary["aggregated"]:
-        summary["duration_ns"], summary["metrics"], summary["throughput"] = _aggregate(samples)
+        if any("path" in s for s in samples):
+            by_path = {}
+            for s in samples:
+                by_path.setdefault(s.get("path"), []).append(s)
+            summary["by_path"] = {}
+            for path_id, group in by_path.items():
+                duration, metrics, throughput = _aggregate(group)
+                summary["by_path"][path_id] = {"duration_ns": duration, "metrics": metrics, "throughput": throughput}
+        else:
+            summary["duration_ns"], summary["metrics"], summary["throughput"] = _aggregate(samples)
     return summary
 
 

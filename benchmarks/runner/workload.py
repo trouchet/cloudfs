@@ -12,6 +12,13 @@ runner in this order::
 of the iteration (bytes read, requests, ...), return ``Output(value,
 metrics={...})`` instead; ``verify`` then receives ``value``.  ``verify``
 returns a ``Correctness``; one that did not pass makes the whole run invalid.
+
+A workload that sets ``uses_access_paths = True`` runs on the access paths of
+the run (``--path local,cloudfs-vfs``, see ``benchmarks/paths.py``): the
+runner calls ``run_sample`` once per path per iteration with ``ctx.path`` set,
+and ``run_sample`` returns a ``QueryResult`` (or an ``Output`` whose value is
+one).  The runner records its logical result in the sample, derives the
+throughput metrics from it and compares the results of every path.
 """
 
 import dataclasses
@@ -33,6 +40,22 @@ class Output:
     metrics: dict = dataclasses.field(default_factory=dict)
 
 
+@dataclasses.dataclass(frozen=True)
+class QueryResult:
+    """What a sample on an access path produced (BENCH-005A).
+
+    ``rows`` and ``checksum`` are the logical result, which must be identical
+    on every path; ``source_bytes`` is the size of the files the sample read
+    (the bytes transferred on a path without HTTP metrics);
+    ``time_to_first_row_ns`` is the time until ``fetchmany(1)`` returned.
+    """
+
+    rows: int
+    checksum: str
+    source_bytes: int = None
+    time_to_first_row_ns: int = None
+
+
 @dataclasses.dataclass
 class Context:
     """What a workload sees of the run.  ``state`` is free for the workload's use."""
@@ -50,6 +73,9 @@ class Context:
     # temp_directory): its peak size is sampled.  The scenario's temp_dir, or a
     # folder of workdir.
     temp_dir: str = None
+    # The paths.AccessPath of the current iteration, for workloads that use
+    # access paths; None otherwise.
+    path: object = None
 
 
 class Workload:
@@ -59,6 +85,9 @@ class Workload:
     # True when the workload loads the CloudFS extension: the run then refuses
     # to start without one ($CLOUDFS_EXTENSION or a build of the checkout).
     needs_extension = False
+    # True when the workload runs on access paths (ctx.path) and returns a
+    # QueryResult; such a workload needs at least one path, others accept none.
+    uses_access_paths = False
 
     def setup(self, ctx):
         pass
