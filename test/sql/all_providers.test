@@ -48,7 +48,17 @@ out of range 1-65535
 statement error
 SELECT * FROM 'sftp://example.com/f.csv';
 ----
-sftp URL must carry the user
+put it in the URL (sftp://user@host/path) or set USER on the secret
+
+# A secret's HOST restricts where its credentials are sent (#103).
+statement ok
+CREATE OR REPLACE SECRET sftp_url (TYPE sftp, PROVIDER password, PASSWORD 'x', USER 'me',
+    HOST 'files.example.com', SCOPE 'sftp://');
+
+statement error
+SELECT * FROM 'sftp://example.com/f.csv';
+----
+the secret is for HOST 'files.example.com', not for 'example.com'
 
 # SharePoint token secret
 statement ok

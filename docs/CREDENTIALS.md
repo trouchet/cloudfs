@@ -318,26 +318,27 @@ access token**. The token works for your own account only and is short-lived
 | `agent`    | none                                | Uses the running `ssh-agent`         |
 | `password` | `PASSWORD`                          | Prefer a key where the server allows |
 
+Every provider also accepts:
+
+| Option | Meaning                                                                                                                 |
+| ------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `USER` | The user for URLs that name none: `sftp://host/path`. A user in the URL (`sftp://me@host/path`) takes precedence.       |
+| `HOST` | The only host the secret is sent to. A URL naming another host fails instead of offering this secret's key or password. |
+
 Generate a key pair with [`ssh-keygen`](https://man.openbsd.org/ssh-keygen) (it
 creates an Ed25519 key by default) and install the public key on the server. For
 `agent`, start [`ssh-agent`](https://man.openbsd.org/ssh-agent) and add the key
 with `ssh-add`; CloudFS finds the agent through `SSH_AUTH_SOCK`.
 
 ```sql
-CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '/home/me/.ssh/id_ed25519');
-SELECT * FROM 'sftp://me@server.example.com/data/file.parquet';
+CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '/home/me/.ssh/id_ed25519',
+                 USER 'me', HOST 'server.example.com');
+SELECT * FROM 'sftp://server.example.com/data/file.parquet';
 ```
 
-Two constraints worth knowing before you debug a failure:
-
-- **`KEY_PATH` needs its `.pub` beside it.** libssh2 reads the public key from
-  `<KEY_PATH>.pub`, so `/home/me/.ssh/id_ed25519` must have
-  `/home/me/.ssh/id_ed25519.pub` next to it. `ssh-keygen` writes both; if you
-  copied only the private key, regenerate the public one with
-  `ssh-keygen -y -f <key> > <key>.pub`.
-- **The user goes in the URL, not the secret.** `sftp://user@host[:port]/path`.
-  The `USER` and `HOST` options on the secret are accepted but not yet read
-  ([#103](https://github.com/trouchet/cloudfs/issues/103)).
+`KEY_PATH` may contain any character, `:` included
+(`C:\Users\me\.ssh\id_ed25519`). The public key is derived from the private one,
+so `<KEY_PATH>.pub` does not have to exist; when it does, it is used.
 
 ## VFS agent
 
