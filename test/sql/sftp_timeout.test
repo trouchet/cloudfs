@@ -1,0 +1,37 @@
+# name: test/sql/sftp_timeout.test
+# description: cloudfs_sftp_timeout, the seconds an SFTP connection may go without an answer (#104)
+# group: [sql]
+
+require cloudfs
+
+query I
+SELECT current_setting('cloudfs_sftp_timeout');
+----
+30
+
+statement ok
+SET cloudfs_sftp_timeout = 5;
+
+query I
+SELECT current_setting('cloudfs_sftp_timeout');
+----
+5
+
+statement ok
+RESET cloudfs_sftp_timeout;
+
+query I
+SELECT current_setting('cloudfs_sftp_timeout');
+----
+30
+
+statement error
+SET cloudfs_sftp_timeout = 0;
+----
+cloudfs_sftp_timeout must be at least 1
+
+# One value for the whole database: the SFTP connections are shared by its sessions.
+statement error
+SET SESSION cloudfs_sftp_timeout = 5;
+----
+SET GLOBAL
