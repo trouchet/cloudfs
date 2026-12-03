@@ -355,6 +355,38 @@ duration (on L2 the bytes received). On L2, `open_latency_ms` is the mean time
 CloudFS took to open the file (`fs_open` counters); on L0 use
 `time_to_first_row_ms`. CPU and memory are in `resources.json`.
 
+### W4: uploads
+
+Two workloads write one file with `COPY ... TO` on every path: `w4-upload`, a
+sequential upload of exactly `params.size_mib` MiB (default 1; 0 writes an empty
+file) of known content, and `w4-copy-parquet`, a `COPY` of a generated table of
+`params.rows` rows (default 1 000 000) to Parquet. With
+`params.overwrite = true` the destination already exists, larger and with other
+bytes, before each sample. The RFC sizes are 1, 16, 128 and 512 MiB; run the
+larger two by hand.
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload w4-upload --path local,cloudfs-vfs   # params = { size_mib = 128 }
+```
+
+The paths only read the dataset, so the file is written in a scratch folder of
+the dataset, `.bench-w4/<run id>/<path id>/`, removed when the run ends. It
+needs `vfs-local`: after each sample, untimed, the file is read back from the
+local disk (on L2 the agent's `--root`), and the result is its size and SHA-256.
+A sample fails if that is not the expected content, if anything else is left in
+the folder, or, on L2, if CloudFS did not finish exactly one upload or aborted
+one; so an incomplete upload never counts as a success.
+
+Each sample records `file_bytes` and `bytes_written`; `mib_per_second` is the
+bytes sent over the duration (on L2 `bytes_sent`, the snapshot's
+`request_bytes_sent`). On L2 it also records `upload_chunks` and their mean size
+`upload_chunk_bytes` (8 MiB chunks to the agent), `upload_finish_ms` (the
+finish, final chunk included), `upload_finishes` and `upload_aborts`. The peak
+memory of the client and the agent and the peak size of DuckDB's
+`temp_directory`, where CloudFS spools uploads that need their size up front,
+come from the resource sampler (`resources.*`).
+
 ## Summaries
 
 ```bash
