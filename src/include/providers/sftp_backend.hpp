@@ -19,6 +19,7 @@ namespace duckdb {
 // URL format:
 //   sftp://user@hostname/absolute/path/to/file.parquet
 //   sftp://user@hostname:2222/path/to/file.parquet   (custom port)
+//   sftp://hostname/path/to/file.parquet             (user from the secret's USER)
 //   sftp://ec2-user@54.123.0.1/home/ec2-user/data/*.parquet
 //
 // Works on any Linux/BSD VPS with sshd running — no extra software.
@@ -63,11 +64,11 @@ class SFTPBackend : public ICloudBackend {
         return caps;
     }
 
-    // sftp://user@host:port/path  →  root="user@host:port"  path="/path"
+    // sftp://[user@]host[:port]/path  →  root="[user@]host[:port]"  path="/path"
     bool ParseUrl(const std::string& url, std::string& out_root, std::string& out_path,
                   std::string& err) const override;
 
-    // root string → canonical "user@host:port" (no-op, already canonical)
+    // The root stays as written; GetConnection() completes it with the secret.
     bool ResolveRoot(const std::string& root, const std::string&, std::string& out_id,
                      std::string& err) override {
         out_id = root;
@@ -105,11 +106,10 @@ class SFTPBackend : public ICloudBackend {
                      std::string& err) override;
 
   private:
-    // Get or create an SSH+SFTP connection for a given root ("user@host:port")
-    SSHConnection& GetConnection(const std::string& root,
-                                 const std::string& token, // token = private_key_path:passphrase
+    // Get or create an SSH+SFTP connection for a root ("[user@]host[:port]")
+    // and a credential (an SFTPCredential joined into a string).
+    SSHConnection& GetConnection(const std::string& root, const std::string& token,
                                  std::string& err);
-    void CloseConnection(const std::string& root);
 
     std::unordered_map<std::string, SSHConnection> connections_;
     std::mutex conn_mutex_;
@@ -117,11 +117,8 @@ class SFTPBackend : public ICloudBackend {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SFTPAuth
-// token format (passed to GetAccessToken):
-//   "keyfile:/home/user/.ssh/id_rsa"              (private key, no passphrase)
-//   "keyfile:/home/user/.ssh/id_rsa:mypassphrase" (private key + passphrase)
-//   "agent:"                                       (use SSH agent)
-//   "password:mysecretpassword"                    (password auth — less secure)
+// Hands the backend the secret's options, an SFTPCredential joined into one
+// string (see providers/sftp_util.hpp).
 // ─────────────────────────────────────────────────────────────────────────────
 class SFTPAuth : public ICloudAuthProvider {
   public:

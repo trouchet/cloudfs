@@ -1,7 +1,8 @@
 // Tests for the write path of CloudFileSystem, driven through an in-memory
 // backend that requires the total size up front (the spooled upload path used
 // by OneDrive and SharePoint): chunk alignment, sequential-only writes, abort
-// on failure, empty files and destruction without Close().
+// on failure, empty files, destruction without Close() and removal of a file
+// that is being written.
 //
 // Needs a finished release build:  make release && make -C test/cpp upload
 
@@ -210,6 +211,23 @@ int main() {
         cfs->Write(*h, (void*)payload.data(), 100);
         h.reset();
         CHECK(fb->data.size() == 100);
+    }
+    { // 6. removing a file that is being written abandons the write (#102):
+      //    DuckDB removes the target of a failed COPY, then destroys the handle.
+        for (bool try_remove : {true, false}) {
+            fb->data.clear();
+            fb->log.clear();
+            fb->chunks = 0;
+            auto h = cfs->OpenFile("fake:///dir/f.bin", FileFlags::FILE_FLAGS_WRITE);
+            cfs->Write(*h, (void*)payload.data(), 100);
+            if (try_remove)
+                CHECK(cfs->TryRemoveFile("fake:///dir/f.bin")); // exists while being written
+            else
+                cfs->RemoveFile("fake:///dir/f.bin"); // must not throw "not found"
+            h.reset();
+            CHECK(fb->chunks == 0);
+            CHECK(fb->data.empty());
+        }
     }
     std::cout << (fails ? "FAILED" : "test_upload: all checks passed") << "\n";
     return fails ? 1 : 0;

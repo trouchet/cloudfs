@@ -51,6 +51,25 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- `sftp://`: a `COPY ... TO` that failed with `USE_TMP_FILE false` left a file
+  of the full size, its first ~100 MB all NUL bytes, in place of the target.
+  DuckDB removes the target of a failed `COPY` and only then closes the file,
+  which completed the upload and recreated it. Removing a file that is being
+  written now abandons the write first, as on a local disk, so nothing is left;
+  an SFTP chunk whose file is gone fails instead of recreating it, and a partial
+  file that cannot be removed is reported (#102).
+- `sftp://`: the secret's `USER` is used when the URL names no user
+  (`sftp://host/path`), and its `HOST`, when set, restricts the secret to that
+  host: a URL naming another host fails instead of being sent the key or
+  password. Both options used to be accepted and ignored (#103).
+- `sftp://`: a `KEY_PATH` containing `:` (a Windows path such as
+  `C:\Users\me\id_ed25519`) was split into a wrong path and passphrase, and a
+  key without `<KEY_PATH>.pub` beside it failed with "Unable to open public key
+  file". The public key is now derived from the private one when the file is
+  missing (#103).
+- `sftp://`: an SSH authentication failure names the user it tried, and an IPv6
+  literal in brackets (`sftp://me@[::1]:2222/x`) connects instead of failing
+  name resolution (#103).
 - `ls()` and `du()` fetch the access token for every page instead of reusing the
   one captured when the query was bound, so a long recursive listing survives a
   token refresh and a prepared statement uses the current secret (#62).
