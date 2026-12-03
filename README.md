@@ -359,15 +359,67 @@ the URL:
 Entries of a dropped secret are not used again unless a secret with the same
 name and options is created; otherwise they expire with their lifetime.
 
+### Write Semantics
+
+Writes are sequential: CloudFS streams a file to the server as DuckDB writes it,
+and rejects random-access writes. On `vfs://`, `vfs+tls://` and `sftp://` the
+upload writes the destination file itself, so the file is **not** atomic and
+other readers can see it while it is being written:
+
+| Moment                        | `vfs://` / `vfs+tls://` (cloudfs-agent)                                                                                          | `sftp://`                                                                                      |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Up to 8 MiB written           | nothing on the server yet                                                                                                        | nothing on the server yet                                                                      |
+| More than 8 MiB written       | the file is created (truncated to 0 bytes if it existed) and grows in 8 MiB chunks                                               | the file is opened with `CREAT \| TRUNC` and grows in 4 MiB chunks                             |
+| Close                         | the last chunk is sent; the file has its final size                                                                              | the last chunk is sent; the file has its final size                                            |
+| Failure or interrupted query  | the agent removes the partial file (`/v1/upload/abort`)                                                                          | CloudFS removes the partial file                                                               |
+| File removed during the write | through CloudFS: the upload is aborted; by another process: the agent keeps writing to the removed file, which does not reappear | the next chunk fails; the file is not recreated full of NUL bytes                              |
+| Move over an existing file    | atomic (`rename` on the agent's host)                                                                                            | atomic with `posix-rename@openssh.com` (libssh2 ≥ 1.11.1); otherwise a swap through a backup\* |
+| Size limit                    | the agent's `--max-upload-mb` (default 10240); a larger upload is refused and removed                                            | none from CloudFS                                                                              |
+
+\* The swap renames the existing file to a hidden `.<name>.cloudfs-old-<random>`
+backup, moves the new file into place, then removes the backup. For a moment the
+destination does not exist; if the move fails, the backup is restored.
+
+`FileSync()` does nothing: there is no way to make part of an upload durable
+before it is closed.
+
+**Overwriting with `COPY`.** When the target already exists, DuckDB writes to
+`tmp_<name>` in the same folder and moves it over the target at the end
+(`USE_TMP_FILE`, on by default for a single existing file). The move is the
+atomic step above, so readers see either the old file or the new one, and a
+failed `COPY` leaves the old file untouched:
+
+```sql
+COPY t TO 'sftp://user@host/data/out.parquet';                        -- old file kept on failure
+COPY t TO 'sftp://user@host/data/out.parquet' (USE_TMP_FILE false);   -- truncated in place
+```
+
+With `USE_TMP_FILE false`, and for new files, partitioned writes and
+`PER_THREAD_OUTPUT`, the target itself is written; a failed `COPY` removes it,
+including the old contents of a file it was overwriting. This matches what
+DuckDB does on the local file system.
+
+SharePoint, OneDrive, Google Drive and Dropbox use resumable upload sessions:
+the file appears only when the last chunk is committed, and an aborted session
+leaves nothing behind.
+
+The integration suites check this behaviour: `UploadVisibilityTest` and
+`FailingWriteTest` in `test/test_suite.py` (VFS), and
+`test_overwrite_existing_file`, `test_overwrite_without_tmp_file`,
+`test_failed_copy_keeps_existing_file` and
+`test_failed_copy_without_tmp_file_leaves_nothing` in `test/test_sftp_suite.py`.
+
 ## ⚠️ Known Limitations
 
 - **Google service accounts can only write into shared drives.** They can read
   anything shared with them, but Google gives them no storage of their own.
-- **Only the VFS backend is tested end to end.** The SharePoint, OneDrive,
-  Google Drive, Dropbox and SFTP backends are covered by unit tests of their
-  shared code paths, not by tests against the real services.
-- **Writes are sequential.** A file is uploaded as it is written and becomes
-  visible when it is closed; random-access writes are rejected.
+- **Only the VFS and SFTP backends are tested end to end** (against
+  cloudfs-agent and an OpenSSH server). The SharePoint, OneDrive, Google Drive
+  and Dropbox backends are covered by unit tests of their shared code paths, not
+  by tests against the real services.
+- **Writes are sequential and, on `vfs://` and `sftp://`, not atomic.** Random
+  access writes are rejected, and a file larger than 8 MiB is visible while it
+  is being written. See [Write Semantics](#write-semantics).
 - **Persistent secrets are stored unencrypted** by DuckDB, including the OAuth
   refresh token CloudFS keeps for persistent `oauth` secrets (opt out with
   `PERSIST_TOKEN false`). See

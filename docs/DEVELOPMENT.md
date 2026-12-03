@@ -8,6 +8,7 @@
 - [Pre-commit Hooks](#pre-commit-hooks)
 - [Testing](#testing)
 - [Continuous Integration](#continuous-integration)
+- [Releasing](#releasing)
 - [Common Tasks](#common-tasks)
 
 ______________________________________________________________________
@@ -317,6 +318,53 @@ it. It is the one check to require if `main` gets branch protection.
 When you add a directory, add a rule for it to `ci_changes.py` and a test to
 `.github/scripts/test_ci_changes.py`
 (`python -m unittest discover -s .github/scripts -p 'test_*.py'`).
+
+______________________________________________________________________
+
+## 📦 Releasing
+
+`INSTALL cloudfs FROM community` installs whatever the
+[duckdb/community-extensions](https://github.com/duckdb/community-extensions)
+registry builds from its copy of `description.yml`, at the commit named by
+`repo.ref`. That copy changes only through a pull request to the registry, so a
+tag here does not publish anything by itself.
+
+1. **Prepare the version on `main`.** Set the new version in all four places:
+
+   - `description.yml` (`extension.version`, without the `v`)
+   - `extension_config.cmake` (`EXTENSION_VERSION`, with the `v`)
+   - the fallback in `src/extension/cloudfs_extension.cpp`, returned by
+     `cloudfs_version()`
+   - `flagVersion` in `agent/main.go`
+
+   In `CHANGELOG.md`, rename `## Unreleased` to the version and date, and start
+   a new empty `## Unreleased`. Merge this through a pull request.
+
+1. **Tag the merge commit** and push the tag: `git tag -a vX.Y.Z -m vX.Y.Z` and
+   `git push origin vX.Y.Z`. The tag builds all ten platforms; wait for the
+   pipeline to pass.
+
+1. **Point `description.yml` at the tag.** Set `repo.ref` to the commit the tag
+   points to (`git rev-parse vX.Y.Z^{commit}`), keeping the
+   `# pragma: allowlist secret` comment, and merge that through a pull request.
+   `repo.ref` cannot point at the tag's own commit before it exists, which is
+   why this is a separate step. Check that `extension.version` and `repo.ref`
+   describe the same release: `git describe --tags <ref>` must print `vX.Y.Z`.
+
+1. **Open a pull request to the registry** that replaces
+   `extensions/cloudfs/description.yml` with this repository's file. The
+   registry builds every platform from `repo.ref`.
+
+1. **Verify the published build** once the registry pull request is merged, in a
+   clean DuckDB of the version the registry builds for:
+
+   ```sql
+   FORCE INSTALL cloudfs FROM community;
+   LOAD cloudfs;
+   SELECT cloudfs_version();  -- must print vX.Y.Z
+   ```
+
+   Record the result in the release notes.
 
 ______________________________________________________________________
 
