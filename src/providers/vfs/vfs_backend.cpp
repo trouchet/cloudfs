@@ -1,20 +1,15 @@
 #include "providers/vfs_backend.hpp"
 
 #include "core/cloud_http.hpp"
+#include "core/provider_error.hpp"
 
 namespace duckdb {
 
-// "<what> failed (<status>): <agent message>".  The agent answers errors with a
-// one-line plain-text reason (http.Error), which is what the user needs to see.
+// "vfs <what> failed (HTTP <status>): <agent message>".  The agent answers
+// errors with a one-line plain-text reason (http.Error), which is what the
+// user needs to see.
 static std::string AgentError(const std::string& what, const HttpResponse& resp) {
-    std::string msg = what + " failed (" + resp.StatusLine() + ")";
-    std::string reason = resp.body.substr(0, 200);
-    while (!reason.empty() &&
-           (reason.back() == '\n' || reason.back() == '\r' || reason.back() == ' '))
-        reason.pop_back();
-    if (!reason.empty())
-        msg += ": " + reason;
-    return msg;
+    return ProviderError("vfs", what, resp);
 }
 
 // ─── Requests ─────────────────────────────────────────────────────────────────
@@ -85,7 +80,7 @@ bool VFSBackend::Stat(const std::string& root, const std::string& path, const st
         return false;
     }
     if (!resp.ok()) {
-        err = "stat failed (" + resp.StatusLine() + ")";
+        err = AgentError("stat", resp);
         return false;
     }
     out = ParseItem(resp.body);
@@ -198,7 +193,7 @@ bool VFSBackend::MoveItem(const std::string& root, const CloudItem& src_item,
     std::string body = JsonUtil::MakeObject({{"from", src_item.id}, {"to", dst_path}});
     auto resp = Send(Request("POST", root + "/v1/move", body), token);
     if (!resp.ok()) {
-        err = "move failed (" + std::to_string(resp.status) + ")";
+        err = AgentError("move", resp);
         return false;
     }
     return true;
@@ -245,7 +240,7 @@ bool VFSBackend::AbortUpload(const CloudUploadSession& session, const std::strin
                       UrlUtil::BuildQuery({{"session", session.item_id}});
     auto resp = Send(Request("DELETE", url), token);
     if (resp.status != 204 && resp.status != 200 && resp.status != 404) {
-        err = "abort upload failed (" + std::to_string(resp.status) + ")";
+        err = AgentError("abort upload", resp);
         return false;
     }
     return true;

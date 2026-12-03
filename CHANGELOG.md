@@ -91,6 +91,24 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- Error messages of SharePoint, OneDrive, Google Drive, Dropbox and VFS requests
+  now have one form,
+  `<provider> <operation> failed (HTTP <status>): <provider code>: <message>`,
+  with the provider's own code taken from the response: Graph `error.code` (and
+  `innerError.code`), Google `error.errors[].reason` (such as
+  `insufficientFilePermissions` or `userRateLimitExceeded`), Dropbox
+  `error_summary`. Many used to say only `stat failed 403`, `list failed` or
+  `uploadChunk 400`. A failed range read keeps the provider's code as well. A
+  401 or 403 adds what to do (renew the credentials; grant the permission or
+  consent; share the file) and a link to the provider's section of
+  [Getting Credentials](docs/CREDENTIALS.md); a Google 403 that is a rate limit
+  says so instead (#64).
+- Dropbox: a `get_metadata` 409 other than `path/not_found` (such as
+  `path/restricted_content` or `path/malformed_path`) was reported as a missing
+  file, so a write said its parent folder did not exist. Only `path/not_found`
+  means missing now; other errors are reported as they are (#64).
+- SharePoint: a failed `get drive` request showed the status and body of the
+  site request before it, which had succeeded (#64).
 - `sftp://` failed, or crashed the process, as soon as DuckDB read from more
   than one thread: every thread used the one libssh2 session of the server at
   the same time, which libssh2 does not allow. `read_parquet` failed with

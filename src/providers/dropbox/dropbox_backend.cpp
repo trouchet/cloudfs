@@ -1,6 +1,7 @@
 #include "providers/dropbox_backend.hpp"
 
 #include "core/cloud_http.hpp"
+#include "core/provider_error.hpp"
 
 #include <sstream>
 
@@ -61,12 +62,16 @@ bool DropboxBackend::Stat(const std::string&, const std::string& path, const std
     req.headers["Content-Type"] = "application/json";
     req.body = "{\"path\":" + JsonUtil::Quote(path) + "}";
     auto resp = http_.Execute(req);
-    if (resp.status == 409) {
+    // Dropbox answers every endpoint-specific error with 409; only
+    // path/not_found means the item is missing (the summary is documented as
+    // prefix-matchable).  path/restricted_content, path/malformed_path, ...
+    // are errors to report, not a missing file.
+    if (resp.status == 409 && ProviderErrorCode(resp.body).rfind("path/not_found", 0) == 0) {
         err = CloudError::NotFound(path);
         return false;
     }
     if (!resp.ok()) {
-        err = "stat failed " + std::to_string(resp.status);
+        err = ProviderError("dropbox", "get_metadata", resp);
         return false;
     }
     out = ParseMetadata(resp.body);
@@ -107,7 +112,7 @@ bool DropboxBackend::RefreshDownloadUrl(const CloudItem& item, const std::string
     req.body = "{\"path\":" + JsonUtil::Quote(item.path) + "}";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "dropbox get_temporary_link failed (" + resp.Describe() + ")";
+        err = ProviderError("dropbox", "get_temporary_link", resp);
         return false;
     }
     out_url = JsonUtil::GetString(resp.body, "link");
@@ -135,7 +140,7 @@ bool DropboxBackend::ListFolder(const std::string&, const std::string& folder_id
 
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "list_folder failed " + std::to_string(resp.status);
+        err = ProviderError("dropbox", "list_folder", resp);
         return false;
     }
 
@@ -164,7 +169,7 @@ bool DropboxBackend::ListFolderRecursive(const std::string& root, const std::str
     do {
         auto resp = http_.Execute(req);
         if (!resp.ok()) {
-            err = "dropbox list_folder recursive failed (" + resp.Describe() + ")";
+            err = ProviderError("dropbox", "list_folder recursive", resp);
             return false;
         }
         for (auto& j : JsonUtil::GetArray(resp.body, "entries"))
@@ -190,7 +195,7 @@ bool DropboxBackend::CreateUploadSession(const std::string&, const std::string& 
     req.body = "";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "dropbox upload_session/start failed (" + resp.Describe() + ")";
+        err = ProviderError("dropbox", "upload_session/start", resp);
         return false;
     }
     out.upload_url = JsonUtil::GetString(resp.body, "session_id"); // store session_id here
@@ -227,7 +232,8 @@ bool DropboxBackend::UploadChunk(const CloudUploadSession& s, const char* data, 
 
     auto resp = http_.Execute(req);
     if (last ? (!resp.ok()) : (resp.status != 200 && resp.status != 200)) {
-        err = "uploadChunk " + std::to_string(resp.status);
+        err = ProviderError("dropbox", last ? "upload_session/finish" : "upload_session/append_v2",
+                            resp);
         return false;
     }
     return true;
@@ -243,7 +249,7 @@ bool DropboxBackend::DeleteItem(const std::string&, const std::string& id, const
     req.body = "{\"path\":" + JsonUtil::Quote(id) + "}";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "delete failed " + std::to_string(resp.status);
+        err = ProviderError("dropbox", "delete_v2", resp);
         return false;
     }
     return true;
@@ -260,7 +266,7 @@ bool DropboxBackend::CreateFolder(const std::string&, const std::string& parent_
     req.body = "{\"path\":" + JsonUtil::Quote(parent_id + "/" + name) + ",\"autorename\":false}";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "dropbox create_folder failed (" + resp.Describe() + ")";
+        err = ProviderError("dropbox", "create_folder_v2", resp);
         return false;
     }
     out.id = parent_id + "/" + name;
@@ -283,7 +289,7 @@ bool DropboxBackend::MoveItem(const std::string&, const CloudItem& src_item,
                "\"}";
     auto resp = http_.Execute(req);
     if (!resp.ok()) {
-        err = "move failed " + std::to_string(resp.status);
+        err = ProviderError("dropbox", "move_v2", resp);
         return false;
     }
     return true;
