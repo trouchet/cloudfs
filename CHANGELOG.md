@@ -7,6 +7,15 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W5 closed-loop concurrency. A scenario's `load` table (or
+  `--workers 1,2,4,8,16 --duration 10`) runs any workload in levels of
+  concurrent worker processes, each with its own DuckDB, on every access path.
+  Each level records its throughput, failure rate, latency percentiles (only
+  with enough operations) and the resources of every process; every operation
+  goes to `ops.jsonl`. Guardrails on error rate, p95 latency and agent and
+  worker memory, plus level timeouts, stop the load and record why (a `blocked`
+  run). New `w5-write` workload for concurrent writes. Result schema 1.2 and
+  summary schema 1.2 add the load fields (#83).
 - Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
   which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the

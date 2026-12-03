@@ -37,6 +37,10 @@ each numeric metric the workload recorded, over the samples that have it.
 ``throughput`` divides the iteration count and each metric's total by the sum of
 the sample durations (time spent in ``verify`` and warm-up is excluded).
 
+A W5 load run (BENCH-009A) is summarised per level and path in ``load``
+(``benchmarks/load/summary.py``), for a valid run and for one a guardrail
+blocked; its top-level statistics are null.
+
 A run on access paths (BENCH-005A) is aggregated per path, in ``by_path``:
 L0 and L2 samples are never mixed into one statistic, so the top-level
 ``duration_ns`` and ``throughput`` are then ``null`` and ``metrics`` empty.
@@ -49,7 +53,7 @@ import statistics
 from benchmarks.runner import results, schema
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = "1.1"
+SUMMARY_SCHEMA_VERSION = "1.2"
 SUMMARY_SCHEMA_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schema", f"summary-{SUMMARY_SCHEMA_VERSION}.json"
 )
@@ -199,8 +203,17 @@ def summarize(run_dir):
         "metrics": {},
         "throughput": None,
         "by_path": None,
+        "load": None,
     }
-    if summary["aggregated"]:
+    if run.get("load") is not None:
+        # W5 (BENCH-009A): one entry per level, never mixed into one statistic.
+        # A blocked run keeps the levels it ran, so the curve up to the
+        # guardrail stays visible; it is still not aggregated.
+        if classification in ("valid", "blocked"):
+            from benchmarks.load import summary as load_summary
+
+            summary["load"] = load_summary.summarize(run, samples, results.load_ops(run_dir), describe)
+    elif summary["aggregated"]:
         if any("path" in s for s in samples):
             by_path = {}
             for s in samples:

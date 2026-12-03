@@ -52,3 +52,21 @@ topology = "vfs-remote"
 [scenarios.vfs-local-proxy]
 topology = "vfs-local"
 faults = "../faultproxy/examples/throttle.toml"
+
+# BENCH-009A. W5 closed loop: every level of `workers` runs the workload in that
+# many worker processes (one DuckDB each) for duration_s; a guardrail that trips
+# stops the load and the run records why. Add `dataset = "<dir>"` for workloads
+# on access paths; --workers and --duration override the levels. What a level
+# observes is a limit of this environment, not a quota.
+[scenarios.w5-closed]
+topology = "vfs-local"
+
+[scenarios.w5-closed.load]
+workers = [1, 2, 4, 8, 16]
+duration_s = 10
+
+[scenarios.w5-closed.load.guardrails]
+max_error_rate = 0.05
+max_p95_ms = 10000
+max_agent_rss_mib = 2048
+max_worker_rss_mib = 4096

@@ -1,7 +1,8 @@
 """Execution of one run: warm-up, measured samples, integrity, result files.
 
-The loop is sequential (``concurrency = 1``); closed-loop workers come with
-BENCH-009A.  Only ``run_sample`` is timed, with the monotonic
+The loop is sequential (``concurrency = 1``); a scenario with a ``load``
+table runs concurrent workers instead (``benchmarks/load/closed_loop.py``,
+BENCH-009A).  Only ``run_sample`` is timed, with the monotonic
 ``time.perf_counter_ns``; ``verify`` and the writing of the sample are not.
 """
 
@@ -175,6 +176,10 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
     validated manifest and returned the same logical result.
     ``path_factory(ids)`` makes the path objects (default ``paths.create``).
     """
+    if cfg.load is not None:
+        from benchmarks.load import closed_loop  # W5: concurrent workers (BENCH-009A)
+
+        return closed_loop.run(cfg, wl, results_dir, provenance=provenance, path_factory=path_factory)
     check_paths(cfg, wl)
     prov = (provenance or results.provenance)()
     writer = results.RunWriter(results_dir)
@@ -203,6 +208,7 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
         "invalid_reasons": [],
         "topology": cfg.topology,
         "paths": list(cfg.paths),
+        "load": None,
     }
     writer.write_run(doc)
     reasons = doc["invalid_reasons"]

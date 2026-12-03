@@ -9,6 +9,8 @@ Usage::
         [--config my.toml] [--results-dir results]
     python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer --path cloudfs-vfs \\
         [--faults rules.toml]
+    python -m benchmarks run --config my.toml --scenario w5 --workload full-transfer --path cloudfs-vfs \\
+        [--workers 1,2,4,8,16] [--duration 10]
     python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 
 Exit status of ``run``: 0 for a valid run, 1 for an invalid run (integrity
@@ -27,6 +29,9 @@ import traceback
 
 from benchmarks import paths
 from benchmarks.faultproxy import rules as fault_rules
+from benchmarks.load import settings as load_settings
+from benchmarks.load import summary as load_summary
+from benchmarks.load import workloads as load_workloads  # noqa: F401 - registers the W5 workloads
 from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
 from benchmarks.workloads import analytical  # noqa: F401 - registers the W2 workloads
@@ -52,6 +57,11 @@ def _parser(registry):
         metavar="RULES",
         help="fault rules file (TOML) for the proxy in front of the agent; vfs-local scenarios only",
     )
+    run.add_argument(
+        "--workers",
+        help="comma-separated W5 load levels, e.g. 1,2,4,8,16: run concurrent workers (see the scenario's load table)",
+    )
+    run.add_argument("--duration", type=float, metavar="SECONDS", help="W5: length of each load level")
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
     summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
     summarize.add_argument("run_dirs", nargs="+", metavar="RUN_DIR", help="results/<run-id> directory")
@@ -70,6 +80,8 @@ def _summarize(run_dirs):
         print(path)
         with open(path, encoding="utf-8") as f:
             summary = json.load(f)
+        if summary.get("load"):
+            print(load_summary.format_table(summary))
         if summary["classification"] != "valid":
             status = 1
             print(f"{run_dir} is {summary['classification']}, not aggregated:", file=sys.stderr)
@@ -94,6 +106,14 @@ def main(argv=None, registry=None):
             cfg = dataclasses.replace(cfg, faults=os.path.abspath(args.faults))
         if cfg.faults is not None:
             fault_rules.load(cfg.faults)
+        if args.workers is not None or args.duration is not None:
+            workers = None
+            if args.workers is not None:
+                try:
+                    workers = [int(n) for n in args.workers.split(",") if n.strip()]
+                except ValueError:
+                    raise ValueError(f"--workers: expected comma-separated integers, got {args.workers!r}") from None
+            cfg = dataclasses.replace(cfg, load=load_settings.with_overrides(cfg.load, workers, args.duration))
         workload_cls = registry.get(args.workload)
         execute.check_paths(cfg, workload_cls)
     except (config.ConfigError, workload.UnknownWorkload, paths.UnknownPath, ValueError) as e:

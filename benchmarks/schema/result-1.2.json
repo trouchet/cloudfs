@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/trouchet/cloudfs/benchmarks/schema/result-1.2.json",
+  "title": "CloudFS benchmark result, schema version 1.2",
+  "description": "A run directory holds run.json (one 'run' document) and samples.jsonl (one 'sample' document per line, measured iterations only). Validate each document against its definition in $defs. Any new field means a new schema version. 1.1 adds the topology and access paths of a run and, on access paths, the path, dataset manifest SHA-256, logical result and HTTP metrics of each sample (BENCH-005A). 1.2 adds the W5 load of a run (BENCH-009A): run.load, sample.load (one sample per load level and path, its metrics and http_metrics covering the whole concurrent window) and the op documents of ops.jsonl (one per operation of a load run).",
+  "oneOf": [
+    {"$ref": "#/$defs/run"},
+    {"$ref": "#/$defs/sample"},
+    {"$ref": "#/$defs/op"}
+  ],
+  "$defs": {
+    "run_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$"
+    },
+    "timestamp": {
+      "description": "UTC, ISO 8601, microseconds.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run": {
+      "description": "run.json: what was run, with what, and whether its samples may be aggregated.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version", "kind", "run_id", "benchmark_version", "cloudfs_commit_sha", "cloudfs_worktree_dirty",
+        "versions", "scenario", "profile", "workload_id", "concurrency", "threads", "cache_state",
+        "warmup_iterations", "samples_planned", "samples_recorded", "params", "config_source",
+        "started_at", "finished_at", "status", "invalid_reasons", "topology", "paths", "load"
+      ],
+      "properties": {
+        "schema_version": {"const": "1.2"},
+        "kind": {"const": "run"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "benchmark_version": {"$ref": "#/$defs/name"},
+        "cloudfs_commit_sha": {
+          "description": "git HEAD of the CloudFS checkout the runner ran from; null when it is not a git checkout.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "cloudfs_worktree_dirty": {
+          "description": "Whether that checkout had uncommitted changes; null when unknown.",
+          "type": ["boolean", "null"]
+        },
+        "versions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["python", "duckdb", "cloudfs", "platform"],
+          "properties": {
+            "python": {"$ref": "#/$defs/name"},
+            "duckdb": {"description": "Installed duckdb Python package; null when absent.", "type": ["string", "null"]},
+            "cloudfs": {"description": "Extension version from description.yml; null when unknown.", "type": ["string", "null"]},
+            "platform": {"$ref": "#/$defs/name"}
+          }
+        },
+        "scenario": {"$ref": "#/$defs/name"},
+        "profile": {"$ref": "#/$defs/name"},
+        "workload_id": {"$ref": "#/$defs/name"},
+        "concurrency": {"type": "integer", "minimum": 1},
+        "threads": {"type": "integer", "minimum": 1},
+        "cache_state": {"enum": ["cold", "warm"]},
+        "warmup_iterations": {"description": "Run and discarded; never in samples.jsonl.", "type": "integer", "minimum": 0},
+        "samples_planned": {"type": "integer", "minimum": 1},
+        "samples_recorded": {"description": "Lines written to samples.jsonl.", "type": "integer", "minimum": 0},
+        "params": {"description": "The scenario's workload parameters.", "type": "object"},
+        "config_source": {"$ref": "#/$defs/name"},
+        "started_at": {"$ref": "#/$defs/timestamp"},
+        "finished_at": {
+          "description": "null while the run is in progress.",
+          "type": ["string", "null"],
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$"
+        },
+        "status": {
+          "description": "'running' until the run ends; a run left 'running' was killed. Only 'valid' runs may be aggregated.",
+          "enum": ["running", "valid", "invalid"]
+        },
+        "invalid_reasons": {"type": "array", "items": {"type": "string"}},
+        "topology": {"description": "How the workload reached CloudFS; environment.json has the details.", "enum": ["none", "vfs-local", "vfs-remote"]},
+        "paths": {
+          "description": "Access paths (benchmarks/paths.py) the samples alternate between, in order; empty for a workload without paths. samples_planned is the profile's samples times their number.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/name"}
+        },
+        "load": {
+          "description": "W5 load of the run (benchmarks/load); null for a run of sequential samples. Each level runs once per access path and is one sample; samples_planned is the number of levels times the number of paths, and concurrency the largest level.",
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["mode", "levels", "settings", "stopped", "limitation"],
+              "properties": {
+                "mode": {"description": "closed: each worker starts its next operation when the last one ends.", "enum": ["closed", "open"]},
+                "levels": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["workers", "target_rate"],
+                    "properties": {
+                      "workers": {"type": "integer", "minimum": 1},
+                      "target_rate": {"description": "Operations per second the level is scheduled at; null in a closed loop.", "type": ["number", "null"], "minimum": 0}
+                    }
+                  }
+                },
+                "settings": {"description": "The resolved load settings: duration, operation limits, timeouts, guardrails.", "type": "object"},
+                "stopped": {"description": "The guardrail or timeout that stopped the load (starts with 'blocked:'); null when every level ran.", "type": ["string", "null"]},
+                "limitation": {"description": "Fixed text: what an observed limit is, and that it is not a quota.", "type": "string"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "sample": {
+      "description": "One measured iteration (a line of samples.jsonl).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "kind", "run_id", "index", "started_at", "duration_ns", "correctness", "metrics"],
+      "properties": {
+        "schema_version": {"const": "1.2"},
+        "kind": {"const": "sample"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "index": {"description": "0-based among measured iterations.", "type": "integer", "minimum": 0},
+        "started_at": {"$ref": "#/$defs/timestamp"},
+        "duration_ns": {"description": "Wall time of run_sample, monotonic clock.", "type": "integer", "minimum": 0},
+        "correctness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["passed", "detail"],
+          "properties": {
+            "passed": {"type": "boolean"},
+            "detail": {"type": ["string", "null"]}
+          }
+        },
+        "metrics": {
+          "description": "Numeric metrics the workload attached to this iteration.",
+          "type": "object",
+          "additionalProperties": {"type": "number"}
+        },
+        "path": {"description": "The access path of this iteration; present only when the run has paths.", "$ref": "#/$defs/name"},
+        "dataset_manifest_sha256": {
+          "description": "SHA-256 of the dataset's manifest.json as read through the path.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "result": {
+          "description": "The logical result of the iteration; identical on every path of a valid run.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rows", "checksum"],
+          "properties": {
+            "rows": {"type": "integer", "minimum": 0},
+            "checksum": {"type": "string"}
+          }
+        },
+        "http_metrics": {
+          "description": "cloudfs_metrics_snapshot() of this iteration only (reset before it); absent on paths without HTTP metrics.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema_version", "metrics"],
+          "properties": {
+            "schema_version": {"type": "string"},
+            "metrics": {"type": "object", "additionalProperties": {"type": "integer"}}
+          }
+        },
+        "load": {
+          "description": "In a load run, the level this sample measured: duration_ns is its window (from the start signal to the end of its last operation), metrics describe the window, and http_metrics is the sum of the workers' snapshots over it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "level", "workers", "target_rate", "window_ns", "ops", "ops_passed", "ops_failed", "integrity_failures",
+            "worker_ops", "worker_pids", "ended_by", "stop_reason"
+          ],
+          "properties": {
+            "level": {"description": "Index in run.load.levels.", "type": "integer", "minimum": 0},
+            "workers": {"type": "integer", "minimum": 1},
+            "target_rate": {"type": ["number", "null"], "minimum": 0},
+            "window_ns": {"type": "integer", "minimum": 0},
+            "ops": {"description": "Operations completed in the window, failed ones included.", "type": "integer", "minimum": 0},
+            "ops_passed": {"type": "integer", "minimum": 0},
+            "ops_failed": {"description": "Operations that raised (errors).", "type": "integer", "minimum": 0},
+            "integrity_failures": {"description": "Operations whose result failed its check; any makes the run invalid.", "type": "integer", "minimum": 0},
+            "worker_ops": {"description": "Operations of each worker, by worker number.", "type": "array", "items": {"type": "integer", "minimum": 0}},
+            "worker_pids": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+            "ended_by": {"enum": ["duration", "ops", "guardrail", "timeout"]},
+            "stop_reason": {"type": ["string", "null"]}
+          }
+        }
+      }
+    },
+    "op": {
+      "description": "One operation of a load run (a line of ops.jsonl).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version", "kind", "run_id", "sample", "worker", "seq", "op", "offset_ns", "scheduled_offset_ns",
+        "duration_ns", "latency_ns", "outcome", "detail"
+      ],
+      "properties": {
+        "schema_version": {"const": "1.2"},
+        "kind": {"const": "op"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "sample": {"description": "Index of the sample (level and path) the operation belongs to.", "type": "integer", "minimum": 0},
+        "worker": {"type": "integer", "minimum": 0},
+        "seq": {"description": "0-based: among the worker's operations in the level (closed loop), or in the level's schedule (open loop).", "type": "integer", "minimum": 0},
+        "op": {"description": "Operation type: the workload ID.", "$ref": "#/$defs/name"},
+        "offset_ns": {"description": "When the operation started, from the start of the window.", "type": "integer"},
+        "scheduled_offset_ns": {"description": "When it was scheduled to start (open loop); null in a closed loop.", "type": ["integer", "null"]},
+        "duration_ns": {"description": "Wall time of run_sample.", "type": "integer", "minimum": 0},
+        "latency_ns": {"description": "What the latency statistics use: duration_ns in a closed loop.", "type": "integer", "minimum": 0},
+        "outcome": {"enum": ["ok", "error", "integrity"]},
+        "detail": {"description": "The error or failed check; null when ok.", "type": ["string", "null"]}
+      }
+    }
+  }
+}

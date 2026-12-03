@@ -19,6 +19,8 @@ import dataclasses
 import os
 import tomllib
 
+from benchmarks.load import settings as load_settings
+
 DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.toml")
 
 CACHE_STATES = ("cold", "warm")
@@ -40,6 +42,7 @@ _SCENARIO_KEYS = {
     "temp_dir",
     "paths",
     "faults",
+    "load",
 }
 TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
 # Access paths of benchmarks/paths.py; listed here so the configuration can be
@@ -81,6 +84,9 @@ class RunConfig:
     # Fault rules file for the proxy in front of a vfs-local agent (BENCH-010A),
     # absolute; None for no proxy.
     faults: str = None
+    # W5 load settings (BENCH-009A, benchmarks/load/settings.py); None for a
+    # run of sequential samples.
+    load: object = None
 
 
 def _table(value, key):
@@ -154,9 +160,10 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         _check_keys(_table(table, prefix), _SCENARIO_KEYS, prefix)
         concurrency = _int(table, "concurrency", prefix, 1, default=1)
         if concurrency != 1:
-            # Closed-loop workers arrive with BENCH-009A (#83); until then a
-            # run with concurrency > 1 would be recorded but not executed.
-            raise ConfigError(f"{prefix}.concurrency", "only 1 is supported by this runner version")
+            # Concurrent workers are W5's [load] table (BENCH-009A), not this key.
+            raise ConfigError(
+                f"{prefix}.concurrency", "only 1 is supported; set concurrent workers in the scenario's load table"
+            )
         _int(table, "threads", prefix, 1, default=1)
         cache_state = table.get("cache_state", "cold")
         if cache_state not in CACHE_STATES:
@@ -179,6 +186,8 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         check_paths(table.get("paths", []), f"{prefix}.paths")
         _int(table, "rtt_pings", prefix, 1, default=10)
         _int(table, "resource_interval_ms", prefix, 1, default=50)
+        if "load" in table:
+            load_settings.parse(table["load"], f"{prefix}.load")
 
     profile, p = _select(data, "profiles", profile, "profile")
     scenario, s = _select(data, "scenarios", scenario, "scenario")
@@ -201,6 +210,7 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         temp_dir=s.get("temp_dir"),
         paths=tuple(s.get("paths", ())),
         faults=_relative_to(s.get("faults"), source),
+        load=load_settings.parse(s["load"], f"scenarios.{scenario}.load") if "load" in s else None,
     )
 
 
