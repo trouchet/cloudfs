@@ -441,6 +441,69 @@ written locally. The files are removed when the run ends, except on a
 `vfs-remote` agent; a killed run can leave `.bench-w5/` behind, which the
 dataset check then reports as an extra folder.
 
+### W5: arrival rate, mixed workloads and saturation (open loop)
+
+A closed loop hides queues: a slow system just receives fewer requests, and the
+wait a real client would have had never shows (*coordinated omission*). With
+`mode = "open"` (BENCH-009B) the operations arrive on a fixed schedule instead,
+whatever the system does:
+
+```toml
+[scenarios.w5-open.load]
+mode = "open"
+rates = [10, 20, 40, 80]   # operations per second, one level each
+pool = 8                   # worker processes that serve them (default 8)
+duration_s = 10            # each level schedules round(rate * duration_s) operations
+rate_tolerance = 0.1       # default
+slo_p95_ms = 250           # for the saturation analysis (default: guardrails.max_p95_ms)
+```
+
+Operation k of a level is scheduled `k / rate` seconds after the start of the
+window (uniform arrivals, the same on every run). The workers of the pool take
+them in order from one shared queue; a worker that takes one early waits for its
+time, one that takes it late starts at once. Each operation's latency is
+measured from its **scheduled** time:
+`latency_ns = offset_ns - scheduled_offset_ns + duration_ns` in `ops.jsonl`, so
+above capacity the queue shows in the latency. A level ends when its whole
+schedule is served (or a guardrail or `timeout_s` stops it, as in the closed
+loop; far above capacity, the p95 guardrail stops a level long before its queue
+drains). Its sample records `target_rate`, `achieved_rate` (operations completed
+over `max(duration_s, window)`), `rate_respected` (1 when the achieved rate is
+within `rate_tolerance` of the target, the documented tolerance), and
+`start_lag_ms_*`, how late operations started.
+
+A `mix` table, in either mode, runs several workloads in one level with the
+workload `w5-mix`; each operation's type is drawn from the weights with a seeded
+generator (`seed`, default 1), so two runs draw the same sequence:
+
+```toml
+[scenarios.w5-open.load.mix]
+w2-project-1 = 0.7
+w1-ls = 0.2
+w5-write = 0.1
+```
+
+```bash
+python -m benchmarks run --config my.toml --scenario w5-open --workload w5-mix \
+    --path local,cloudfs-vfs [--rates 10,20,40] [--duration 5]
+```
+
+Every operation records its type (`op` in `ops.jsonl`); a mixed level's sample
+has `op.<type>.ops`, `op.<type>.error_rate` and `op.<type>.latency_ms_*`, and
+the summary's `by_op` the same per level, so the effect of one operation type on
+the others shows as the load grows. Each type must return the same logical
+result on every path and level.
+
+The summary's `load.saturation` analyses the levels of each path: `sustainable`
+is the highest level that met the p95 SLO, the `max_error_rate` guardrail and,
+in an open loop, its rate within the tolerance; `saturated_at` is the first that
+did not, with why; `marginal` is the throughput gained between consecutive
+levels, per operation per second offered (1.0 while the system keeps up) or, in
+a closed loop, per worker added. A level with fewer than 30 operations has no
+p95: it is listed in `not_judged`, neither sustainable nor saturated.
+`summarize` prints it under the table. Like every W5 result, it describes the
+environment and topology recorded with the run, not a quota.
+
 ## Summaries
 
 ```bash
@@ -448,7 +511,7 @@ python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 ```
 
 writes `results/<run-id>/summary.json` (schema
-`benchmarks/schema/summary-1.2.json`). Every run gets a summary with a
+`benchmarks/schema/summary-1.3.json`). Every run gets a summary with a
 `classification`:
 
 - `valid`: the run passes `load_for_aggregation`, and only then is it

@@ -32,6 +32,11 @@ stops the workers at once, no level above it runs, and the run records
 ``timeout_s`` is stopped the same way, and workers that do not stop within
 ``stop_grace_s`` are terminated and then killed: a run always ends.
 
+An open level (``mode = "open"``, BENCH-009B) runs the same way, except that
+its operations come from a schedule at a target rate through a shared queue
+and their latency counts from the scheduled time (``open_loop.py``); a
+``mix`` runs several workloads in one level, each operation recording its type.
+
 What a level observes is a limit of the environment and topology of the run,
 never a quota (``settings.LIMITATION``, written with every result).
 """
@@ -48,9 +53,11 @@ import traceback
 
 from benchmarks import paths
 from benchmarks.datasets import manifest
+from benchmarks.load import open_loop
 from benchmarks.load import settings as load_settings
 from benchmarks.report.aggregate import MIN_SAMPLES, percentile
 from benchmarks.runner import BENCHMARK_VERSION, execute, resources, results, scenarios
+from benchmarks.runner import workload
 from benchmarks.runner.workload import Context, Correctness, Output, QueryResult
 
 MiB = 1024 * 1024
@@ -154,44 +161,77 @@ def _worker(spec, out, start, stop):
     )
     ctx.endpoint = spec["endpoint"]
     ctx.temp_dir = spec["temp_dir"]
-    wl = spec["workload"]
+    workloads = spec["workloads"]  # {operation type: workload}, one entry unless mixed
+    states = {name: {} for name in workloads}
     path = None
-    set_up = False
+    set_up = []
     try:
         if spec["path_id"] is not None:
             path = (spec["path_factory"] or paths.create)([spec["path_id"]])[0]
             path.open(ctx)
             ctx.path = path
-        wl.setup(ctx)
-        set_up = True
-        for _ in range(spec["warmup"]):
-            op = _operation(wl, ctx, path)
-            if op[2] == "integrity":
-                out.put(("warmup", w, op[3]))
+        for name, wl in workloads.items():
+            ctx.state = states[name]  # each mixed workload keeps its own state
+            wl.setup(ctx)
+            set_up.append(name)
+            for _ in range(spec["warmup"]):
+                op = _operation(wl, ctx, path)
+                if op[2] == "integrity":
+                    out.put(("warmup", w, op[3]))
         if path is not None:
             path.begin_sample()  # cold caches (cache_state = "cold") and metrics reset: the window starts here
         out.put(("ready", w, os.getpid(), path.manifest_sha256 if path is not None else None))
         if not start.wait(spec["start_timeout_s"]) or stop.is_set():
             return
-        limit = spec["max_ops"]
-        seq = 0
         batch = []
         flushed = time.monotonic()
-        while seq < limit and not stop.is_set():
-            batch.append((w, seq) + _operation(wl, ctx, path))
-            seq += 1
+
+        def record(op_name, seq, scheduled):
+            nonlocal batch, flushed
+            ctx.state = states[op_name]
+            batch.append((w, seq) + _operation(workloads[op_name], ctx, path) + (op_name, scheduled))
             if len(batch) >= _FLUSH_OPS or time.monotonic() - flushed >= _FLUSH_S:
                 out.put(("ops", w, batch))
                 batch = []
                 flushed = time.monotonic()
+
+        count = 0
+        if spec["tasks"] is None:  # closed loop
+            pick = open_loop.picker(spec["mix"], spec["seed"], spec["level"], w)
+            while count < spec["max_ops"] and not stop.is_set():
+                record(pick(), count, None)
+                count += 1
+        else:  # open loop: scheduled operations from the shared queue
+            t0 = spec["t0"].value
+
+            def sleep_until(t):
+                while not stop.is_set() and (left := t - time.monotonic_ns()) > 0:
+                    time.sleep(min(left / 1e9, 0.05))
+
+            while not stop.is_set():
+                try:
+                    task = spec["tasks"].get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if task is None:
+                    break
+                seq, offset, op_name = task
+                open_loop.serve_one(
+                    (seq, t0 + offset, op_name),
+                    lambda: None if stop.is_set() else record(op_name, seq, t0 + offset),
+                    time.monotonic_ns,
+                    sleep_until,
+                )
+                count += 1
         if batch:
             out.put(("ops", w, batch))
         snapshot = path.end_sample() if path is not None else None
-        out.put(("done", w, seq, snapshot))
+        out.put(("done", w, count, snapshot))
     finally:
         try:
-            if set_up:
-                wl.teardown(ctx)
+            for name in set_up:
+                ctx.state = states[name]
+                workloads[name].teardown(ctx)
         finally:
             if path is not None:
                 path.close()
@@ -216,11 +256,15 @@ class Level:
     """What one level observed.
 
     ``ops`` holds ``(worker, seq, start_ns, duration_ns, outcome, detail, rows,
-    checksum, source_bytes)`` with ``start_ns`` on the monotonic clock, which is
+    checksum, source_bytes, op, scheduled_ns)`` with ``start_ns`` and
+    ``scheduled_ns`` (None in a closed loop) on the monotonic clock, which is
     shared by every process of the machine.
     """
 
     workers: int
+    target_rate: float = None
+    tolerance: float = None
+    scheduled: int = None
     t0_ns: int = 0
     ops: list = dataclasses.field(default_factory=list)
     worker_pids: list = dataclasses.field(default_factory=list)
@@ -233,6 +277,11 @@ class Level:
     window_ns: int = 0
     usage: dict = dataclasses.field(default_factory=dict)
     sampler_stats: dict = None
+
+
+def _latency(op):
+    """From the scheduled time (open loop) or the start (closed loop) to the end of the operation."""
+    return op[3] if op[10] is None else op[2] - op[10] + op[3]
 
 
 def _get(q, timeout):
@@ -262,15 +311,32 @@ def _stop_processes(procs, grace_s):
             p.join(timeout=5)
 
 
-def run_level(n, path_id, cfg, spec_base, agent_pid=None, temp_dir=None, sampler_reasons=None, label=None):
-    """Run one level of ``n`` workers on access path ``path_id`` (or none); return its ``Level``."""
+def run_level(
+    n,
+    path_id,
+    cfg,
+    spec_base,
+    agent_pid=None,
+    temp_dir=None,
+    sampler_reasons=None,
+    label=None,
+    level_index=0,
+    target_rate=None,
+):
+    """Run one level of ``n`` workers on access path ``path_id`` (or none); return its ``Level``.
+
+    With a ``target_rate`` the level is an open loop: its operations are
+    scheduled at that rate and served by the ``n`` workers.
+    """
     load = cfg.load
     mp = multiprocessing.get_context("spawn")
     out = mp.Queue()
     start = mp.Event()
     stop = mp.Event()
+    tasks = mp.Queue() if target_rate is not None else None
+    t0_shared = mp.Value("q", 0) if target_rate is not None else None
     procs = []
-    level = Level(workers=n)
+    level = Level(workers=n, target_rate=target_rate, tolerance=load.rate_tolerance)
     label = label or f"{n} workers"
     sampler = None
     try:
@@ -278,7 +344,16 @@ def run_level(n, path_id, cfg, spec_base, agent_pid=None, temp_dir=None, sampler
             params = dict(cfg.params)
             if load.worker_params:
                 params.update(load.worker_params[w % len(load.worker_params)])
-            spec = dict(spec_base, worker=w, workers=n, path_id=path_id, params=params)
+            spec = dict(
+                spec_base,
+                worker=w,
+                workers=n,
+                path_id=path_id,
+                params=params,
+                level=level_index,
+                tasks=tasks,
+                t0=t0_shared,
+            )
             p = mp.Process(target=_worker_main, args=(spec, out, start, stop), name=f"w5-worker-{w}", daemon=True)
             p.start()
             procs.append(p)
@@ -313,12 +388,24 @@ def run_level(n, path_id, cfg, spec_base, agent_pid=None, temp_dir=None, sampler
         sampler = resources.Sampler(
             watched, temp_dir=temp_dir, interval=cfg.resource_interval_ms / 1000, reasons=sampler_reasons
         ).start()
+        if tasks is not None:
+            plan = open_loop.schedule(
+                target_rate, load.duration_s, spec_base["mix"], spec_base["seed"], level_index, spec_base["max_ops"]
+            )
+            level.scheduled = len(plan)
+            for task in plan:
+                tasks.put(task)
+            for _ in range(n):
+                tasks.put(None)  # one end mark per worker
         sampler.begin()
         level.t0_ns = t0 = time.monotonic_ns()
+        if t0_shared is not None:
+            t0_shared.value = t0
         start.set()
 
         interval_ns = load.guard_interval_ms * 1_000_000
-        stop_at = t0 + int(load.duration_s * 1e9) if load.duration_s is not None else None
+        # An open level ends when its schedule is served; a closed one after duration_s.
+        stop_at = t0 + int(load.duration_s * 1e9) if load.duration_s is not None and tasks is None else None
         hard_at = t0 + int(load.timeout_s * 1e9)
         next_guard = t0 + interval_ns
         latencies, errors = [], 0
@@ -330,7 +417,7 @@ def run_level(n, path_id, cfg, spec_base, agent_pid=None, temp_dir=None, sampler
                 kind, w = msg[0], msg[1]
                 if kind == "ops":
                     level.ops.extend(msg[2])
-                    latencies.extend(op[3] for op in msg[2])
+                    latencies.extend(_latency(op) for op in msg[2])
                     errors += sum(1 for op in msg[2] if op[4] == "error")
                 elif kind == "done":
                     done[w] = msg[2]
@@ -384,7 +471,7 @@ def run_level(n, path_id, cfg, spec_base, agent_pid=None, temp_dir=None, sampler
             ]
             level.stop_reason = check_guardrails(
                 load.guardrails,
-                [op[3] for op in level.ops],
+                [_latency(op) for op in level.ops],
                 sum(1 for op in level.ops if op[4] == "error"),
                 level.usage.get("resources.agent.rss_peak_bytes"),
                 max(peaks, default=None),
@@ -397,8 +484,10 @@ def run_level(n, path_id, cfg, spec_base, agent_pid=None, temp_dir=None, sampler
             sampler.stop()
             level.sampler_stats = sampler.stats()
         _stop_processes(procs, load.stop_grace_s)
-        out.close()
-        out.cancel_join_thread()
+        for q in (out, tasks):
+            if q is not None:
+                q.close()
+                q.cancel_join_thread()
 
 
 # ---------------------------------------------------------------------------
@@ -430,9 +519,33 @@ def _worker_totals(usage):
     return totals
 
 
-def level_metrics(level, path_id, snapshot):
-    """Numeric metrics of a level's window (RFC §7.2, §7.3, §7.6)."""
-    lat_ms = [op[3] / 1e6 for op in level.ops]
+def _latency_metrics(prefix, latencies_ms):
+    """``<prefix>_mean``, ``_max``, ``_p50`` and, with enough values, ``_p95``/``_p99`` (as the aggregator)."""
+    n = len(latencies_ms)
+    if not n:
+        return {}
+    metrics = {
+        f"{prefix}_mean": sum(latencies_ms) / n,
+        f"{prefix}_max": max(latencies_ms),
+        f"{prefix}_p50": percentile(latencies_ms, 50),
+    }
+    for name, minimum in MIN_SAMPLES.items():
+        if n >= minimum:  # no tail percentile without enough operations
+            metrics[f"{prefix}_{name}"] = percentile(latencies_ms, int(name[1:]))
+    return metrics
+
+
+def level_metrics(level, path_id, snapshot, duration_s=None):
+    """Numeric metrics of a level's window (RFC §7.2, §7.3, §7.6).
+
+    Latency is measured from the scheduled time in an open loop.  An open
+    level also gets ``target_rate``, ``achieved_rate`` (operations over
+    ``max(duration_s, window)``), ``rate_respected`` (1 when within the rate
+    tolerance) and ``start_lag_ms_*``, how late operations started.  With more
+    than one operation type, ``op.<type>.*`` gives each type's count, failure
+    rate and latency.
+    """
+    lat_ms = [_latency(op) / 1e6 for op in level.ops]
     n = len(lat_ms)
     seconds = level.window_ns / 1e9
     failed = sum(1 for op in level.ops if op[4] == "error")
@@ -441,12 +554,23 @@ def level_metrics(level, path_id, snapshot):
         metrics["ops_per_second"] = n / seconds
     if n:
         metrics["error_rate"] = failed / n
-        metrics["latency_ms_mean"] = sum(lat_ms) / n
-        metrics["latency_ms_max"] = max(lat_ms)
-        metrics["latency_ms_p50"] = percentile(lat_ms, 50)
-        for name, minimum in MIN_SAMPLES.items():
-            if n >= minimum:  # as in the aggregator: no tail percentile without enough operations
-                metrics[f"latency_ms_{name}"] = percentile(lat_ms, int(name[1:]))
+    metrics.update(_latency_metrics("latency_ms", lat_ms))
+    if level.target_rate is not None:
+        span = max(seconds, duration_s or 0)
+        metrics["target_rate"] = level.target_rate
+        metrics["scheduled_ops"] = level.scheduled or 0
+        if span > 0:
+            achieved = n / span
+            metrics["achieved_rate"] = achieved
+            metrics["rate_respected"] = int(abs(achieved - level.target_rate) <= level.tolerance * level.target_rate)
+        metrics.update(_latency_metrics("start_lag_ms", [(op[2] - op[10]) / 1e6 for op in level.ops]))
+    types = sorted({op[9] for op in level.ops})
+    if len(types) > 1:
+        for name in types:
+            group = [op for op in level.ops if op[9] == name]
+            metrics[f"op.{name}.ops"] = len(group)
+            metrics[f"op.{name}.error_rate"] = sum(1 for op in group if op[4] == "error") / len(group)
+            metrics.update(_latency_metrics(f"op.{name}.latency_ms", [_latency(op) / 1e6 for op in group]))
     if path_id is not None:
         ok = [op for op in level.ops if op[4] != "error"]
         sources = [op[8] for op in ok]
@@ -463,14 +587,19 @@ def level_metrics(level, path_id, snapshot):
     return metrics
 
 
-def _sample(run_id, index, started_at, level_index, level, path_id, label, reasons):
-    """The sample of one level and path; appends to ``reasons`` what makes the run invalid."""
+def _sample(run_id, index, started_at, level_index, level, path_id, label, reasons, duration_s=None, mixed=False):
+    """The sample of one level and path; appends to ``reasons`` what makes the run invalid.
+
+    Operations of one type must agree on their logical result; the sample
+    records it as ``result`` when the level has a single type, and
+    ``results_by_op`` (kept for the cross-path check, not written) otherwise.
+    """
     problems = []
     for w, detail in level.warmup_failures:
         problems.append(f"{label}: a warm-up operation of worker {w} failed its integrity check: {detail}")
     integrity = [op for op in level.ops if op[4] == "integrity"]
     for op in integrity[:5]:
-        problems.append(f"{label}: operation {op[1]} of worker {op[0]} failed its integrity check: {op[5]}")
+        problems.append(f"{label}: {op[9]} operation {op[1]} of worker {op[0]} failed its integrity check: {op[5]}")
     if len(integrity) > 5:
         problems.append(f"{label}: {len(integrity) - 5} more operations failed their integrity check")
     snapshot = _sum_snapshots(level.snapshots)
@@ -482,11 +611,11 @@ def _sample(run_id, index, started_at, level_index, level, path_id, label, reaso
         "started_at": started_at,
         "duration_ns": level.window_ns,
         "correctness": None,
-        "metrics": level_metrics(level, path_id, snapshot),
+        "metrics": level_metrics(level, path_id, snapshot, duration_s),
         "load": {
             "level": level_index,
             "workers": level.workers,
-            "target_rate": None,
+            "target_rate": level.target_rate,
             "window_ns": level.window_ns,
             "ops": len(level.ops),
             "ops_passed": sum(1 for op in level.ops if op[4] == "ok"),
@@ -498,29 +627,54 @@ def _sample(run_id, index, started_at, level_index, level, path_id, label, reaso
             "stop_reason": None,
         },
     }
+    by_op = {}
     if path_id is not None:
         if len(level.manifest_shas) > 1:
             problems.append(f"{label}: workers read different dataset manifests: the run failed its integrity check")
-        outcomes = {(op[6], op[7]) for op in level.ops if op[4] != "error"}
-        if len(outcomes) > 1:
-            found = ", ".join(f"rows={r} checksum={c}" for r, c in sorted(outcomes))
-            problems.append(
-                f"{label}: operations disagree on the logical result ({found}): the run failed its integrity check"
-            )
+        for op in level.ops:
+            if op[4] != "error":
+                by_op.setdefault(op[9], set()).add((op[6], op[7]))
+        for name, outcomes in sorted(by_op.items()):
+            if len(outcomes) > 1:
+                found = ", ".join(f"rows={r} checksum={c}" for r, c in sorted(outcomes))
+                problems.append(
+                    f"{label}: {name} operations disagree on the logical result ({found}): "
+                    "the run failed its integrity check"
+                )
         sample["path"] = path_id
         sample["dataset_manifest_sha256"] = sorted(level.manifest_shas, key=str)[0] if level.manifest_shas else None
-        if outcomes:
-            rows, checksum = sorted(outcomes)[0]
+        if len(by_op) == 1 and not mixed:
+            rows, checksum = sorted(next(iter(by_op.values())))[0]
             sample["result"] = {"rows": rows, "checksum": checksum}
         if snapshot is not None:
             sample["http_metrics"] = snapshot
     sample["correctness"] = {"passed": not problems, "detail": "; ".join(problems) or None}
     reasons.extend(problems)
-    return sample
+    return sample, {name: sorted(outcomes)[0] for name, outcomes in by_op.items()}
 
 
-def _write_ops(f, run_id, index, op_name, level):
-    for w, seq, start, duration, outcome, detail, *_ in sorted(level.ops, key=lambda op: (op[2], op[0], op[1])):
+def _compare_mixed(results_by_sample, label_of):
+    """Reasons the operation types of a mixed run disagree across paths and levels ([] when they agree)."""
+    seen = {}
+    for index, by_op in results_by_sample.items():
+        for name, outcome in by_op.items():
+            seen.setdefault(name, {}).setdefault(outcome, []).append(label_of[index])
+    reasons = []
+    for name, outcomes in sorted(seen.items()):
+        if len(outcomes) > 1:
+            found = "; ".join(
+                f"rows={r} checksum={c} ({', '.join(where)})" for (r, c), where in sorted(outcomes.items())
+            )
+            reasons.append(
+                f"{name} operations disagree on the logical result: {found}: the run failed its integrity check"
+            )
+    return reasons
+
+
+def _write_ops(f, run_id, index, level):
+    for op in sorted(level.ops, key=lambda op: (op[2], op[0], op[1])):
+        w, seq, start, duration, outcome, detail = op[:6]
+        scheduled = op[10]
         doc = {
             "schema_version": results.SCHEMA_VERSION,
             "kind": "op",
@@ -528,11 +682,11 @@ def _write_ops(f, run_id, index, op_name, level):
             "sample": index,
             "worker": w,
             "seq": seq,
-            "op": op_name,
+            "op": op[9],
             "offset_ns": start - level.t0_ns,
-            "scheduled_offset_ns": None,
+            "scheduled_offset_ns": None if scheduled is None else scheduled - level.t0_ns,
             "duration_ns": duration,
-            "latency_ns": duration,
+            "latency_ns": _latency(op),
             "outcome": outcome,
             "detail": detail,
         }
@@ -560,6 +714,29 @@ def _write_resources(run_dir, level_stats, topology):
     os.replace(path + ".tmp", path)
 
 
+def _workloads(cfg, wl):
+    """``{operation type: workload}`` of the run: ``wl`` alone, or the scenario's mix (with ``w5-mix``)."""
+    load = cfg.load
+    mixes = getattr(wl, "mixes", False)
+    if load.mix and not mixes:
+        raise ValueError(
+            f"the scenario's load table mixes workloads: run it with --workload {open_loop.MixWorkload.id}"
+        )
+    if mixes and not load.mix:
+        raise ValueError(f"workload {wl.id!r} needs a mix table in the scenario's load table")
+    if not mixes:
+        execute.check_paths(cfg, wl)
+        return {wl.id: wl}
+    found = {}
+    for name in load.mix_weights:
+        member = workload.REGISTRY.get(name)()
+        if getattr(member, "mixes", False):
+            raise ValueError(f"load.mix: {name!r} cannot be mixed")
+        execute.check_paths(cfg, member)
+        found[name] = member
+    return found
+
+
 def run(cfg, wl, results_dir, provenance=None, path_factory=None):
     """Run workload ``wl`` under ``cfg.load``, level by level; return the run directory.
 
@@ -573,7 +750,7 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
     call it in their own processes.
     """
     load = cfg.load
-    execute.check_paths(cfg, wl)
+    workloads = _workloads(cfg, wl)
     prov = (provenance or results.provenance)()
     writer = results.RunWriter(results_dir)
     path_ids = list(cfg.paths) or [None]
@@ -588,11 +765,11 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
         "scenario": cfg.scenario,
         "profile": cfg.profile,
         "workload_id": wl.id,
-        "concurrency": max(load.workers),
+        "concurrency": max(n for n, _ in load.levels),
         "threads": cfg.threads,
         "cache_state": cfg.cache_state,
         "warmup_iterations": cfg.warmup,
-        "samples_planned": len(load.workers) * len(path_ids),
+        "samples_planned": len(load.levels) * len(path_ids),
         "samples_recorded": 0,
         "params": dict(cfg.params),
         "config_source": cfg.source,
@@ -604,7 +781,7 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
         "paths": list(cfg.paths),
         "load": {
             "mode": load.mode,
-            "levels": [{"workers": n, "target_rate": None} for n in load.workers],
+            "levels": [{"workers": n, "target_rate": rate} for n, rate in load.levels],
             "settings": load.as_dict(),
             "stopped": None,
             "limitation": load_settings.LIMITATION,
@@ -646,28 +823,36 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
                 "workdir": workdir,
                 "temp_dir": temp_dir,
                 "endpoint": endpoint,
-                "workload": wl,
+                "workloads": workloads,
+                "mix": load.mix_weights or {wl.id: 1},
+                "seed": load.seed,
                 "path_factory": path_factory,
                 "warmup": cfg.warmup,
                 "start_timeout_s": load.start_timeout_s,
                 "max_ops": load.max_ops_per_worker,
             }
             index = 0
-            for li, n in enumerate(load.workers):
+            mixed = bool(load.mix)
+            results_by_sample, label_of = {}, {}
+            for li, (n, rate) in enumerate(load.levels):
                 for path_id in path_ids:
-                    label = f"level {li} ({n} workers)" + (f" on {path_id}" if path_id else "")
+                    what = f"{rate:g} ops/s, {n} workers" if rate is not None else f"{n} workers"
+                    label = f"level {li} ({what})" + (f" on {path_id}" if path_id else "")
                     started_at = results.now()
                     mark = proxy.mark() if proxy is not None else None
-                    level = run_level(n, path_id, cfg, spec_base, agent_pid, temp_dir, sampler_reasons, label)
+                    level = run_level(n, path_id, cfg, spec_base, agent_pid, temp_dir, sampler_reasons, label, li, rate)
                     level_stats.append({"sample": index, "sampler": level.sampler_stats})
-                    sample = _sample(writer.run_id, index, started_at, li, level, path_id, label, reasons)
+                    sample, results_by_sample[index] = _sample(
+                        writer.run_id, index, started_at, li, level, path_id, label, reasons, load.duration_s, mixed
+                    )
+                    label_of[index] = label
                     if proxy is not None:
                         sample["metrics"].update({f"faults.{k}": v for k, v in proxy.counts(mark).items()})
                     if level.stop_reason is not None:
                         reason = f"blocked: {label}: {level.stop_reason}"
                         sample["load"]["stop_reason"] = reason
                         doc["load"]["stopped"] = reason
-                    _write_ops(ops_file, writer.run_id, index, wl.id, level)
+                    _write_ops(ops_file, writer.run_id, index, level)
                     writer.append_sample(sample)
                     recorded.append(sample)
                     doc["samples_recorded"] += 1
@@ -679,7 +864,13 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
                     break
             if cfg.paths:
                 expected = manifest.sha256_file(os.path.join(cfg.dataset, manifest.MANIFEST_NAME))
-                reasons.extend(execute._compare_paths([s for s in recorded if "result" in s], expected))
+                if mixed:
+                    # Each operation type must agree with itself on every path and level.
+                    stub = {"rows": 0, "checksum": "mixed"}
+                    reasons.extend(execute._compare_paths([dict(s, result=stub) for s in recorded], expected))
+                    reasons.extend(_compare_mixed(results_by_sample, label_of))
+                else:
+                    reasons.extend(execute._compare_paths([s for s in recorded if "result" in s], expected))
         finally:
             try:
                 topology.stop()
