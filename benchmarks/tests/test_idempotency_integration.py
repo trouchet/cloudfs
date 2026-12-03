@@ -7,7 +7,8 @@ the client this is a receive error after the whole request was sent: the agent
 has acted, the client cannot know it.
 
 - ``/v1/upload/finish`` is not idempotent: it is sent once, the error says why
-  it was not retried, and the file the agent wrote is complete.
+  it was not retried, and the file is complete or, once DuckDB has removed the
+  output of the failed COPY, absent; never duplicated or cut.
 - ``/v1/upload/chunk?offset=N`` is replay-safe: it is sent again and the file
   is byte for byte what a local COPY writes.
 
@@ -194,10 +195,14 @@ class LostResponseTest(unittest.TestCase):
         self.assertEqual(proxy.dropped, 1)
         self.assertEqual(proxy.requests["/v1/upload/finish"], 1, "the finish was sent again after it took effect")
         self.assertIn("not idempotent", str(caught.exception))
+        self.assertNotIn("unknown session", str(caught.exception))
         self.assertEqual(self.counter(con, "retry_stopped_not_idempotent_total"), 1)
-        # The agent finished the upload before the answer was lost: the file
-        # is whole, neither duplicated nor cut.
-        self.assertEqual(_sha256(os.path.join(self.root, "finish.csv")), want)
+        # The agent finished the upload before the answer was lost.  DuckDB
+        # then removes the output of the COPY that failed, so the file is
+        # either gone or whole: never duplicated nor cut.
+        written = os.path.join(self.root, "finish.csv")
+        if os.path.exists(written):
+            self.assertEqual(_sha256(written), want)
 
     def test_lost_chunk_response_is_replayed_safely(self):
         con = self.connect()
