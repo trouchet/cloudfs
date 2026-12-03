@@ -530,15 +530,26 @@ class WriteTest(SFTPTest):
         with open(path) as f:
             self.assertEqual(f.read(), "x\nORIGINAL\n")
 
-    @unittest.expectedFailure  # trouchet/cloudfs#102: leaves a NUL-filled file behind
-    def test_failed_copy_without_tmp_file_leaves_nothing(self):
-        path = os.path.join(self.root, "w/gone.csv")
+    def assertFailedCopyLeavesNothing(self, query, name):
+        # Same as the local filesystem: a failed COPY without a temporary file
+        # removes what it wrote, and the file it replaced is gone too (#102).
+        path = os.path.join(self.root, "w", name)
         with open(path, "w") as f:
             f.write("x\nORIGINAL\n")
-        self.assertFails(
-            f"COPY ({self.FAILING_QUERY}) TO '{self.url('w/gone.csv')}' (USE_TMP_FILE false)", "deliberate failure"
-        )
-        self.assertFalse(os.path.exists(path), "the local filesystem removes the partial file; sftp:// should too")
+        self.assertFails(f"COPY ({query}) TO '{self.url('w/' + name)}' (USE_TMP_FILE false)", "deliberate failure")
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                head = f.read(16)
+            self.fail(f"{name} left behind: {os.path.getsize(path)} bytes starting {head!r}")
+
+    def test_failed_copy_without_tmp_file_leaves_nothing(self):
+        # Fails after ~100 MB, so most of the file was already uploaded.
+        self.assertFailedCopyLeavesNothing(self.FAILING_QUERY, "gone.csv")
+
+    def test_failed_small_copy_without_tmp_file_leaves_nothing(self):
+        # Fails before a whole chunk was written: nothing was uploaded yet.
+        query = "SELECT CASE WHEN i < 1000 THEN 'z' ELSE error('deliberate failure') END AS c FROM range(5000) t(i)"
+        self.assertFailedCopyLeavesNothing(query, "gone_small.csv")
 
 
 class ExternalChangeTest(SFTPTest):

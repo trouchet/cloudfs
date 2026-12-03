@@ -242,6 +242,7 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
         placeholder.size = 0;
         auto h = make_uniq<CloudFileHandle>(*this, path, backend, placeholder, root_id, flags);
         h->upload_active = true;
+        TrackUpload(*h);
         h->upload_parent_id = parent.id;
         h->upload_file_name = file_name;
 
@@ -502,6 +503,7 @@ void CloudFileSystem::FinishUpload(CloudFileHandle& h) {
     }
 
     h.upload_active = false;
+    UntrackUpload(h);
     h.write_buffer.clear();
     h.write_buffer.shrink_to_fit();
     h.file_size = h.bytes_written;
@@ -520,6 +522,7 @@ void CloudFileSystem::AbortUpload(CloudFileHandle& h) noexcept {
     if (!h.upload_active)
         return;
     h.upload_active = false;
+    UntrackUpload(h);
     try {
         if (h.session_created) {
             std::string err, tok;
@@ -640,11 +643,60 @@ void CloudFileSystem::RemoveDirectory(const string& path, optional_ptr<FileOpene
     cache_.InvalidatePrefix(b.Scheme(), path);
 }
 
+void CloudFileSystem::TrackUpload(CloudFileHandle& h) {
+    std::lock_guard<std::mutex> lk(uploads_mu_);
+    uploads_.emplace(h.path, &h);
+}
+
+void CloudFileSystem::UntrackUpload(CloudFileHandle& h) {
+    std::lock_guard<std::mutex> lk(uploads_mu_);
+    auto range = uploads_.equal_range(h.path);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == &h) {
+            uploads_.erase(it);
+            return;
+        }
+    }
+}
+
+bool CloudFileSystem::AbortUploadsTo(const std::string& url) noexcept {
+    std::vector<CloudFileHandle*> writing;
+    {
+        std::lock_guard<std::mutex> lk(uploads_mu_);
+        auto range = uploads_.equal_range(url);
+        for (auto it = range.first; it != range.second; ++it)
+            writing.push_back(it->second);
+    }
+    // AbortUpload() untracks the handle, so it runs outside the lock.
+    for (auto* h : writing)
+        AbortUpload(*h);
+    return !writing.empty();
+}
+
+bool CloudFileSystem::TryRemoveFile(const string& path, optional_ptr<FileOpener> opener) {
+    // A file being written exists, as on a local disk, even before its first
+    // byte reached the server.
+    if (AbortUploadsTo(path)) {
+        // The abort may already have removed it.
+        if (FileExists(path, opener))
+            RemoveFile(path, opener);
+        return true;
+    }
+    return FileSystem::TryRemoveFile(path, opener);
+}
+
 void CloudFileSystem::RemoveFile(const string& path, optional_ptr<FileOpener>) {
+    const bool was_writing = AbortUploadsTo(path);
     auto& b = BackendFor(path);
     CloudItem item;
     std::string root_id, err;
-    Throw(!ResolvePath(b, path, item, root_id, err) ? err : "");
+    if (!ResolvePath(b, path, item, root_id, err)) {
+        // Aborting the upload removed what it had written, and there was no
+        // earlier file under that name: nothing is left to remove.
+        if (was_writing && CloudError::IsNotFound(err))
+            return;
+        Throw(err);
+    }
     std::string tok;
     Throw(!GetToken(path, tok, err) ? err : "");
     Throw(!b.DeleteItem(root_id, item.id, tok, err) ? err : "");
