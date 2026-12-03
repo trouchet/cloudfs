@@ -300,7 +300,7 @@ seed = 1                      # the same seed gives the same choices
 
 [[rules]]
 endpoint = "read"             # /v1/<op> category, a list of them, or "*"
-action = "respond"            # forward | delay | respond
+action = "respond"            # forward | delay | respond | timeout | reset | lose_response
 status = 429                  # 429 or 503
 retry_after = 1
 retry_after_format = "seconds"  # or "http-date"
@@ -322,16 +322,57 @@ host, and the RTT is still measured to the agent itself.
 The run directory gets:
 
 - `faults.json`: the rules file, its SHA-256, the seed, the rules, the proxy and
-  agent URLs, and the counts of requests, `forwarded`, `injected` and `delayed`;
+  agent URLs, and the counts of requests, `forwarded`, `injected`, `delayed`,
+  `pre_processing`, `post_processing`, `resets`, `lost_responses` and
+  `timeouts`;
 - `faults.jsonl`: one line per request received, with its endpoint category, the
-  action (`forwarded` or `injected`), the status returned and the rule that
-  decided;
-- per sample, `faults.requests`, `faults.forwarded`, `faults.injected` and
-  `faults.delayed`. On L2, `faults.requests` equals `http_attempts`: each
+  action (`forwarded` or `injected`), the status returned (the agent's, for a
+  lost response), the rule that decided, the `fault` and its `phase`;
+- per sample, the same counts prefixed with `faults.` (`faults.requests`,
+  `faults.resets`, ...). On L2, `faults.requests` equals `http_attempts`: each
   attempt CloudFS made went through the proxy once. The `faults.` prefix is
   reserved.
 
-Timeouts, connection resets and lost responses come with BENCH-010B.
+#### Network faults
+
+To check that retries are safe, the network faults tell a failure *before* the
+agent processed the request from one *after* it took effect (`phase` in the log,
+`pre_processing` or `post_processing`):
+
+| `action`        | Phase                 | What the client sees                                                   |
+| --------------- | --------------------- | ---------------------------------------------------------------------- |
+| `reset`         | pre                   | a connection reset; nothing was forwarded                              |
+| `lose_response` | post                  | a connection reset after the agent applied the request                 |
+| `timeout`       | pre (default) or post | no answer for `hold_ms`, then a close; `phase = "post"` forwards first |
+| `respond`       | pre                   | 429 or 503 (above)                                                     |
+
+```toml
+seed = 7
+
+[[rules]]
+endpoint = "upload/finish"
+action = "lose_response"
+count = 1
+
+[[rules]]
+endpoint = "read"
+action = "reset"
+probability = 0.3             # intermittent: the same seed, the same failures
+
+[[rules]]
+endpoint = "stat"
+action = "timeout"
+hold_ms = 5000                # longer than the client's timeout
+phase = "post"
+```
+
+`benchmarks/faultproxy/effects.py` checks the agent's directory after the
+writes: `check(root, {path: Expected})` reports each file `missing`,
+`duplicated` (its content written twice, or a second copy), `corrupted` (any
+other size or SHA-256) or `unexpected`. `test_faultproxy_network.py` uses it to
+show that a lost `/v1/upload/finish` answer leaves the file whole or absent,
+never duplicated or cut, and that a lost `/v1/upload/chunk` answer is replayed
+into a byte-identical file. Changing the retry policy is BENCH-011B (#88).
 
 ### W3: sequential reads
 

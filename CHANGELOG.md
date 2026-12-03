@@ -7,6 +7,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: network faults in the fault proxy. Rules can `reset` a request
+  before it reaches the agent, forward it and `lose_response`, or hold it past
+  the client's timeout (`timeout`, before or after forwarding), always or
+  intermittently from the seed. The log and the per-sample counts tell failures
+  before processing from those after it, and `benchmarks/faultproxy/effects.py`
+  checks the agent's directory for duplicated, corrupted, missing or unexpected
+  files after a retry (#86).
 - Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
   which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the
