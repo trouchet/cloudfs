@@ -183,6 +183,9 @@ jobs:
 
   # End-to-end tests through sftp:// against an unprivileged OpenSSH server that
   # the suite starts on a loopback port with throwaway keys (no credentials).
+  # Host keys are verified (#95): the suite writes the throwaway server key to a
+  # known_hosts file of its own and names it with KNOWN_HOSTS in every secret,
+  # so neither ~/.ssh nor HOST_KEY_CHECK 'off' is needed here.
   sftp-integration:
     name: SFTP integration tests
     needs: [changes, build-linux]

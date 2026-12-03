@@ -188,23 +188,28 @@ The first path segment is not a folder for every scheme:
 
 ### Secret Types
 
-| `TYPE`       | `PROVIDER`           | Parameters                                          |
-| ------------ | -------------------- | --------------------------------------------------- |
-| `sharepoint` | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `SCOPE` (all optional)    |
-| `sharepoint` | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`  |
-| `sharepoint` | `token`              | `TOKEN`                                             |
-| `onedrive`   | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID` (both optional)            |
-| `onedrive`   | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`  |
-| `onedrive`   | `token`              | `TOKEN`                                             |
-| `gdrive`     | `oauth` (default)    | `CLIENT_ID`, `CLIENT_SECRET`, `REDIRECT_PORT`       |
-| `gdrive`     | `service_account`    | `KEY_JSON` (contents of the service account key)    |
-| `gdrive`     | `token`              | `TOKEN`                                             |
-| `dropbox`    | `oauth` (default)    | `APP_KEY`, `APP_SECRET`                             |
-| `dropbox`    | `token`              | `TOKEN`                                             |
-| `sftp`       | `keyfile` (default)  | `KEY_PATH`, `PASSPHRASE` (optional), `HOST`, `USER` |
-| `sftp`       | `agent`              | `HOST`, `USER`                                      |
-| `sftp`       | `password`           | `PASSWORD`, `HOST`, `USER`                          |
-| `vfs`        | `token`              | `TOKEN`                                             |
+| `TYPE`       | `PROVIDER`           | Parameters                                                             |
+| ------------ | -------------------- | ---------------------------------------------------------------------- |
+| `sharepoint` | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `SCOPE` (all optional)                       |
+| `sharepoint` | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`                     |
+| `sharepoint` | `token`              | `TOKEN`                                                                |
+| `onedrive`   | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID` (both optional)                               |
+| `onedrive`   | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`                     |
+| `onedrive`   | `token`              | `TOKEN`                                                                |
+| `gdrive`     | `oauth` (default)    | `CLIENT_ID`, `CLIENT_SECRET`, `REDIRECT_PORT`                          |
+| `gdrive`     | `service_account`    | `KEY_JSON` (contents of the service account key)                       |
+| `gdrive`     | `token`              | `TOKEN`                                                                |
+| `dropbox`    | `oauth` (default)    | `APP_KEY`, `APP_SECRET`                                                |
+| `dropbox`    | `token`              | `TOKEN`                                                                |
+| `sftp`       | `keyfile` (default)  | `KEY_PATH`, `PASSPHRASE` (optional), `HOST`, `USER`, host key options¹ |
+| `sftp`       | `agent`              | `HOST`, `USER`, host key options¹                                      |
+| `sftp`       | `password`           | `PASSWORD`, `HOST`, `USER`, host key options¹                          |
+| `vfs`        | `token`              | `TOKEN`                                                                |
+
+¹ `KNOWN_HOSTS`, `HOST_KEY_FINGERPRINT`, `HOST_KEY_CHECK`: the SFTP server's
+host key is verified against `~/.ssh/known_hosts` by default, and an unknown or
+changed key fails the query. See
+[Host key verification](docs/CREDENTIALS.md#host-key-verification).
 
 The `oauth` providers are interactive: the first access prints a URL (and, for
 the device-code providers, a code) on stderr and waits for you to authorize in a

@@ -17,6 +17,22 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Changed
 
+- **Breaking:** `sftp://` verifies the server's host key before sending any
+  credential (#95). It used to accept any server, so a machine in the middle
+  could receive the password or serve and receive data. The key is checked
+  against `~/.ssh/known_hosts`, or the file named by the new secret option
+  `KNOWN_HOSTS`, or the fingerprint in the new option `HOST_KEY_FINGERPRINT`
+  (`SHA256:...`, as `ssh-keygen -lf` prints it). An unknown or changed key fails
+  with an error that shows the server's key type and SHA256 fingerprint and how
+  to trust it. To migrate:
+  - if you already `ssh` to the server from the same account, nothing changes:
+    its key is in `~/.ssh/known_hosts`;
+  - otherwise add the server to `~/.ssh/known_hosts` (`ssh-keyscan`, then
+    compare the fingerprint with the server's), or set
+    `HOST_KEY_FINGERPRINT 'SHA256:...'` on the secret;
+  - for a throwaway test server only, `HOST_KEY_CHECK 'off'` restores the old
+    behaviour. See
+    [Host key verification](docs/CREDENTIALS.md#host-key-verification).
 - `ls(url, pattern := ...)` filters folders too: a folder row appears only when
   its name matches. With `recursive := true` the walk still descends into every
   folder, so `ls(url, recursive := true, pattern := '*.csv')` returns every CSV

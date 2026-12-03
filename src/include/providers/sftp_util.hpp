@@ -1,7 +1,8 @@
 #pragma once
 // The parts of the SFTP backend that need neither libssh2 nor DuckDB: how a
-// secret's options travel to the backend, how a URL's authority is read, and
-// how a file is renamed over an existing one.
+// secret's options travel to the backend, how a URL's authority is read, how a
+// host key fingerprint is written, and how a file is renamed over an existing
+// one.
 // Kept apart so that test/cpp/test_sftp_util.cpp can test them on their own.
 
 #include <cctype>
@@ -28,6 +29,10 @@ struct SFTPCredential {
     static constexpr const char* kPassword = "password"; // pragma: allowlist secret
     static constexpr const char* kUser = "user";
     static constexpr const char* kHost = "host";
+    // Host key verification; see VerifyHostKey in sftp_backend.cpp.
+    static constexpr const char* kKnownHosts = "known_hosts";
+    static constexpr const char* kHostKeyFingerprint = "host_key_fingerprint";
+    static constexpr const char* kHostKeyCheck = "host_key_check"; // strict (default) | off
 
     std::map<std::string, std::string> fields;
 
@@ -86,11 +91,13 @@ struct SFTPAddress {
     std::string host; // without the brackets of an IPv6 literal
     int port = 22;
 
-    // The key of a cached connection.
-    std::string Key() const {
+    // "host:port", with brackets around an IPv6 literal.
+    std::string HostPort() const {
         const bool v6 = host.find(':') != std::string::npos;
-        return user + "@" + (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
+        return (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
     }
+    // The key of a cached connection.
+    std::string Key() const { return user + "@" + HostPort(); }
 };
 
 inline std::string SFTPLower(std::string s) {
@@ -181,6 +188,47 @@ inline bool ResolveSFTPAddress(const std::string& root, const SFTPCredential& cr
         return false;
     }
     return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Host key fingerprints, written the way OpenSSH prints them
+// (ssh-keygen -lf, ssh -v): "SHA256:" and the unpadded base64 of the digest.
+// ─────────────────────────────────────────────────────────────────────────────
+inline std::string SFTPFingerprint(const unsigned char* digest, size_t len) {
+    static const char* const kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "SHA256:";
+    for (size_t i = 0; i < len; i += 3) {
+        const unsigned int b0 = digest[i];
+        const unsigned int b1 = i + 1 < len ? digest[i + 1] : 0;
+        const unsigned int b2 = i + 2 < len ? digest[i + 2] : 0;
+        const unsigned int n = (b0 << 16) | (b1 << 8) | b2;
+        out += kAlphabet[(n >> 18) & 63];
+        out += kAlphabet[(n >> 12) & 63];
+        if (i + 1 < len)
+            out += kAlphabet[(n >> 6) & 63];
+        if (i + 2 < len)
+            out += kAlphabet[n & 63];
+    }
+    return out;
+}
+
+// A fingerprint as a user may paste it: with or without the "SHA256:" prefix
+// (in any case) and base64 padding.  Empty when it is not a SHA256 digest in
+// base64: 43 characters of the base64 alphabet.
+inline std::string NormalizeSFTPFingerprint(std::string fp) {
+    const std::string prefix = "sha256:";
+    if (fp.size() >= prefix.size() && SFTPLower(fp.substr(0, prefix.size())) == prefix)
+        fp = fp.substr(prefix.size());
+    while (!fp.empty() && fp.back() == '=')
+        fp.pop_back();
+    if (fp.size() != 43)
+        return "";
+    for (char c : fp) {
+        if (!std::isalnum((unsigned char)c) && c != '+' && c != '/')
+            return "";
+    }
+    return "SHA256:" + fp;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
