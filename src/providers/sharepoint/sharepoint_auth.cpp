@@ -83,18 +83,7 @@ bool SharePointDeviceCodeAuth::RefreshToken(std::string& err) {
                                             {"grant_type", "refresh_token"},
                                             {"scope", scope_}});
     std::string resp = PostForm(url, body, err);
-    if (resp.empty())
-        return false;
-    if (!JsonGet(resp, "error").empty()) {
-        err = "refresh: " + JsonGet(resp, "error");
-        return false;
-    }
-    std::string at = JsonGet(resp, "access_token");
-    if (at.empty())
-        return false;
-    token_.SetFromResponse(at, JsonGet(resp, "refresh_token"),
-                           std::max(JsonGetInt(resp, "expires_in"), 3600));
-    return true;
+    return TakeRefreshResponse(resp, 3600, err);
 }
 
 // ─── SharePointClientCredentialsAuth ───────────────────────────────────────────────────────────

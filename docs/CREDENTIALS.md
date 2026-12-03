@@ -463,6 +463,29 @@ agents. Certificate verification cannot be turned off.
 - **CLI history.** `CREATE SECRET` statements typed in the DuckDB shell are
   saved in its history file in plain text.
 
+## Token expiry and refresh
+
+Access tokens from the `oauth` providers are short-lived: an hour or two for
+Microsoft and Google, a few hours for Dropbox. CloudFS renews them with the
+refresh token it received at sign-in:
+
+- **Within 5 minutes of expiry**, the next request refreshes the access token. A
+  refresh is a single HTTPS request to the provider; it never prompts.
+- **If the refresh fails while the access token is still valid**, CloudFS keeps
+  using that token and tries to refresh again on the next request.
+- **If the refresh fails and the access token has expired** (the refresh token
+  was revoked, has expired, or the provider cannot be reached), CloudFS prints
+  the reason on stderr, for example
+  `[cloudfs sharepoint] The access token expired and could not be refreshed: sharepoint refresh: invalid_grant — AADSTS70008: ...`,
+  followed by `You need to sign in again.`, and starts a new interactive sign-in
+  in the middle of the query, as at first use. If that sign-in fails or times
+  out, the query fails with an error that names both causes.
+
+`client_credentials` and `service_account` have no refresh token: CloudFS
+requests a new access token from the stored credentials, without a prompt.
+`PROVIDER token` cannot be renewed: when the token expires, queries fail until
+you replace the secret with a new token.
+
 ## Persistent secrets on disk
 
 A persistent secret is written by DuckDB, not by CloudFS, to
