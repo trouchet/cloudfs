@@ -7,6 +7,11 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- [Credentials guide](docs/CREDENTIALS.md#token-lifecycle-and-revocation): how
+  long each provider's tokens last, what happens when a refresh fails, how to
+  switch account, remove a stored refresh token or revoke CloudFS's access, and
+  how to use the interactive logins from Jupyter, GUI tools and other clients
+  without a terminal (#61).
 - `cloudfs_sftp_timeout` (seconds, default 30, database-wide): how long an
   `sftp://` connection waits for the server at each step before the operation
   fails (#104). See [Timeouts](README.md#timeouts).
@@ -89,8 +94,61 @@ All notable changes to CloudFS are recorded here. The format follows
   `--bind 0.0.0.0`. Agents reached through an SSH tunnel or on the client's host
   need no change beyond `--root`.
 
+- **Breaking:** secret options are checked alike for every provider (#60), so
+  `CREATE SECRET` fails on what used to fail at the first query, or never.
+  `TYPE gdrive, PROVIDER oauth` without `CLIENT_ID`, and
+  `TYPE dropbox, PROVIDER oauth` without `APP_KEY` or `APP_SECRET`, fail with
+  `... required`; such a secret could not sign in anyway, so add the missing
+  option. `TYPE sharepoint, PROVIDER token` takes `TOKEN` only: remove
+  `TENANT_ID`, `CLIENT_ID` and `SCOPE`, which were accepted and ignored. The
+  OAuth scope requested from Microsoft is the new option `OAUTH_SCOPE`, accepted
+  by the `oauth` and `client_credentials` providers of `sharepoint` and
+  `onedrive` (`onedrive` `oauth` had no way to set it). `SCOPE` never was that
+  option: DuckDB takes `SCOPE` as the path prefix a secret applies to, so a
+  secret created with `SCOPE 'https://graph.microsoft.com/...'`, as
+  `docs/CREDENTIALS.md` advised, matched no `spfs://` or `odfs://` path;
+  recreate such a secret with `OAUTH_SCOPE` instead. Persistent secrets created
+  before this change still load; a `gdrive` or `dropbox` `oauth` secret without
+  its keys fails at its first query with the same message.
+
 ### Fixed
 
+- Error messages of SharePoint, OneDrive, Google Drive, Dropbox and VFS requests
+  now have one form,
+  `<provider> <operation> failed (HTTP <status>): <provider code>: <message>`,
+  with the provider's own code taken from the response: Graph `error.code` (and
+  `innerError.code`), Google `error.errors[].reason` (such as
+  `insufficientFilePermissions` or `userRateLimitExceeded`), Dropbox
+  `error_summary`. Many used to say only `stat failed 403`, `list failed` or
+  `uploadChunk 400`. A failed range read keeps the provider's code as well. A
+  401 or 403 adds what to do (renew the credentials; grant the permission or
+  consent; share the file) and a link to the provider's section of
+  [Getting Credentials](docs/CREDENTIALS.md); a Google 403 that is a rate limit
+  says so instead (#64).
+- Dropbox: a `get_metadata` 409 other than `path/not_found` (such as
+  `path/restricted_content` or `path/malformed_path`) was reported as a missing
+  file, so a write said its parent folder did not exist. Only `path/not_found`
+  means missing now; other errors are reported as they are (#64).
+- SharePoint: a failed `get drive` request showed the status and body of the
+  site request before it, which had succeeded (#64).
+- An `oauth` access token in its last 5 minutes started a new interactive
+  sign-in (a device code, a browser redirect or a pasted code) instead of using
+  the refresh token, so a long session stalled every hour waiting for the user.
+  The refresh token is now used as soon as the access token is within 5 minutes
+  of expiry. When the refresh fails, the reason (`invalid_grant`, ...) is
+  printed before the new sign-in and is part of the error if that sign-in fails;
+  before, it was lost. See
+  [How CloudFS renews a token](docs/CREDENTIALS.md#how-cloudfs-renews-a-token)
+  (#44).
+- The interactive `sharepoint` login asked for
+  `https://graph.microsoft.com/.default` alone, so Microsoft issued no refresh
+  token: the user had to sign in again every hour and `PERSIST_TOKEN` had
+  nothing to keep. The `sharepoint` and `onedrive` interactive logins now always
+  add `offline_access` to the scope, the default one or `OAUTH_SCOPE` (#60).
+- The token requests of the Microsoft device code and refresh flows and of the
+  Dropbox code and refresh flows are form-encoded. A client ID, client secret,
+  authorization code or refresh token containing `+`, `&`, `=` or `%` was sent
+  altered (#60).
 - `sftp://` failed, or crashed the process, as soon as DuckDB read from more
   than one thread: every thread used the one libssh2 session of the server at
   the same time, which libssh2 does not allow. `read_parquet` failed with

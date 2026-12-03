@@ -1,5 +1,7 @@
 #include "core/cloud_http.hpp"
 
+#include "core/provider_error.hpp"
+
 #include "yyjson.hpp"
 
 #include <algorithm>
@@ -558,6 +560,11 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         }
 
         err = "ReadRange HTTP " + std::to_string(status);
+        // The error body went to the caller's buffer: it holds the provider's
+        // error code (#64).
+        const std::string detail = ProviderErrorDetail(std::string(out_buffer, (size_t)written));
+        if (!detail.empty())
+            err += ": " + detail;
         return -1;
     }
     return -1;

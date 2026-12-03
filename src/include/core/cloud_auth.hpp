@@ -95,24 +95,12 @@ class OAuth2AuthBase : public ICloudAuthProvider {
   public:
     explicit OAuth2AuthBase(std::string provider_name) : provider_(std::move(provider_name)) {}
 
-    bool GetAccessToken(std::string& out, std::string& err) override {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (token_.IsValid() && !token_.IsExpiringSoon()) {
-            out = token_.access_token;
-            return true;
-        }
-        if (!token_.refresh_token.empty() && !token_.IsValid()) {
-            if (RefreshToken(err)) {
-                out = token_.access_token;
-                return true;
-            }
-            // Fall through to full re-auth
-        }
-        if (!AcquireToken(err))
-            return false;
-        out = token_.access_token;
-        return true;
-    }
+    // The access token in hand while it has more than 5 minutes left.  After
+    // that, with a refresh token, a refresh; if the refresh fails, the token in
+    // hand while it is still valid, then AcquireToken() (for the interactive
+    // providers, a new sign-in), with the refresh error printed to stderr and
+    // kept in `err` if the sign-in fails too.  See docs/CREDENTIALS.md.
+    bool GetAccessToken(std::string& out, std::string& err) override;
 
     std::string ProviderName() const override { return provider_; }
 
@@ -162,8 +150,18 @@ class OAuth2AuthBase : public ICloudAuthProvider {
     mutable std::mutex mu_;
     std::string provider_;
 
-    // Helper: POST application/x-www-form-urlencoded and return body
-    static std::string PostForm(const std::string& url, const std::string& body, std::string& err);
+    // POSTs `body`, which must already be application/x-www-form-urlencoded
+    // (UrlUtil::BuildQuery), and returns the response body; "" with `err` set
+    // on a transport failure.  Virtual so that tests can stand in for the
+    // token endpoint.
+    virtual std::string PostForm(const std::string& url, const std::string& body, std::string& err);
+    // `scope` (space-separated) with `word` appended unless already present.
+    static std::string AddScope(const std::string& scope, const std::string& word);
+    // For RefreshToken(): takes the token endpoint's answer to a refresh
+    // request (`resp` and `err` as PostForm returned them).  On failure, `err`
+    // says why, prefixed with "<provider> refresh: ".  The refresh token is
+    // kept unless the answer carries a new one.
+    bool TakeRefreshResponse(const std::string& resp, int min_expires_in, std::string& err);
     static std::string JsonGet(const std::string& json, const std::string& key);
     static int JsonGetInt(const std::string& json, const std::string& key);
 };

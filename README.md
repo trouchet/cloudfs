@@ -80,17 +80,18 @@ CREATE SECRET onedrive_secret (
     CLIENT_SECRET 'your-client-secret'
 );
 
--- List files
-SELECT * FROM ls('odfs://me/Documents/');
+-- List files.  An app-only secret has no signed-in user ("me"):
+-- name the owner of the drive.
+SELECT * FROM ls('odfs://alice@contoso.com/Documents/');
 
 -- Read Parquet directly
-SELECT * FROM 'odfs://me/Data/sales.parquet';
+SELECT * FROM 'odfs://alice@contoso.com/Data/sales.parquet';
 
 -- File metadata
-SELECT name, size, modified FROM stat('odfs://me/report.csv');
+SELECT name, size, modified FROM stat('odfs://alice@contoso.com/report.csv');
 
 -- Directory usage
-SELECT * FROM du('odfs://me/Projects/');
+SELECT * FROM du('odfs://alice@contoso.com/Projects/');
 ```
 
 ### Glob Patterns
@@ -190,13 +191,13 @@ The first path segment is not a folder for every scheme:
 
 | `TYPE`       | `PROVIDER`           | Parameters                                                             |
 | ------------ | -------------------- | ---------------------------------------------------------------------- |
-| `sharepoint` | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `SCOPE` (all optional)                       |
-| `sharepoint` | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`                     |
+| `sharepoint` | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `OAUTH_SCOPE` (all optional)                 |
+| `sharepoint` | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH_SCOPE` (optional)    |
 | `sharepoint` | `token`              | `TOKEN`                                                                |
-| `onedrive`   | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID` (both optional)                               |
-| `onedrive`   | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`                     |
+| `onedrive`   | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `OAUTH_SCOPE` (all optional)                 |
+| `onedrive`   | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH_SCOPE` (optional)    |
 | `onedrive`   | `token`              | `TOKEN`                                                                |
-| `gdrive`     | `oauth` (default)    | `CLIENT_ID`, `CLIENT_SECRET`, `REDIRECT_PORT`                          |
+| `gdrive`     | `oauth` (default)    | `CLIENT_ID`, `CLIENT_SECRET` (optional), `REDIRECT_PORT` (optional)    |
 | `gdrive`     | `service_account`    | `KEY_JSON` (contents of the service account key)                       |
 | `gdrive`     | `token`              | `TOKEN`                                                                |
 | `dropbox`    | `oauth` (default)    | `APP_KEY`, `APP_SECRET`                                                |

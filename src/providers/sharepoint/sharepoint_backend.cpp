@@ -1,6 +1,7 @@
 #include "providers/sharepoint_backend.hpp"
 
 #include "core/cloud_http.hpp"
+#include "core/provider_error.hpp"
 
 namespace duckdb {
 
@@ -62,7 +63,7 @@ bool SharePointBackend::ResolveRoot(const std::string& root, const std::string& 
 
     auto resp = http_.Get(site_url, tok);
     if (!resp.ok()) {
-        err = "get site failed (" + resp.StatusLine() + "): " + resp.body.substr(0, 200);
+        err = ProviderError("sharepoint", "get site", resp);
         return false;
     }
     std::string site_id = JsonUtil::GetString(resp.body, "id");
@@ -70,7 +71,7 @@ bool SharePointBackend::ResolveRoot(const std::string& root, const std::string& 
     auto drive_resp =
         http_.Get("https://graph.microsoft.com/v1.0/sites/" + site_id + "/drive", tok);
     if (!drive_resp.ok()) {
-        err = "sharepoint get drive failed (" + resp.Describe() + ")";
+        err = ProviderError("sharepoint", "get drive", drive_resp);
         return false;
     }
     out_id = JsonUtil::GetString(drive_resp.body, "id");
@@ -90,7 +91,7 @@ bool SharePointBackend::Stat(const std::string& root, const std::string& path,
         return false;
     }
     if (!resp.ok()) {
-        err = "stat failed (" + resp.StatusLine() + ")";
+        err = ProviderError("sharepoint", "stat", resp);
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");
@@ -139,7 +140,7 @@ bool SharePointBackend::ListFolder(const std::string& root, const std::string& f
 
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
-        err = "list failed (" + resp.StatusLine() + ")";
+        err = ProviderError("sharepoint", "list", resp);
         return false;
     }
 
@@ -167,7 +168,7 @@ bool SharePointBackend::CreateUploadSession(const std::string& root, const std::
     std::string body = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}";
     auto resp = http_.Post(url, tok, body);
     if (!resp.ok()) {
-        err = "sharepoint createUploadSession failed (" + resp.Describe() + ")";
+        err = ProviderError("sharepoint", "createUploadSession", resp);
         return false;
     }
     out.upload_url = JsonUtil::GetString(resp.body, "uploadUrl");
@@ -186,7 +187,7 @@ bool SharePointBackend::UploadChunk(const CloudUploadSession& s, const char* dat
     auto resp = http_.Put(s.upload_url, data, sz, hdrs);
     if (resp.status == 202 || resp.status == 201 || resp.status == 200)
         return true;
-    err = "uploadChunk failed (" + resp.StatusLine() + "): " + resp.body.substr(0, 200);
+    err = ProviderError("sharepoint", "upload chunk", resp);
     return false;
 }
 
@@ -196,7 +197,7 @@ bool SharePointBackend::DeleteItem(const std::string& root, const std::string& i
     auto resp =
         http_.Delete("https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + id, tok);
     if (resp.status != 204) {
-        err = "delete failed (" + resp.StatusLine() + ")";
+        err = ProviderError("sharepoint", "delete", resp);
         return false;
     }
     return true;
@@ -211,7 +212,7 @@ bool SharePointBackend::CreateFolder(const std::string& root, const std::string&
                        ",\"folder\":{},\"@microsoft.graph.conflictBehavior\":\"replace\"}";
     auto resp = http_.Post(url, tok, body);
     if (!resp.ok()) {
-        err = "sharepoint createFolder failed (" + resp.Describe() + ")";
+        err = ProviderError("sharepoint", "createFolder", resp);
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");
@@ -229,7 +230,7 @@ bool SharePointBackend::MoveItem(const std::string& root, const CloudItem& src_i
                        JsonUtil::EscapeJsonString(dst_parent.id) + "\"}}";
     auto resp = http_.Patch(url, tok, body);
     if (!resp.ok()) {
-        err = "move failed (" + resp.StatusLine() + ")";
+        err = ProviderError("sharepoint", "move", resp);
         return false;
     }
     return true;
@@ -243,7 +244,7 @@ bool SharePointBackend::AbortUpload(const CloudUploadSession& session, const std
     auto resp = http_.Delete(session.upload_url, tok);
     // 204 = cancelled, 404 = already expired/completed — both are fine
     if (resp.status != 204 && resp.status != 404) {
-        err = "abort upload failed (" + resp.StatusLine() + ")";
+        err = ProviderError("sharepoint", "abort upload", resp);
         return false;
     }
     return true;

@@ -30,11 +30,14 @@ DuckDB. Não há leitura de variáveis de ambiente.
 
 Três providers estão registrados para `TYPE sharepoint`:
 
-| `PROVIDER`           | Parâmetros                                         | Quando usar                    |
-| -------------------- | -------------------------------------------------- | ------------------------------ |
-| `oauth` (padrão)     | `TENANT_ID`, `CLIENT_ID`, `SCOPE`, `PERSIST_TOKEN` | Login interativo (device code) |
-| `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE` | Servidor, sem interação        |
-| `token`              | `TOKEN`                                            | Access token já obtido         |
+| `PROVIDER`           | Parâmetros                                               | Quando usar                    |
+| -------------------- | -------------------------------------------------------- | ------------------------------ |
+| `oauth` (padrão)     | `TENANT_ID`, `CLIENT_ID`, `OAUTH_SCOPE`, `PERSIST_TOKEN` | Login interativo (device code) |
+| `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH_SCOPE` | Servidor, sem interação        |
+| `token`              | `TOKEN`                                                  | Access token já obtido         |
+
+`OAUTH_SCOPE` é o escopo OAuth pedido à Microsoft. `SCOPE` é outra coisa: a
+opção do DuckDB que limita o secret a um prefixo de caminho (`spfs://...`).
 
 ```sql
 -- Interativo: abre o fluxo de device code no primeiro acesso.

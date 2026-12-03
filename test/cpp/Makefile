@@ -8,7 +8,8 @@ BUILD := $(ROOT)/build/release
 
 .PHONY: test upload oauth cache read clean
 test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob \
-		$(OUT)/test_sftp_util $(OUT)/test_sftp_pool $(OUT)/test_cache_metrics
+		$(OUT)/test_sftp_util $(OUT)/test_sftp_pool $(OUT)/test_cache_metrics \
+		$(OUT)/test_provider_error
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
 	$(OUT)/test_retry
@@ -17,15 +18,18 @@ test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_m
 	$(OUT)/test_sftp_util
 	$(OUT)/test_sftp_pool
 	$(OUT)/test_cache_metrics
+	$(OUT)/test_provider_error
 
 # cloud_http.cpp parses JSON with the yyjson copy vendored by DuckDB, which
 # includes a few header-only DuckDB helpers.
 YYJSON := $(ROOT)/duckdb/third_party/yyjson
 
-# cloud_http.cpp and the metrics collector it reports to.
-HTTP_SRC := $(ROOT)/src/core/cloud_http.cpp $(ROOT)/src/core/cloud_metrics.cpp
+# cloud_http.cpp, the metrics collector it reports to, and the provider error
+# messages it uses for failed range reads.
+HTTP_SRC := $(ROOT)/src/core/cloud_http.cpp $(ROOT)/src/core/cloud_metrics.cpp \
+	$(ROOT)/src/core/provider_error.cpp
 HTTP_DEPS := $(HTTP_SRC) $(ROOT)/src/include/core/cloud_http.hpp \
-	$(ROOT)/src/include/core/cloud_metrics.hpp
+	$(ROOT)/src/include/core/cloud_metrics.hpp $(ROOT)/src/include/core/provider_error.hpp
 
 $(OUT)/test_http_util: test_http_util.cpp $(HTTP_DEPS)
 	@mkdir -p $(OUT)
@@ -39,6 +43,12 @@ $(OUT)/test_loopback: test_loopback.cpp $(ROOT)/src/core/cloud_loopback.cpp $(RO
 		$(ROOT)/src/core/cloud_loopback.cpp -pthread -o $@
 
 $(OUT)/test_retry: test_retry.cpp scripted_server.hpp $(HTTP_DEPS)
+	@mkdir -p $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
+		-I$(ROOT)/duckdb/src/include $< \
+		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
+
+$(OUT)/test_provider_error: test_provider_error.cpp scripted_server.hpp $(HTTP_DEPS)
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
 		-I$(ROOT)/duckdb/src/include $< \
@@ -87,9 +97,15 @@ cache: $(OUT)/test_cache_identity
 read: $(OUT)/test_read_retry
 	$(OUT)/test_read_retry
 
-oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth
+oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth $(OUT)/test_oauth_forms \
+		$(OUT)/test_oauth_refresh
 	$(OUT)/test_oauth_persistence
 	$(OUT)/test_gdrive_oauth
+	$(OUT)/test_oauth_forms
+	$(OUT)/test_oauth_refresh
+
+# Stand-in token endpoint shared by the OAuth request tests.
+$(OUT)/test_oauth_forms $(OUT)/test_oauth_refresh: oauth_spy.hpp
 
 $(OUT)/test_%: test_%.cpp $(BUILD)/extension/cloudfs/libcloudfs_extension.a
 	@mkdir -p $(OUT)
