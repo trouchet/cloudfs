@@ -182,6 +182,12 @@ class CloudHttpClient {
     // Counters of the requests made through this client; off by default.
     HttpMetrics& Metrics() { return metrics_; }
 
+    // Where collection is switched on and off: read at the start of every
+    // Execute() and ReadRange(), which then turn Metrics() on or off to match,
+    // so a setting changed with SET applies to the next request.  Unset, only
+    // Metrics().SetEnabled() decides.
+    void SetMetricsSwitch(std::function<bool()> on) { metrics_switch_ = std::move(on); }
+
   private:
     static size_t WriteCb(char* p, size_t s, size_t n, void* ud);
     static size_t WriteBufCb(char* p, size_t s, size_t n, void* ud);
@@ -191,8 +197,11 @@ class CloudHttpClient {
 
     bool ShouldRetry(long status, const CloudRetryPolicy& policy);
     int64_t StallTimeoutS() const;
+    // Metrics().Enabled() after applying the switch, if there is one.
+    bool MetricsOn();
 
     std::function<int64_t()> stall_timeout_s_;
+    std::function<bool()> metrics_switch_;
     HttpMetrics metrics_;
 };
 

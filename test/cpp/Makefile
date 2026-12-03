@@ -40,9 +40,11 @@ $(OUT)/test_retry: test_retry.cpp scripted_server.hpp $(HTTP_DEPS)
 		-I$(ROOT)/duckdb/src/include $< \
 		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
 
+# -O2: the test prints the collector overhead per call, which only means
+# something for optimised code, as in the release build.
 $(OUT)/test_metrics: test_metrics.cpp scripted_server.hpp $(HTTP_DEPS)
 	@mkdir -p $(OUT)
-	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
 		-I$(ROOT)/duckdb/src/include $< \
 		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
 
