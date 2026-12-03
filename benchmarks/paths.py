@@ -205,6 +205,11 @@ def sample_metrics(duration_ns, result, snapshot):
     of the SQL result: with HTTP metrics (L2) the bytes are the snapshot's
     ``response_bytes_received``; without (L0) they are the size of the files
     the sample read (``result.source_bytes``).
+
+    With HTTP metrics the range reads are recorded too (``range_requests``,
+    ``range_bytes_requested``, ``range_bytes_received``), and, when the size of
+    the file read is known, ``transfer_fraction``: the bytes received over that
+    physical size (W2, RFC §5).
     """
     seconds = duration_ns / 1e9
     metrics = {"duration_ms": duration_ns / 1e6, "rows": result.rows}
@@ -229,4 +234,11 @@ def sample_metrics(duration_ns, result, snapshot):
             metrics["mib_per_second"] = transferred / MiB / seconds
     if seconds > 0:
         metrics["rows_per_second"] = result.rows / seconds
+    if snapshot is not None:
+        counters = snapshot["metrics"]
+        metrics["range_requests"] = counters.get("range_requests_total", 0)
+        metrics["range_bytes_requested"] = counters.get("range_bytes_requested", 0)
+        metrics["range_bytes_received"] = counters.get("range_bytes_received", 0)
+        if result.source_bytes:
+            metrics["transfer_fraction"] = counters["response_bytes_received"] / result.source_bytes
     return metrics

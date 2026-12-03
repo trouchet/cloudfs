@@ -29,6 +29,7 @@ from benchmarks import paths
 from benchmarks.faultproxy import rules as fault_rules
 from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
+from benchmarks.workloads import analytical  # noqa: F401 - registers the W2 workloads
 from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
 from benchmarks.workloads import namespace  # noqa: F401 - registers the W1 workloads
 
