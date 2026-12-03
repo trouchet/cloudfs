@@ -430,11 +430,12 @@ python -m unittest discover -s benchmarks/tests -t .
 The tests that start a real agent need `$CLOUDFS_AGENT` or Go on the `PATH` and
 are skipped otherwise.
 
-In CI, *Benchmark smoke (VFS)* runs the command above on every pull request that
-changes `src/`, `agent/` or `benchmarks/` (and on every push to `main`), with
-the extension built for linux_amd64, then `summarize`, and uploads `results/` as
-the `bench-smoke-results` artifact. It fails only on an invalid or failed run,
-never on a performance number.
+In CI, *Benchmark smoke (VFS)* also runs `parquet-full-scan` on the Smoke
+dataset through L0 and L2 (the `--dataset` command of "Access paths") on every
+pull request that changes `src/`, `agent/` or `benchmarks/` and on every push to
+`main`, with the extension built for linux_amd64, then `summarize`, and uploads
+`results/` as the `bench-smoke-results` artifact. It fails only on an invalid or
+failed run, never on a performance number.
 
 They need only the Python standard library, except the Parquet and Smoke profile
 tests, which need the `duckdb` package and are skipped without it. CI
