@@ -72,6 +72,11 @@ CloudFileSystem::CloudFileSystem(DatabaseInstance& db) : secrets_(db) {
             return 0; // the client's default
         return v.GetValue<int64_t>();
     });
+    http_.SetMetricsSwitch([instance]() -> bool {
+        Value v;
+        return DBConfig::GetConfig(*instance).TryGetCurrentSetting(kMetricsSetting, v) &&
+               !v.IsNull() && v.GetValue<bool>();
+    });
 }
 CloudFileSystem::~CloudFileSystem() = default;
 

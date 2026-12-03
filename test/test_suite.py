@@ -568,6 +568,85 @@ class ExternalChangeTest(CloudfsTest):
         self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
 
 
+class MetricsTest(CloudfsTest):
+    """cloudfs_metrics, cloudfs_metrics_reset() and cloudfs_metrics_snapshot() (#68)."""
+
+    @classmethod
+    def populate(cls, root):
+        local = duckdb.connect()
+        local.execute(
+            f"COPY (SELECT i FROM range(5000) t(i)) TO '{os.path.join(root, 'rows.parquet')}' (FORMAT parquet)"
+        )
+        local.close()
+
+    def setUp(self):
+        self.con.execute("SET cloudfs_metrics = false")
+        self.q("SELECT cloudfs_metrics_reset()")
+        self.q("SELECT cloudfs_clear_cache()")
+
+    def snapshot(self):
+        doc = json.loads(self.q("SELECT cloudfs_metrics_snapshot()")[0][0])
+        self.assertEqual(doc["schema_version"], "1.0")
+        self.assertEqual(sorted(doc), ["metrics", "schema_version"])
+        for key, value in doc["metrics"].items():
+            self.assertIs(type(value), int, key)
+        return doc["metrics"]
+
+    def read(self):
+        self.assertEqual(self.q(f"SELECT sum(i) FROM '{self.base}/rows.parquet'"), [(12497500,)])
+
+    def test_a_query_shows_its_requests(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.read()
+        m = self.snapshot()
+        self.assertGreater(m["http_requests_total"], 0)
+        self.assertGreaterEqual(m["http_attempts_total"], m["http_requests_total"])
+        self.assertEqual(m["http_status_total"], m["http_attempts_total"])
+        self.assertEqual(m["http_transport_errors_total"], 0)
+        self.assertGreater(m["endpoint_stat_requests_total"], 0)
+        self.assertGreater(m["endpoint_read_requests_total"], 0)
+        self.assertGreater(m["range_requests_total"], 0)
+        self.assertGreater(m["range_bytes_received"], 0)
+        self.assertEqual(m["range_bytes_received"], m["range_bytes_requested"])
+        self.assertGreater(m["response_bytes_received"], 0)
+        self.assertGreater(m["request_duration_us_total"], 0)
+        self.assertEqual(
+            m["http_requests_total"],
+            sum(v for k, v in m.items() if k.startswith("endpoint_") and k.endswith("_requests_total")),
+        )
+        self.assertNotIn(str(self.agent.port), json.dumps(m))
+        self.assertNotIn(TOKEN, json.dumps(m))
+
+    def test_reset_zeroes_every_counter(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.read()
+        self.assertGreater(self.snapshot()["http_requests_total"], 0)
+        self.assertEqual(self.q("SELECT cloudfs_metrics_reset()"), [("OK: metrics reset",)])
+        m = self.snapshot()
+        self.assertTrue(all(v == 0 for v in m.values()), m)
+        self.assertFalse(any(k.startswith(("endpoint_", "http_status_2")) for k in m), m)
+
+    def test_off_counts_nothing(self):
+        self.read()
+        m = self.snapshot()
+        self.assertTrue(all(v == 0 for v in m.values()), m)
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.read()
+        counted = self.snapshot()
+        self.con.execute("SET cloudfs_metrics = false")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.read()
+        self.assertEqual(self.snapshot(), counted)
+
+    def test_one_collector_for_every_connection(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        other = self.con.cursor()
+        other.execute(f"SELECT count(*) FROM '{self.base}/rows.parquet'").fetchall()
+        self.assertGreater(self.snapshot()["http_requests_total"], 0)
+        other.close()
+
+
 class MockAgent:
     """A stand-in for cloudfs-agent that misbehaves on /v1/read in a scripted way.
 
