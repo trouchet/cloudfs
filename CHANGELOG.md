@@ -15,6 +15,12 @@ All notable changes to CloudFS are recorded here. The format follows
   configuration, DuckDB version, dataset, topology and environment match, and
   otherwise refuses with the reasons. The report is reproducible byte for byte
   from the result files and never declares a regression from a single run (#90).
+- Benchmarks in CI: *Benchmark smoke (VFS)* runs `parquet-full-scan` on the
+  Smoke dataset through L0 and L2 with the extension built for linux_amd64, on
+  pull requests that change `src/`, `agent/` or `benchmarks/`, and keeps
+  `results/` as the `bench-smoke-results` artifact. Only an invalid or failed
+  run fails it, never a performance number; it is part of *CI result*. `run`
+  gains `--dataset <dir>` to replace the scenario's dataset (#91).
 - Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
   which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the

@@ -7,6 +7,8 @@ Usage::
         --path local,cloudfs-vfs
     python -m benchmarks run --scenario default --profile standard --workload noop \\
         [--config my.toml] [--results-dir results]
+    python -m benchmarks run --scenario vfs-local --profile smoke --dataset /tmp/smoke \\
+        --workload parquet-full-scan --path local,cloudfs-vfs
     python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer --path cloudfs-vfs \\
         [--faults rules.toml]
     python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
@@ -55,6 +57,11 @@ def _parser(registry):
         "--faults",
         metavar="RULES",
         help="fault rules file (TOML) for the proxy in front of the agent; vfs-local scenarios only",
+    )
+    run.add_argument(
+        "--dataset",
+        metavar="DIR",
+        help="dataset directory (with its manifest.json); overrides the scenario's dataset",
     )
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
     summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
@@ -120,6 +127,10 @@ def main(argv=None, registry=None):
         cfg = config.load(args.config, scenario=args.scenario, profile=args.profile)
         if args.path is not None:
             cfg = dataclasses.replace(cfg, paths=config.check_paths(list(paths.parse(args.path)), "--path"))
+        if args.dataset is not None:
+            if not os.path.isdir(args.dataset):
+                raise ValueError(f"--dataset {args.dataset}: not a directory")
+            cfg = dataclasses.replace(cfg, dataset=os.path.abspath(args.dataset))
         if args.faults is not None:
             if cfg.topology != "vfs-local":
                 raise ValueError(f"--faults needs a vfs-local scenario; {cfg.scenario!r} has topology {cfg.topology!r}")

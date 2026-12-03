@@ -14,6 +14,8 @@ $GITHUB_OUTPUT as `name=true` or `name=false`:
   vfs         VFS integration tests (needs build)
   sftp        SFTP integration tests (needs build)
   bench       Benchmark framework unit tests
+  bench_smoke Benchmark smoke (VFS): the Smoke benchmark on L0 and L2 (needs
+              build)
   full        the other nine platforms of the build matrix
 
 A path that matches no rule turns on every Linux test, so a new directory is
@@ -29,7 +31,7 @@ import os
 import subprocess
 import sys
 
-OUTPUTS = ("build", "ext_unit", "cpp_unit", "agent_unit", "vfs", "sftp", "bench", "full")
+OUTPUTS = ("build", "ext_unit", "cpp_unit", "agent_unit", "vfs", "sftp", "bench", "bench_smoke", "full")
 LINUX_TESTS = frozenset(OUTPUTS) - {"full"}
 EVERYTHING = frozenset(OUTPUTS)
 FULL_LABEL = "ci:full"
@@ -64,14 +66,15 @@ _NONE_PREFIXES = ("docs/", "scripts/")
 
 # First match wins.
 _PREFIX_RULES = (
-    ("src/", {"build", "ext_unit", "cpp_unit", "vfs", "sftp"}),
+    ("src/", {"build", "ext_unit", "cpp_unit", "vfs", "sftp", "bench_smoke"}),
     ("test/sql/", {"build"}),
     ("test/cpp/", {"cpp_unit", "ext_unit"}),
     ("test/test_suite.py", {"build", "vfs"}),
     ("test/test_sftp_suite.py", {"build", "sftp"}),
-    # bench-unit builds the agent for its vfs-local topology tests.
-    ("agent/", {"agent_unit", "build", "vfs", "bench"}),
-    ("benchmarks/", {"bench"}),
+    # bench-unit builds the agent for its vfs-local topology tests; bench-smoke
+    # runs the benchmark through the extension and the agent.
+    ("agent/", {"agent_unit", "build", "vfs", "bench", "bench_smoke"}),
+    ("benchmarks/", {"bench", "build", "bench_smoke"}),
 )
 
 
