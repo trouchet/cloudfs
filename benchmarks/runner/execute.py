@@ -42,6 +42,8 @@ def _iterate(wl, ctx, path=None):
             raise TypeError(f"metric {name!r} must be a number, got {metric!r}")
         if name.startswith("resources."):
             raise TypeError(f"metric {name!r}: the resources. prefix is reserved for the resource sampler")
+        if name.startswith("faults."):
+            raise TypeError(f"metric {name!r}: the faults. prefix is reserved for the fault proxy")
 
     fields = {}
     if path is not None:
@@ -228,6 +230,7 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
                 path.open(ctx)
             set_up = True
             sampler = _sampler(cfg, topology, ctx.temp_dir)
+            proxy = getattr(topology, "fault_proxy", None)
             wl.setup(ctx)
             for i in range(cfg.warmup):
                 for path in schedule:
@@ -241,12 +244,17 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
             for _ in range(cfg.samples):
                 for path in schedule:
                     started_at = results.now()
+                    mark = proxy.mark() if proxy is not None else None
                     sampler.begin()
                     try:
                         duration, metrics, correctness, fields = _iterate(wl, ctx, path)
                     finally:
                         usage = sampler.end()
                     metrics.update(usage)
+                    if proxy is not None:
+                        # What the proxy saw during this sample: compare
+                        # faults.requests with the HTTP attempts of the sample.
+                        metrics.update({f"faults.{k}": v for k, v in proxy.counts(mark).items()})
                     sample = {
                         "schema_version": results.SCHEMA_VERSION,
                         "kind": "sample",
@@ -285,6 +293,7 @@ def run(cfg, wl, results_dir, provenance=None, path_factory=None):
                     if sampler is not None:
                         sampler.stop()
                     topology.stop()
+                    scenarios.write_fault_files(writer.dir, topology)
                     if sampler is not None:
                         _write_resources(writer.dir, sampler, topology)
                 finally:

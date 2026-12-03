@@ -7,6 +7,14 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: a fault-injection proxy between CloudFS and a local
+  `cloudfs-agent` (`benchmarks/faultproxy`, `--scenario vfs-local-proxy` or
+  `--faults <rules.toml>`). Seeded rules delay requests or answer 429/503, with
+  `Retry-After` in seconds or as an HTTP-date, without reaching the agent. Each
+  run records the rules and a log of every request (`faults.json`,
+  `faults.jsonl`), and each sample records the proxy's counts next to the new
+  `http_attempts` metric. The upstream must be loopback or the configured VFS
+  endpoint. For tests and benchmarks only (#85).
 - Benchmarks: W1 namespace workloads `w1-stat`, `w1-ls`, `w1-ls-recursive`,
   `w1-du`, `w1-glob` and `w1-glob-recursive`, on L0 and L2. Each listing is
   checked against the manifest (no duplicate, missing or extra entry) and

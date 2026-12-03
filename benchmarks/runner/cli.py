@@ -7,6 +7,8 @@ Usage::
         --path local,cloudfs-vfs
     python -m benchmarks run --scenario default --profile standard --workload noop \\
         [--config my.toml] [--results-dir results]
+    python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer --path cloudfs-vfs \\
+        [--faults rules.toml]
     python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 
 Exit status of ``run``: 0 for a valid run, 1 for an invalid run (integrity
@@ -24,6 +26,7 @@ import sys
 import traceback
 
 from benchmarks import paths
+from benchmarks.faultproxy import rules as fault_rules
 from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
 from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
@@ -41,6 +44,11 @@ def _parser(registry):
     run.add_argument(
         "--path",
         help=f"comma-separated access paths ({', '.join(paths.ids())}); overrides the scenario's paths",
+    )
+    run.add_argument(
+        "--faults",
+        metavar="RULES",
+        help="fault rules file (TOML) for the proxy in front of the agent; vfs-local scenarios only",
     )
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
     summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
@@ -78,6 +86,12 @@ def main(argv=None, registry=None):
         cfg = config.load(args.config, scenario=args.scenario, profile=args.profile)
         if args.path is not None:
             cfg = dataclasses.replace(cfg, paths=config.check_paths(list(paths.parse(args.path)), "--path"))
+        if args.faults is not None:
+            if cfg.topology != "vfs-local":
+                raise ValueError(f"--faults needs a vfs-local scenario; {cfg.scenario!r} has topology {cfg.topology!r}")
+            cfg = dataclasses.replace(cfg, faults=os.path.abspath(args.faults))
+        if cfg.faults is not None:
+            fault_rules.load(cfg.faults)
         workload_cls = registry.get(args.workload)
         execute.check_paths(cfg, workload_cls)
     except (config.ConfigError, workload.UnknownWorkload, paths.UnknownPath, ValueError) as e:

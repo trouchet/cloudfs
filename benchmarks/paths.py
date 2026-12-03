@@ -218,6 +218,7 @@ def sample_metrics(duration_ns, result, snapshot):
         transferred = counters["response_bytes_received"]
         metrics["bytes_received"] = transferred
         metrics["http_requests"] = counters.get("http_requests_total", 0)
+        metrics["http_attempts"] = counters.get("http_attempts_total", 0)
         if result.rows:
             metrics["http_requests_per_row"] = metrics["http_requests"] / result.rows
     else:

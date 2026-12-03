@@ -1,0 +1,20 @@
+# Fault rules of the bundled vfs-local-proxy scenario (BENCH-010A): about three
+# reads in ten are answered 429 with Retry-After: 1, and the first listing 503
+# with an HTTP-date Retry-After, both without reaching the agent. The seed makes
+# the choice of reads the same on every run. See benchmarks/faultproxy/rules.py.
+seed = 1
+
+[[rules]]
+endpoint = "read"
+action = "respond"
+status = 429
+retry_after = 1
+probability = 0.3
+
+[[rules]]
+endpoint = "list"
+action = "respond"
+status = 503
+retry_after = 1
+retry_after_format = "http-date"
+count = 1

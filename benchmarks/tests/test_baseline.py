@@ -390,7 +390,10 @@ class SampleMetricsTest(unittest.TestCase):
 
     def test_l2_known_values(self):
         result = workload.QueryResult(rows=1000, checksum="c", source_bytes=1, time_to_first_row_ns=250_000_000)
-        snapshot = {"schema_version": "1.0", "metrics": {"response_bytes_received": 8 * MiB, "http_requests_total": 3}}
+        snapshot = {
+            "schema_version": "1.0",
+            "metrics": {"response_bytes_received": 8 * MiB, "http_requests_total": 3, "http_attempts_total": 5},
+        }
         m = paths.sample_metrics(2_000_000_000, result, snapshot)
         self.assertEqual(m["duration_ms"], 2000.0)
         self.assertEqual(m["time_to_first_row_ms"], 250.0)
@@ -398,6 +401,7 @@ class SampleMetricsTest(unittest.TestCase):
         self.assertEqual(m["bytes_transferred"], 8 * MiB)
         self.assertEqual(m["bytes_received"], 8 * MiB)
         self.assertEqual(m["http_requests"], 3)
+        self.assertEqual(m["http_attempts"], 5)
         self.assertEqual(m["mib_per_second"], 4.0)
         self.assertEqual(m["rows_per_second"], 500.0)
 

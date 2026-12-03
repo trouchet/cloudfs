@@ -44,3 +44,11 @@ topology = "vfs-local"
 # $CLOUDFS_VFS_TOKEN. Results record the topology, never the token.
 [scenarios.vfs-remote]
 topology = "vfs-remote"
+
+# BENCH-010A. vfs-local with the fault-injection proxy between CloudFS and the
+# agent: the rules file decides which requests are delayed or answered 429/503
+# without reaching the agent (path relative to this file; --faults replaces it).
+# The run directory gets faults.json and faults.jsonl. Tests and benchmarks only.
+[scenarios.vfs-local-proxy]
+topology = "vfs-local"
+faults = "../faultproxy/examples/throttle.toml"
