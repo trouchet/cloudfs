@@ -30,6 +30,7 @@ All notable changes to CloudFS are recorded here. The format follows
   (`SHA256:...`, as `ssh-keygen -lf` prints it). An unknown or changed key fails
   with an error that shows the server's key type and SHA256 fingerprint and how
   to trust it. To migrate:
+
   - if you already `ssh` to the server from the same account, nothing changes:
     its key is in `~/.ssh/known_hosts`;
   - otherwise add the server to `~/.ssh/known_hosts` (`ssh-keyscan`, then
@@ -38,6 +39,7 @@ All notable changes to CloudFS are recorded here. The format follows
   - for a throwaway test server only, `HOST_KEY_CHECK 'off'` restores the old
     behaviour. See
     [Host key verification](docs/CREDENTIALS.md#host-key-verification).
+
 - `ls(url, pattern := ...)` filters folders too: a folder row appears only when
   its name matches. With `recursive := true` the walk still descends into every
   folder, so `ls(url, recursive := true, pattern := '*.csv')` returns every CSV
