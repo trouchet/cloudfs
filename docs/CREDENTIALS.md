@@ -84,11 +84,15 @@ Notes:
   tenant.
 - **Use your tenant ID, or `organizations`, for work and school accounts.** The
   default `TENANT_ID` is `common`.
-- A refresh token is issued only when the requested scope includes
-  `offline_access`. `onedrive` requests it. `sharepoint` requests
-  `https://graph.microsoft.com/.default` unless you pass `SCOPE`; if you are
-  asked to sign in again after about an hour, pass
-  `SCOPE 'https://graph.microsoft.com/Files.ReadWrite.All offline_access'`.
+- **The requested scope.** `sharepoint` asks for
+  `https://graph.microsoft.com/.default` (the permissions granted to the app)
+  and `onedrive` for `https://graph.microsoft.com/Files.ReadWrite`. To ask for
+  something else, pass `OAUTH_SCOPE`, for example
+  `OAUTH_SCOPE 'https://graph.microsoft.com/Files.Read'`. CloudFS always adds
+  `offline_access`, without which Microsoft issues no refresh token.
+- **`OAUTH_SCOPE`, not `SCOPE`.** `SCOPE` is DuckDB's own option: the path
+  prefix the secret applies to (see [Storing secrets](#storing-secrets)). A
+  Graph URL in `SCOPE` makes the secret match no `spfs://` or `odfs://` path.
 
 ### 2b. Unattended access (`PROVIDER client_credentials`)
 
@@ -137,6 +141,8 @@ Notes:
 
 - `TENANT_ID` must be your tenant's ID or domain name; `common` does not apply
   to this flow.
+- The scope defaults to `https://graph.microsoft.com/.default`, the only form
+  this flow accepts; `OAUTH_SCOPE` changes it.
 - This flow reaches organizational data only. It does not work for personal
   Microsoft accounts (OneDrive personal); use `oauth` or `token` there.
 - Microsoft recommends certificates over client secrets for production. CloudFS
@@ -144,7 +150,8 @@ Notes:
 
 ### 2c. A token you already have (`PROVIDER token`)
 
-Any valid Microsoft Graph access token works. The Azure CLI
+Any valid Microsoft Graph access token works. The secret takes `TOKEN` only. The
+Azure CLI
 [documents](https://learn.microsoft.com/en-us/cli/azure/account?view=azure-cli-latest#az-account-get-access-token)
 this command for Graph:
 
@@ -211,7 +218,8 @@ CloudFS opened for the occasion.
    on the **Clients** page click **Create client** and select the **Desktop
    app** application type. Other client types are rejected with
    `redirect_uri_mismatch`.
-1. Copy the client ID and the client secret.
+1. Copy the client ID and the client secret. `CLIENT_ID` is required;
+   `CREATE SECRET` fails without it.
 
 ```sql
 CREATE PERSISTENT SECRET gd (
@@ -287,6 +295,9 @@ The **App key** (`APP_KEY`) and **App secret** (`APP_SECRET`) are on the app's
 ([Developer Console guide](https://docs.dropboxapi.com/dropbox-api/docs/get-started/tutorial/app-console)).
 
 ### Interactive login (`PROVIDER oauth`)
+
+`APP_KEY` and `APP_SECRET` are both required; `CREATE SECRET` fails without
+them.
 
 ```sql
 CREATE SECRET dbx (

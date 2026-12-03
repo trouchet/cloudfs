@@ -89,8 +89,34 @@ All notable changes to CloudFS are recorded here. The format follows
   `--bind 0.0.0.0`. Agents reached through an SSH tunnel or on the client's host
   need no change beyond `--root`.
 
+- **Breaking:** secret options are checked alike for every provider (#60), so
+  `CREATE SECRET` fails on what used to fail at the first query, or never.
+  `TYPE gdrive, PROVIDER oauth` without `CLIENT_ID`, and
+  `TYPE dropbox, PROVIDER oauth` without `APP_KEY` or `APP_SECRET`, fail with
+  `... required`; such a secret could not sign in anyway, so add the missing
+  option. `TYPE sharepoint, PROVIDER token` takes `TOKEN` only: remove
+  `TENANT_ID`, `CLIENT_ID` and `SCOPE`, which were accepted and ignored. The
+  OAuth scope requested from Microsoft is the new option `OAUTH_SCOPE`, accepted
+  by the `oauth` and `client_credentials` providers of `sharepoint` and
+  `onedrive` (`onedrive` `oauth` had no way to set it). `SCOPE` never was that
+  option: DuckDB takes `SCOPE` as the path prefix a secret applies to, so a
+  secret created with `SCOPE 'https://graph.microsoft.com/...'`, as
+  `docs/CREDENTIALS.md` advised, matched no `spfs://` or `odfs://` path;
+  recreate such a secret with `OAUTH_SCOPE` instead. Persistent secrets created
+  before this change still load; a `gdrive` or `dropbox` `oauth` secret without
+  its keys fails at its first query with the same message.
+
 ### Fixed
 
+- The interactive `sharepoint` login asked for
+  `https://graph.microsoft.com/.default` alone, so Microsoft issued no refresh
+  token: the user had to sign in again every hour and `PERSIST_TOKEN` had
+  nothing to keep. The `sharepoint` and `onedrive` interactive logins now always
+  add `offline_access` to the scope, the default one or `OAUTH_SCOPE` (#60).
+- The token requests of the Microsoft device code and refresh flows and of the
+  Dropbox code and refresh flows are form-encoded. A client ID, client secret,
+  authorization code or refresh token containing `+`, `&`, `=` or `%` was sent
+  altered (#60).
 - `sftp://` failed, or crashed the process, as soon as DuckDB read from more
   than one thread: every thread used the one libssh2 session of the server at
   the same time, which libssh2 does not allow. `read_parquet` failed with

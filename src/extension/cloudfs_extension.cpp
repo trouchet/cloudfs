@@ -107,6 +107,12 @@ static SFTPCredential SFTPCommonCredential(const SecretParams& p, const char* me
 static const char* const kAzureCliClientId = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
 static const char* const kGraphDefaultScope = "https://graph.microsoft.com/.default";
 
+// The OAuth scope requested from Microsoft.  The option cannot be SCOPE: DuckDB
+// takes SCOPE for itself, as the path prefix a secret applies to, and never
+// passes it on.  The interactive providers fill in their default scope and
+// always add offline_access; see SharePointDeviceCodeAuth.
+static const char* const kOAuthScopeKey = "oauth_scope";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Secret types and providers
 //
@@ -120,74 +126,79 @@ static const char* const kGraphDefaultScope = "https://graph.microsoft.com/.defa
 // true): when the secret is PERSISTENT, the refresh token obtained at login is
 // stored in it so later processes do not prompt again.  PERSIST_TOKEN false
 // keeps that token in memory only.
+//
+// A provider accepts only the options it uses, so that a mistaken option fails
+// CREATE SECRET instead of being ignored, and options without which the login
+// cannot even start are required here rather than at the first query.
 // ─────────────────────────────────────────────────────────────────────────────
 static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry& secrets) {
     using AuthPtr = std::shared_ptr<ICloudAuthProvider>;
 
     // ── SharePoint ────────────────────────────────────────────────────────────
-    secrets.Register(
-        loader, "sharepoint", "oauth", {"tenant_id", "client_id", "scope", "persist_token"},
-        [](const SecretParams& p) -> AuthPtr {
-            return std::make_shared<SharePointDeviceCodeAuth>(
-                p.GetOr("tenant_id", "common"), p.GetOr("client_id", kAzureCliClientId),
-                p.GetOr("scope", kGraphDefaultScope));
-        });
-    secrets.Register(loader, "sharepoint", "token", {"tenant_id", "client_id", "scope", "token"},
+    secrets.Register(loader, "sharepoint", "oauth",
+                     {"tenant_id", "client_id", kOAuthScopeKey, "persist_token"},
+                     [](const SecretParams& p) -> AuthPtr {
+                         return std::make_shared<SharePointDeviceCodeAuth>(
+                             p.GetOr("tenant_id", "common"),
+                             p.GetOr("client_id", kAzureCliClientId), p.Get(kOAuthScopeKey));
+                     });
+    secrets.Register(loader, "sharepoint", "token", {"token"},
                      [](const SecretParams& p) -> AuthPtr {
                          return std::make_shared<StaticTokenAuth>(
                              "sharepoint", Require(p, "token", "sharepoint token"));
                      });
     secrets.Register(loader, "sharepoint", "client_credentials",
-                     {"tenant_id", "client_id", "client_secret", "scope"},
+                     {"tenant_id", "client_id", "client_secret", kOAuthScopeKey},
                      [](const SecretParams& p) -> AuthPtr {
                          const char* what = "sharepoint client_credentials";
                          auto tenant = Require(p, "tenant_id", what);
                          auto client = Require(p, "client_id", what);
                          auto secret = Require(p, "client_secret", what);
                          return std::make_shared<SharePointClientCredentialsAuth>(
-                             tenant, client, secret, p.GetOr("scope", kGraphDefaultScope));
+                             tenant, client, secret, p.GetOr(kOAuthScopeKey, kGraphDefaultScope));
                      });
 
     // ── OneDrive ──────────────────────────────────────────────────────────────
-    secrets.Register(loader, "onedrive", "oauth", {"tenant_id", "client_id", "persist_token"},
+    secrets.Register(loader, "onedrive", "oauth",
+                     {"tenant_id", "client_id", kOAuthScopeKey, "persist_token"},
                      [](const SecretParams& p) -> AuthPtr {
                          return std::make_shared<OneDriveAuth>(
                              p.GetOr("tenant_id", "common"),
-                             p.GetOr("client_id", kAzureCliClientId));
+                             p.GetOr("client_id", kAzureCliClientId), p.Get(kOAuthScopeKey));
                      });
     secrets.Register(loader, "onedrive", "token", {"token"}, [](const SecretParams& p) -> AuthPtr {
         return std::make_shared<StaticTokenAuth>("onedrive", Require(p, "token", "onedrive token"));
     });
     secrets.Register(loader, "onedrive", "client_credentials",
-                     {"tenant_id", "client_id", "client_secret", "scope"},
+                     {"tenant_id", "client_id", "client_secret", kOAuthScopeKey},
                      [](const SecretParams& p) -> AuthPtr {
                          const char* what = "onedrive client_credentials";
                          auto tenant = Require(p, "tenant_id", what);
                          auto client = Require(p, "client_id", what);
                          auto secret = Require(p, "client_secret", what);
                          return std::make_shared<OneDriveClientCredentialsAuth>(
-                             tenant, client, secret, p.GetOr("scope", kGraphDefaultScope));
+                             tenant, client, secret, p.GetOr(kOAuthScopeKey, kGraphDefaultScope));
                      });
 
     // ── Google Drive ──────────────────────────────────────────────────────────
-    secrets.Register(loader, "gdrive", "oauth",
-                     {"client_id", "client_secret", "redirect_port", "persist_token"},
-                     [](const SecretParams& p) -> AuthPtr {
-                         // 0 (the default) lets the system pick a free port.
-                         int port = 0;
-                         auto port_text = p.Get("redirect_port");
-                         if (!port_text.empty()) {
-                             bool digits = port_text.size() <= 5;
-                             for (char c : port_text)
-                                 digits = digits && c >= '0' && c <= '9';
-                             port = digits ? std::stoi(port_text) : -1;
-                             if (port < 0 || port > 65535)
-                                 throw InvalidInputException(
-                                     "gdrive oauth: REDIRECT_PORT must be a port number (0-65535)");
-                         }
-                         return std::make_shared<GDriveOAuthProvider>(p.Get("client_id"),
-                                                                      p.Get("client_secret"), port);
-                     });
+    secrets.Register(
+        loader, "gdrive", "oauth", {"client_id", "client_secret", "redirect_port", "persist_token"},
+        [](const SecretParams& p) -> AuthPtr {
+            auto client_id = Require(p, "client_id", "gdrive oauth");
+            // 0 (the default) lets the system pick a free port.
+            int port = 0;
+            auto port_text = p.Get("redirect_port");
+            if (!port_text.empty()) {
+                bool digits = port_text.size() <= 5;
+                for (char c : port_text)
+                    digits = digits && c >= '0' && c <= '9';
+                port = digits ? std::stoi(port_text) : -1;
+                if (port < 0 || port > 65535)
+                    throw InvalidInputException(
+                        "gdrive oauth: REDIRECT_PORT must be a port number (0-65535)");
+            }
+            return std::make_shared<GDriveOAuthProvider>(client_id, p.Get("client_secret"), port);
+        });
     secrets.Register(loader, "gdrive", "service_account", {"key_json"},
                      [](const SecretParams& p) -> AuthPtr {
                          return std::make_shared<GDriveServiceAccountAuth>(
@@ -200,8 +211,10 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
     // ── Dropbox ───────────────────────────────────────────────────────────────
     secrets.Register(loader, "dropbox", "oauth", {"app_key", "app_secret", "persist_token"},
                      [](const SecretParams& p) -> AuthPtr {
-                         return std::make_shared<DropboxOAuthProvider>(p.Get("app_key"),
-                                                                       p.Get("app_secret"));
+                         // The code flow without PKCE: the token requests carry the secret.
+                         auto key = Require(p, "app_key", "dropbox oauth");
+                         auto secret = Require(p, "app_secret", "dropbox oauth");
+                         return std::make_shared<DropboxOAuthProvider>(key, secret);
                      });
     secrets.Register(loader, "dropbox", "token", {"token"}, [](const SecretParams& p) -> AuthPtr {
         return std::make_shared<StaticTokenAuth>("dropbox", Require(p, "token", "dropbox token"));
