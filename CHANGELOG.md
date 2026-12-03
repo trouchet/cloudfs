@@ -7,6 +7,11 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
+  which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
+  and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the
+  metrics snapshot. Smoke now has CSV, NDJSON and binary files of 1 and 16 MiB,
+  and Standard has CSV and NDJSON files of 256 MiB (#80).
 - Benchmarks: W2 analytical workloads on Parquet, `w2-full-scan`,
   `w2-project-1`, `w2-project-4`, `w2-project-all`, `w2-filter-selective` and
   `w2-filter-empty`, on L0 and L2. Their checksum is an XOR of DuckDB's row

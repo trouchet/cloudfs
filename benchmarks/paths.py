@@ -210,6 +210,10 @@ def sample_metrics(duration_ns, result, snapshot):
     ``range_bytes_requested``, ``range_bytes_received``), and, when the size of
     the file read is known, ``transfer_fraction``: the bytes received over that
     physical size (W2, RFC §5).
+
+    With HTTP metrics, ``open_latency_ms`` is the mean time CloudFS took to open
+    a file in the sample (the snapshot's ``fs_open`` counters, W3, RFC §5); on
+    L0 the time to first row stands for it.
     """
     seconds = duration_ns / 1e9
     metrics = {"duration_ms": duration_ns / 1e6, "rows": result.rows}
@@ -241,4 +245,7 @@ def sample_metrics(duration_ns, result, snapshot):
         metrics["range_bytes_received"] = counters.get("range_bytes_received", 0)
         if result.source_bytes:
             metrics["transfer_fraction"] = counters["response_bytes_received"] / result.source_bytes
+        opens = counters.get("fs_open_total", 0)
+        if opens:
+            metrics["open_latency_ms"] = counters.get("fs_open_duration_us_total", 0) / opens / 1000
     return metrics
