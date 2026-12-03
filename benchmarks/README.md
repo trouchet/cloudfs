@@ -40,6 +40,11 @@ complete generator configurations:
 | standard | 1000        | 256 MiB | ~256 MiB | manual |
 | stress   | 10000       | 1 GiB   | ~1 GiB   | manual |
 
+The small files of each profile include `small/deep`, a chain of six folders
+with one file in each, and `small/empty`, a folder with nothing in it
+(`empty_dirs`). The largest flat folder holds 73 files in Smoke, 993 in Standard
+and 4993 in Stress, which is five pages of the agent's listing.
+
 The Parquet files are written by DuckDB itself
 (`COPY ... (FORMAT PARQUET, ROW_GROUP_SIZE n, COMPRESSION c)`, on one thread)
 from 36 columns of varied types computed from the row number and the seed, so
@@ -195,6 +200,37 @@ from the manifest (`params.file` chooses another file):
   result is one row whose checksum is the file's SHA-256;
 - `parquet-full-scan`: every row and column of the largest Parquet file; its
   result is the row count and the manifest's `logical_checksum`.
+
+### W1: namespace
+
+Six workloads measure metadata operations on one folder, `params.dir` (default:
+`small` for the recursive ones, otherwise the folder with the most files
+directly in it):
+
+| Workload            | L2 (`cloudfs-vfs`)           | L0 (`local`)      |
+| ------------------- | ---------------------------- | ----------------- |
+| `w1-stat`           | `stat()` of each file in it  | `os.stat`         |
+| `w1-ls`             | `ls(dir)`                    | `os.scandir`      |
+| `w1-ls-recursive`   | `ls(dir, recursive := true)` | `os.walk`         |
+| `w1-du`             | `du(dir)`                    | `os.walk`, summed |
+| `w1-glob`           | `glob('<dir>/*')`            | the same SQL      |
+| `w1-glob-recursive` | `glob('<dir>/**')`           | the same SQL      |
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload w1-ls-recursive --path local,cloudfs-vfs
+```
+
+Every listing is compared with the manifest's files and folders, empty folders
+included. A duplicate, a missing entry or an extra one fails the sample, and the
+two paths must agree on the entry count and checksum. Each sample records
+`entries`, `files`, `files_per_second` and `depth` (the most path segments below
+the folder); on L2 also `http_requests_per_row`, the requests per entry
+discovered. With `cache_state = "cold"`, each `ls()` of a folder of N entries
+makes ceil(N / 1000) listing requests. Run one folder per run to separate the
+results by depth and size. Only the glob patterns the code supports today are
+used (a last-segment `*` and `**`); see #49. Concurrent listings come with
+BENCH-009A.
 
 Each sample of a run on paths (result schema 1.1) records:
 

@@ -7,6 +7,12 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W1 namespace workloads `w1-stat`, `w1-ls`, `w1-ls-recursive`,
+  `w1-du`, `w1-glob` and `w1-glob-recursive`, on L0 and L2. Each listing is
+  checked against the manifest (no duplicate, missing or extra entry) and
+  records files per second, depth and, on L2, requests per entry. The dataset
+  profiles gain a deep folder chain and an empty folder (`empty_dirs`), and the
+  Stress profile has a folder of five listing pages (#78).
 - [Credentials guide](docs/CREDENTIALS.md#token-lifecycle-and-revocation): how
   long each provider's tokens last, what happens when a refresh fails, how to
   switch account, remove a stored refresh token or revoke CloudFS's access, and
