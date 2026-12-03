@@ -80,17 +80,18 @@ CREATE SECRET onedrive_secret (
     CLIENT_SECRET 'your-client-secret'
 );
 
--- List files
-SELECT * FROM ls('odfs://me/Documents/');
+-- List files.  An app-only secret has no signed-in user ("me"):
+-- name the owner of the drive.
+SELECT * FROM ls('odfs://alice@contoso.com/Documents/');
 
 -- Read Parquet directly
-SELECT * FROM 'odfs://me/Data/sales.parquet';
+SELECT * FROM 'odfs://alice@contoso.com/Data/sales.parquet';
 
 -- File metadata
-SELECT name, size, modified FROM stat('odfs://me/report.csv');
+SELECT name, size, modified FROM stat('odfs://alice@contoso.com/report.csv');
 
 -- Directory usage
-SELECT * FROM du('odfs://me/Projects/');
+SELECT * FROM du('odfs://alice@contoso.com/Projects/');
 ```
 
 ### Glob Patterns

@@ -7,6 +7,11 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- [Credentials guide](docs/CREDENTIALS.md#token-lifecycle-and-revocation): how
+  long each provider's tokens last, what happens when a refresh fails, how to
+  switch account, remove a stored refresh token or revoke CloudFS's access, and
+  how to use the interactive logins from Jupyter, GUI tools and other clients
+  without a terminal (#61).
 - `cloudfs_sftp_timeout` (seconds, default 30, database-wide): how long an
   `sftp://` connection waits for the server at each step before the operation
   fails (#104). See [Timeouts](README.md#timeouts).
@@ -115,7 +120,7 @@ All notable changes to CloudFS are recorded here. The format follows
   of expiry. When the refresh fails, the reason (`invalid_grant`, ...) is
   printed before the new sign-in and is part of the error if that sign-in fails;
   before, it was lost. See
-  [Token expiry and refresh](docs/CREDENTIALS.md#token-expiry-and-refresh)
+  [How CloudFS renews a token](docs/CREDENTIALS.md#how-cloudfs-renews-a-token)
   (#44).
 - The interactive `sharepoint` login asked for
   `https://graph.microsoft.com/.default` alone, so Microsoft issued no refresh
