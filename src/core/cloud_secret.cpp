@@ -160,6 +160,18 @@ bool CloudSecretRegistry::GetAccessToken(const std::string& url, const std::stri
     return true;
 }
 
+bool CloudSecretRegistry::RenewAccessToken(const std::string& url, const std::string& secret_type,
+                                           std::string& out_token, std::string& err) {
+    std::shared_ptr<ICloudAuthProvider> auth;
+    SecretRef ref;
+    if (!Resolve(url, secret_type, auth, ref, err))
+        return false;
+    if (!auth->Reauthenticate(err) || !auth->GetAccessToken(out_token, err))
+        return false;
+    PersistRefreshToken(ref, *auth);
+    return true;
+}
+
 bool CloudSecretRegistry::LookupSecret(const std::string& url, const std::string& secret_type,
                                        Lookup& out, std::string& err) {
     auto& manager = SecretManager::Get(db_);

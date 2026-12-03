@@ -130,6 +130,10 @@ class CloudFileSystem : public FileSystem {
     // Read() and Write() without counting the call in the metrics: the
     // overloads without a location call these, so that each counts once.
     void ReadAt(CloudFileHandle& h, void* buf, int64_t n, int64_t loc);
+    // After a failed range read of `h` with token `tok` and error `err`: fix
+    // what the failure says is wrong (renew the token, or the download URL)
+    // and say whether to read once more.  May replace `tok`.
+    bool PrepareReadRetry(CloudFileHandle& h, std::string& tok, const std::string& err);
     void WriteAt(CloudFileHandle& h, void* buf, int64_t n, int64_t loc);
     // FileExists() (folder = false) and DirectoryExists() (folder = true),
     // not counted in the metrics.

@@ -783,6 +783,7 @@ class MockAgent:
       empty       206 with no body
       wrong-start 206 whose Content-Range starts 10 bytes after the request
       416 / 404   that status
+      401         401 with the body "Unauthorized"
     In every mode the requested range is clipped to `data`, and a range that
     starts past its end gets 416, as from a file that shrank after its stat.
     """
@@ -817,6 +818,8 @@ class MockAgent:
                 agent.reads += 1
                 if agent.mode in ("416", "404"):
                     return self.reply(int(agent.mode))
+                if agent.mode == "401":
+                    return self.reply(401, b"Unauthorized\n")
                 m = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
                 start, end = int(m.group(1)), min(int(m.group(2)), len(agent.data) - 1)
                 if start >= len(agent.data):
@@ -922,6 +925,21 @@ class ShortReadTest(unittest.TestCase):
 
     def test_404_means_the_file_was_removed(self):
         self.assertReadFails(self.agent("404"), "/f.csv", "was removed while being read", "404")
+
+    def test_404_is_not_retried(self):
+        # #58: the file is gone; asking again cannot bring it back.
+        agent = self.agent("404")
+        result = self.run_query(f"SELECT md5(content) FROM read_text('{agent.base}/f.csv')")
+        self.assertIn("was removed while being read", result["error"])
+        self.assertEqual(agent.reads, 1)
+
+    def test_401_with_a_fixed_token_is_not_retried(self):
+        # #58: a 401 renews the token; a vfs TOKEN cannot be renewed, so the
+        # same request is not sent again.
+        agent = self.agent("401")
+        result = self.run_query(f"SELECT md5(content) FROM read_text('{agent.base}/f.csv')")
+        self.assertIn("401", result["error"])
+        self.assertEqual(agent.reads, 1)
 
 
 class ErrorsTest(CloudfsTest):

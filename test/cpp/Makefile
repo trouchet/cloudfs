@@ -6,7 +6,7 @@ OUT := $(ROOT)/build/unit
 
 BUILD := $(ROOT)/build/release
 
-.PHONY: test upload oauth cache clean
+.PHONY: test upload oauth cache read clean
 test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob \
 		$(OUT)/test_sftp_util $(OUT)/test_sftp_pool $(OUT)/test_cache_metrics
 	$(OUT)/test_http_util
@@ -84,13 +84,16 @@ upload: $(OUT)/test_upload
 cache: $(OUT)/test_cache_identity
 	$(OUT)/test_cache_identity
 
+read: $(OUT)/test_read_retry
+	$(OUT)/test_read_retry
+
 oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth
 	$(OUT)/test_oauth_persistence
 	$(OUT)/test_gdrive_oauth
 
 $(OUT)/test_%: test_%.cpp $(BUILD)/extension/cloudfs/libcloudfs_extension.a
 	@mkdir -p $(OUT)
-	$(CXX) -std=c++17 $(EXT_INCLUDES) $< $(LINK_EXT) -o $@
+	$(CXX) -std=c++17 $(EXT_INCLUDES) $< $(LINK_EXT) -pthread -o $@
 
 clean:
 	rm -rf $(OUT)

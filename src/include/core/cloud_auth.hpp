@@ -116,6 +116,19 @@ class OAuth2AuthBase : public ICloudAuthProvider {
 
     std::string ProviderName() const override { return provider_; }
 
+    // The server rejected the access token (HTTP 401) although it has not
+    // expired by our clock: revoked, or issued for other permissions.  Forget
+    // it and get a new one, with the refresh token when there is one (#58).
+    bool Reauthenticate(std::string& err) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            token_.access_token.clear();
+            token_.expires_at = std::chrono::system_clock::time_point();
+        }
+        std::string discarded;
+        return GetAccessToken(discarded, err);
+    }
+
     void SerializeState(std::unordered_map<std::string, std::string>& out) const override {
         std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mu_));
         out["access_token"] = token_.access_token;

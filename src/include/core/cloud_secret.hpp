@@ -94,6 +94,12 @@ class CloudSecretRegistry {
     bool GetAccessToken(const std::string& url, const std::string& secret_type,
                         std::string& out_token, std::string& err);
 
+    // GetAccessToken() after ICloudAuthProvider::Reauthenticate(): for when
+    // the server rejected the token in hand (HTTP 401).  A provider that
+    // cannot renew its token (a fixed TOKEN) returns the same one.
+    bool RenewAccessToken(const std::string& url, const std::string& secret_type,
+                          std::string& out_token, std::string& err);
+
     // Run the factory for (secret_type, provider).  Throws on invalid options.
     std::shared_ptr<ICloudAuthProvider> Build(const std::string& secret_type,
                                               const std::string& provider,
