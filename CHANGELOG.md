@@ -7,6 +7,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: the L1 access paths. `raw-http` reads a file straight from the
+  agent over HTTP (`benchmarks/transport.py`, no DuckDB, no CloudFS) and runs
+  `full-transfer`; `download-then-local` downloads each file through L1 and runs
+  the same SQL on the local copy, recording `download_ms`, `sql_ms` and
+  `total_ms` per sample. Both record their own HTTP counts, are checked against
+  the manifest and the other paths like L0 and L2, and never write the token
+  (#77).
 - Benchmarks: W4 mutation workloads `w4-move`, `w4-delete` and `w4-abort`, on L0
   and L2, through the `COPY` statements that make DuckDB move, remove or abort a
   file. After a move the destination must have the origin's SHA-256; after a

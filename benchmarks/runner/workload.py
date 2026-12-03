@@ -98,6 +98,9 @@ class Workload:
     # True when the workload runs on access paths (ctx.path) and returns a
     # QueryResult; such a workload needs at least one path, others accept none.
     uses_access_paths = False
+    # True when run_sample also runs on a path without SQL (raw-http, L1): it
+    # then reads the file with ctx.path.transfer(rel) instead of ctx.path.con.
+    supports_raw_http = False
 
     def setup(self, ctx):
         pass

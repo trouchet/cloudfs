@@ -424,7 +424,7 @@ class PathSelectionTest(TempDirTest):
         self.assertEqual(sorted(config.ACCESS_PATHS), paths.ids())
 
     def test_known_paths(self):
-        self.assertEqual(paths.ids(), ["cloudfs-vfs", "local"])
+        self.assertEqual(paths.ids(), ["cloudfs-vfs", "download-then-local", "local", "raw-http"])
         self.assertEqual(paths.get("local").level, "L0")
         self.assertEqual(paths.get("cloudfs-vfs").level, "L2")
 

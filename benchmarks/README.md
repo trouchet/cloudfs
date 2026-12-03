@@ -2,7 +2,8 @@
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
 this directory currently holds the dataset generators, the runner, the
-comparison paths L0 and L2 with their reference workloads, and the aggregator.
+comparison paths L0, L1 and L2 with their reference workloads, and the
+aggregator.
 
 ## Datasets
 
@@ -162,7 +163,7 @@ a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
 workload that sets `needs_extension = True` refuses to start unless
 `$CLOUDFS_EXTENSION` or a build of the checkout exists.
 
-### Access paths (L0 and L2)
+### Access paths (L0, L1 and L2)
 
 The cost of the CloudFS abstraction is measured by running the same workload on
 the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
@@ -172,7 +173,24 @@ the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
   the extension;
 - `cloudfs-vfs` (L2): DuckDB with the CloudFS extension reads `vfs://` from the
   run's agent (topology `vfs-local` or `vfs-remote`), which must serve the
-  dataset at its root.
+  dataset at its root;
+- `raw-http` (L1): direct HTTP to the same agent (`benchmarks/transport.py`,
+  `http.client`, `GET /v1/stat` and `GET /v1/read` with the bearer token), with
+  no DuckDB and no CloudFS, so the cost of the transport and the agent alone. It
+  has no SQL engine and runs only `full-transfer`, streaming the file into
+  SHA-256; it never retries nor caches;
+- `download-then-local` (L1+L0): downloads each file the sample reads through L1
+  into the run's temporary directory, again in every sample, then runs the same
+  SQL on the copy with a local DuckDB. Its samples record `download_ms`,
+  `sql_ms` (from the end of the download to the end of the sample) and
+  `total_ms` (the whole sample), so `total_ms >= download_ms + sql_ms`. It reads
+  whole files only: the W1 listings and globs do not run on it.
+
+Both L1 paths record their own HTTP counts in `http_metrics`, in the shape of
+`cloudfs_metrics_snapshot()` (requests, attempts, bytes received, range
+requests), so `bytes_received`, MiB/s and `transfer_fraction` are derived as on
+L2. The token is sent in the `Authorization` header only and is written to no
+result file.
 
 L0 reads the scenario's `dataset`, so a `vfs-remote` run also needs a local copy
 of the dataset the remote agent serves; the manifest check below proves they are
@@ -184,6 +202,9 @@ python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke
 # a scenario with topology = "vfs-local" and dataset = "/tmp/smoke", then:
 python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
     --workload parquet-full-scan --path local,cloudfs-vfs
+# L0, L1, L2 and download-then-local side by side:
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload full-transfer --path local,raw-http,cloudfs-vfs,download-then-local
 ```
 
 `--path` (or a scenario's `paths = ["local", "cloudfs-vfs"]`) runs each

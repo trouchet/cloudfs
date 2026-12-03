@@ -55,6 +55,7 @@ def _iterate(wl, ctx, path=None):
                 f"{type(wl).__name__}.run_sample must return a QueryResult on an access path, got {value!r}"
             )
         derived = paths.sample_metrics(duration, value, snapshot)
+        derived.update(path.path_metrics())
         clash = sorted(set(derived) & set(metrics))
         if clash:
             raise TypeError(
@@ -159,6 +160,12 @@ def check_paths(cfg, wl):
         raise ValueError(f"workload {wl.id!r} runs on access paths: choose them with --path (e.g. local,cloudfs-vfs)")
     if cfg.paths and not wl.uses_access_paths:
         raise ValueError(f"workload {wl.id!r} does not use access paths; drop --path")
+    for path_id in cfg.paths:
+        if not paths.get(path_id).runs_sql and not wl.supports_raw_http:
+            raise ValueError(
+                f"access path {path_id!r} has no SQL engine and workload {wl.id!r} runs SQL; "
+                "it takes only full-transfer"
+            )
 
 
 def run(cfg, wl, results_dir, provenance=None, path_factory=None):
