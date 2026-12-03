@@ -15,6 +15,10 @@ paths.
     computes its logical checksum, the same expression the generator recorded
     in the manifest (``parquet.logical_checksum``).
 
+``full-transfer`` also runs on ``raw-http`` (L1), where the file is streamed
+over HTTP into SHA-256 without DuckDB; there the time to first row is the
+whole transfer.
+
 ``params.file`` (the manifest path of a file) chooses another file.  The time
 to first row is measured until ``fetchmany(1)`` returns; both queries are
 aggregates, so their first row is also their last.
@@ -87,8 +91,20 @@ class FullTransfer(_ManifestFileWorkload):
     def expected(self, entry):
         return 1, entry["sha256"]
 
+    supports_raw_http = True
+
     def query(self, location):
         return f"SELECT count(*), any_value(sha256(content)) FROM read_blob({quote(location)})"
+
+    def run_sample(self, ctx):
+        if ctx.path.runs_sql:
+            return super().run_sample(ctx)
+        # L1 (raw-http): the file streamed into SHA-256, one "row" like read_blob's.
+        entry = ctx.state["entry"]
+        start = time.perf_counter_ns()
+        size, digest = ctx.path.transfer(entry["path"])
+        elapsed = time.perf_counter_ns() - start
+        return QueryResult(rows=1, checksum=digest, source_bytes=size, time_to_first_row_ns=elapsed)
 
 
 @register

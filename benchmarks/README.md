@@ -2,7 +2,8 @@
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
 this directory currently holds the dataset generators, the runner, the
-comparison paths L0 and L2 with their reference workloads, and the aggregator.
+comparison paths L0, L1 and L2 with their reference workloads, and the
+aggregator.
 
 ## Datasets
 
@@ -165,7 +166,7 @@ a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
 workload that sets `needs_extension = True` refuses to start unless
 `$CLOUDFS_EXTENSION` or a build of the checkout exists.
 
-### Access paths (L0 and L2)
+### Access paths (L0, L1 and L2)
 
 The cost of the CloudFS abstraction is measured by running the same workload on
 the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
@@ -175,7 +176,24 @@ the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
   the extension;
 - `cloudfs-vfs` (L2): DuckDB with the CloudFS extension reads `vfs://` from the
   run's agent (topology `vfs-local` or `vfs-remote`), which must serve the
-  dataset at its root.
+  dataset at its root;
+- `raw-http` (L1): direct HTTP to the same agent (`benchmarks/transport.py`,
+  `http.client`, `GET /v1/stat` and `GET /v1/read` with the bearer token), with
+  no DuckDB and no CloudFS, so the cost of the transport and the agent alone. It
+  has no SQL engine and runs only `full-transfer`, streaming the file into
+  SHA-256; it never retries nor caches;
+- `download-then-local` (L1+L0): downloads each file the sample reads through L1
+  into the run's temporary directory, again in every sample, then runs the same
+  SQL on the copy with a local DuckDB. Its samples record `download_ms`,
+  `sql_ms` (from the end of the download to the end of the sample) and
+  `total_ms` (the whole sample), so `total_ms >= download_ms + sql_ms`. It reads
+  whole files only: the W1 listings and globs do not run on it.
+
+Both L1 paths record their own HTTP counts in `http_metrics`, in the shape of
+`cloudfs_metrics_snapshot()` (requests, attempts, bytes received, range
+requests), so `bytes_received`, MiB/s and `transfer_fraction` are derived as on
+L2. The token is sent in the `Authorization` header only and is written to no
+result file.
 
 L0 reads the scenario's `dataset`, so a `vfs-remote` run also needs a local copy
 of the dataset the remote agent serves; the manifest check below proves they are
@@ -187,6 +205,9 @@ python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke
 # a scenario with topology = "vfs-local" and dataset = "/tmp/smoke", then:
 python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
     --workload parquet-full-scan --path local,cloudfs-vfs
+# L0, L1, L2 and download-then-local side by side:
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload full-transfer --path local,raw-http,cloudfs-vfs,download-then-local
 ```
 
 `--path` (or a scenario's `paths = ["local", "cloudfs-vfs"]`) runs each
@@ -304,7 +325,7 @@ seed = 1                      # the same seed gives the same choices
 
 [[rules]]
 endpoint = "read"             # /v1/<op> category, a list of them, or "*"
-action = "respond"            # forward | delay | respond
+action = "respond"            # forward | delay | respond | timeout | reset | lose_response
 status = 429                  # 429 or 503
 retry_after = 1
 retry_after_format = "seconds"  # or "http-date"
@@ -326,16 +347,57 @@ host, and the RTT is still measured to the agent itself.
 The run directory gets:
 
 - `faults.json`: the rules file, its SHA-256, the seed, the rules, the proxy and
-  agent URLs, and the counts of requests, `forwarded`, `injected` and `delayed`;
+  agent URLs, and the counts of requests, `forwarded`, `injected`, `delayed`,
+  `pre_processing`, `post_processing`, `resets`, `lost_responses` and
+  `timeouts`;
 - `faults.jsonl`: one line per request received, with its endpoint category, the
-  action (`forwarded` or `injected`), the status returned and the rule that
-  decided;
-- per sample, `faults.requests`, `faults.forwarded`, `faults.injected` and
-  `faults.delayed`. On L2, `faults.requests` equals `http_attempts`: each
+  action (`forwarded` or `injected`), the status returned (the agent's, for a
+  lost response), the rule that decided, the `fault` and its `phase`;
+- per sample, the same counts prefixed with `faults.` (`faults.requests`,
+  `faults.resets`, ...). On L2, `faults.requests` equals `http_attempts`: each
   attempt CloudFS made went through the proxy once. The `faults.` prefix is
   reserved.
 
-Timeouts, connection resets and lost responses come with BENCH-010B.
+#### Network faults
+
+To check that retries are safe, the network faults tell a failure *before* the
+agent processed the request from one *after* it took effect (`phase` in the log,
+`pre_processing` or `post_processing`):
+
+| `action`        | Phase                 | What the client sees                                                   |
+| --------------- | --------------------- | ---------------------------------------------------------------------- |
+| `reset`         | pre                   | a connection reset; nothing was forwarded                              |
+| `lose_response` | post                  | a connection reset after the agent applied the request                 |
+| `timeout`       | pre (default) or post | no answer for `hold_ms`, then a close; `phase = "post"` forwards first |
+| `respond`       | pre                   | 429 or 503 (above)                                                     |
+
+```toml
+seed = 7
+
+[[rules]]
+endpoint = "upload/finish"
+action = "lose_response"
+count = 1
+
+[[rules]]
+endpoint = "read"
+action = "reset"
+probability = 0.3             # intermittent: the same seed, the same failures
+
+[[rules]]
+endpoint = "stat"
+action = "timeout"
+hold_ms = 5000                # longer than the client's timeout
+phase = "post"
+```
+
+`benchmarks/faultproxy/effects.py` checks the agent's directory after the
+writes: `check(root, {path: Expected})` reports each file `missing`,
+`duplicated` (its content written twice, or a second copy), `corrupted` (any
+other size or SHA-256) or `unexpected`. `test_faultproxy_network.py` uses it to
+show that a lost `/v1/upload/finish` answer leaves the file whole or absent,
+never duplicated or cut, and that a lost `/v1/upload/chunk` answer is replayed
+into a byte-identical file. Changing the retry policy is BENCH-011B (#88).
 
 ### W3: sequential reads
 
@@ -358,6 +420,65 @@ records `file_bytes`; `mib_per_second` is the bytes transferred over the
 duration (on L2 the bytes received). On L2, `open_latency_ms` is the mean time
 CloudFS took to open the file (`fs_open` counters); on L0 use
 `time_to_first_row_ms`. CPU and memory are in `resources.json`.
+
+### W4: uploads
+
+Two workloads write one file with `COPY ... TO` on every path: `w4-upload`, a
+sequential upload of exactly `params.size_mib` MiB (default 1; 0 writes an empty
+file) of known content, and `w4-copy-parquet`, a `COPY` of a generated table of
+`params.rows` rows (default 1 000 000) to Parquet. With
+`params.overwrite = true` the destination already exists, larger and with other
+bytes, before each sample. The RFC sizes are 1, 16, 128 and 512 MiB; run the
+larger two by hand.
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload w4-upload --path local,cloudfs-vfs   # params = { size_mib = 128 }
+```
+
+The paths only read the dataset, so the file is written in a scratch folder of
+the dataset, `.bench-w4/<run id>/<path id>/`, removed when the run ends. It
+needs `vfs-local`: after each sample, untimed, the file is read back from the
+local disk (on L2 the agent's `--root`), and the result is its size and SHA-256.
+A sample fails if that is not the expected content, if anything else is left in
+the folder, or, on L2, if CloudFS did not finish exactly one upload or aborted
+one; so an incomplete upload never counts as a success.
+
+Each sample records `file_bytes` and `bytes_written`; `mib_per_second` is the
+bytes sent over the duration (on L2 `bytes_sent`, the snapshot's
+`request_bytes_sent`). On L2 it also records `upload_chunks` and their mean size
+`upload_chunk_bytes` (8 MiB chunks to the agent), `upload_finish_ms` (the
+finish, final chunk included), `upload_finishes` and `upload_aborts`. The peak
+memory of the client and the agent and the peak size of DuckDB's
+`temp_directory`, where CloudFS spools uploads that need their size up front,
+come from the resource sampler (`resources.*`).
+
+### W4: mutations and clean-up
+
+DuckDB has no SQL to move or delete a file, so three workloads reach CloudFS's
+`MoveFile` and `RemoveFile` through the `COPY` that calls them, in the same
+scratch folder (`vfs-local` on L2):
+
+- `w4-move`: `COPY ... TO` with `USE_TMP_FILE` writes `params.size_mib` MiB
+  (default 64 KiB) to a temporary file and moves it over the destination. The
+  origin must be gone and the destination must have the origin's SHA-256; on L2
+  CloudFS must have moved one file.
+- `w4-delete`: `params.files` files (default 16), one per sub-folder, are
+  written before each sample, untimed; a `COPY` of no rows with `PARTITION_BY`
+  and `OVERWRITE` then removes each one. No file may be left; on L2 CloudFS must
+  have removed each. DuckDB removes files, not folders, and no SQL moves or
+  removes a folder.
+- `w4-abort`: a `COPY` whose query fails with `error()` after `params.size_mib`
+  MiB (default 16, more than one 8 MiB chunk), so the upload is aborted after
+  some chunks. The destination must not exist and `residual_files` (files left
+  in the scratch folder, where a session left open shows as a partial file, plus
+  `cloudfs_upload_*` spool files in the client's `temp_directory`) must be 0; on
+  L2 CloudFS must have aborted the upload after at least one chunk and finished
+  none.
+
+On L2 the samples record `moves`, `move_ms`, `removes` and `remove_ms` from the
+metrics snapshot, next to the request counts and, for `w4-abort`,
+`upload_aborts` and `upload_chunks`.
 
 ### W5: concurrency (closed loop)
 

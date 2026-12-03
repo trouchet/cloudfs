@@ -47,7 +47,7 @@ _SCENARIO_KEYS = {
 TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
 # Access paths of benchmarks/paths.py; listed here so the configuration can be
 # checked without importing duckdb.  test_baseline checks the two agree.
-ACCESS_PATHS = ("cloudfs-vfs", "local")
+ACCESS_PATHS = ("cloudfs-vfs", "download-then-local", "local", "raw-http")
 DEFAULT_TOKEN_ENV = "CLOUDFS_VFS_TOKEN"
 
 
