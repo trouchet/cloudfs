@@ -7,12 +7,14 @@ OUT := $(ROOT)/build/unit
 BUILD := $(ROOT)/build/release
 
 .PHONY: test upload oauth cache clean
-test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob
+test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob \
+		$(OUT)/test_sftp_util
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
 	$(OUT)/test_retry
 	$(OUT)/test_metrics
 	$(OUT)/test_glob
+	$(OUT)/test_sftp_util
 
 # cloud_http.cpp parses JSON with the yyjson copy vendored by DuckDB, which
 # includes a few header-only DuckDB helpers.
@@ -52,6 +54,10 @@ $(OUT)/test_glob: test_glob.cpp $(ROOT)/src/core/cloud_glob.cpp $(ROOT)/src/incl
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< \
 		$(ROOT)/src/core/cloud_glob.cpp -o $@
+
+$(OUT)/test_sftp_util: test_sftp_util.cpp $(ROOT)/src/include/providers/sftp_util.hpp
+	@mkdir -p $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< -o $@
 
 # The tests below need a finished release build: they link the static
 # extension and libduckdb.

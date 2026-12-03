@@ -303,6 +303,76 @@ class AuthTest(SFTPTest):
             subprocess.run(["ssh-agent", "-k"], env=env, capture_output=True)
 
 
+class ConnectionOptionsTest(SFTPTest):
+    """USER and HOST on the secret, the port, key paths and error messages (#103)."""
+
+    @classmethod
+    def populate(cls, root):
+        with open(os.path.join(root, "t.csv"), "w") as f:
+            f.write("x\n1\n2\n")
+        with open(os.path.join(root, "locked.csv"), "w") as f:
+            f.write("x\n1\n")
+        os.chmod(os.path.join(root, "locked.csv"), 0)
+
+    def no_user_url(self, rel):
+        return f"sftp://127.0.0.1:{self.server.port}{os.path.join(self.root, rel)}"
+
+    def key_secret(self, key_path, extra=""):
+        return f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{key_path}'{extra})"
+
+    def sum_x(self, con, url):
+        return con.execute(f"SELECT sum(x) FROM read_csv('{url}')").fetchall()
+
+    def test_user_from_secret(self):
+        con = connect()
+        con.execute(self.key_secret(self.server.client_key, f", USER '{USER}'"))
+        self.assertEqual(self.sum_x(con, self.no_user_url("t.csv")), [(3,)])
+
+    def test_user_in_url_wins_over_secret(self):
+        con = connect()
+        con.execute(self.key_secret(self.server.client_key, ", USER 'nobody-like-this'"))
+        self.assertEqual(self.sum_x(con, self.url("t.csv")), [(3,)])
+
+    def test_no_user_anywhere(self):
+        self.assertFails(f"SELECT * FROM read_csv('{self.no_user_url('t.csv')}')", "USER")
+
+    def test_host_on_secret_matches(self):
+        con = connect()
+        con.execute(self.key_secret(self.server.client_key, f", USER '{USER}', HOST '127.0.0.1'"))
+        self.assertEqual(self.sum_x(con, self.no_user_url("t.csv")), [(3,)])
+
+    def test_host_on_secret_restricts(self):
+        con = connect()
+        con.execute(self.key_secret(self.server.client_key, ", HOST 'files.example.com'"))
+        self.assertFails(f"SELECT * FROM read_csv('{self.url('t.csv')}')", "files.example.com", "127.0.0.1", con=con)
+
+    def test_invalid_port(self):
+        self.assertFails(f"SELECT * FROM read_csv('sftp://{USER}@127.0.0.1:abc/x.csv')", "port 'abc'")
+        self.assertFails(f"SELECT * FROM read_csv('sftp://{USER}@127.0.0.1:70000/x.csv')", "70000")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads files whatever their mode")
+    def test_permission_denied(self):
+        self.assertFails(f"SELECT * FROM read_csv('{self.url('locked.csv')}')", "permission denied")
+
+    def test_key_path_with_colon(self):
+        keydir = os.path.join(self.dir, "keys:with:colons")
+        os.makedirs(keydir, exist_ok=True)
+        for suffix in ("", ".pub"):
+            shutil.copy(self.server.client_key + suffix, os.path.join(keydir, "id" + suffix))
+        con = connect()
+        con.execute(self.key_secret(os.path.join(keydir, "id")))
+        self.assertEqual(self.sum_x(con, self.url("t.csv")), [(3,)])
+
+    def test_key_without_public_key_file(self):
+        keydir = os.path.join(self.dir, "private-only")
+        os.makedirs(keydir, exist_ok=True)
+        key = os.path.join(keydir, "id")
+        shutil.copy(self.server.client_key, key)
+        con = connect()
+        con.execute(self.key_secret(key))
+        self.assertEqual(self.sum_x(con, self.url("t.csv")), [(3,)])
+
+
 class HostKeyTest(SFTPTest):
     @classmethod
     def populate(cls, root):

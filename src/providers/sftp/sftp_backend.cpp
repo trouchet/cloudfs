@@ -1,6 +1,9 @@
 #include "providers/sftp_backend.hpp"
 
+#include "providers/sftp_util.hpp"
+
 #include <cstring>
+#include <fstream>
 #include <sstream>
 
 #ifdef _WIN32
@@ -79,7 +82,6 @@ bool SFTPBackend::ParseUrl(const std::string& url, std::string& out_root, std::s
 }
 
 // ─── Connection management ────────────────────────────────────────────────────
-// Parse root: "user@host" or "user@host:port"
 // libssh2 reports SFTP failures as a numeric status. "(sftp error 3)" tells a
 // user nothing; the common ones are worth spelling out, and permission denied
 // in particular was being reported as if the server had not explained itself.
@@ -114,55 +116,6 @@ static std::string SftpErrorText(unsigned long code) {
     }
 }
 
-static bool ParseRoot(const std::string& root, std::string& out_user, std::string& out_host,
-                      int& out_port, std::string& err) {
-    out_port = 22;
-    auto at = root.rfind('@');
-    if (at == std::string::npos) {
-        err = "sftp URL must carry the user: sftp://user@host[:port]/path (got '" + root +
-              "'). USER and HOST on the secret are not read yet; see issue #103.";
-        return false;
-    }
-    out_user = root.substr(0, at);
-    std::string hostport = root.substr(at + 1);
-
-    // A bracketed IPv6 literal keeps its own colons: [::1]:2222.
-    size_t search_from = 0;
-    if (!hostport.empty() && hostport.front() == '[') {
-        auto close = hostport.find(']');
-        if (close == std::string::npos) {
-            err = "sftp host '" + hostport + "' opens '[' without a closing ']'";
-            return false;
-        }
-        search_from = close + 1;
-    }
-
-    auto colon = hostport.find(':', search_from);
-    if (colon == std::string::npos) {
-        out_host = hostport;
-    } else {
-        out_host = hostport.substr(0, colon);
-        const std::string port_text = hostport.substr(colon + 1);
-        // std::stoi throws on anything non-numeric, which surfaced as a bare
-        // "Error: stoi" with no hint of which part of the URL was wrong.
-        if (port_text.empty() || port_text.find_first_not_of("0123456789") != std::string::npos) {
-            err = "sftp port '" + port_text + "' is not a number (in '" + root + "')";
-            return false;
-        }
-        const long port = strtol(port_text.c_str(), nullptr, 10);
-        if (port < 1 || port > 65535) {
-            err = "sftp port " + port_text + " is out of range 1-65535 (in '" + root + "')";
-            return false;
-        }
-        out_port = (int)port;
-    }
-    if (out_host.empty()) {
-        err = "sftp root '" + root + "' has no host";
-        return false;
-    }
-    return true;
-}
-
 static socket_fd_t ConnectSocket(const std::string& host, int port, std::string& err) {
     struct addrinfo hints = {};
     struct addrinfo* res = nullptr;
@@ -186,7 +139,20 @@ static socket_fd_t ConnectSocket(const std::string& host, int port, std::string&
 SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::string& token,
                                           std::string& err) {
     std::lock_guard<std::mutex> lk(conn_mutex_);
-    auto it = connections_.find(root);
+    static SSHConnection bad;
+
+    SFTPCredential cred;
+    if (!SFTPCredential::Split(token, cred)) {
+        err = "sftp: the credential is not in the expected format";
+        return bad;
+    }
+    SFTPAddress addr;
+    if (!ResolveSFTPAddress(root, cred, addr, err))
+        return bad;
+    // One connection per server, user and credential: two secrets for the
+    // same server must not share a session authenticated with only one of them.
+    const std::string key = addr.Key() + '\x1f' + token;
+    auto it = connections_.find(key);
     if (it != connections_.end() && it->second.IsValid())
         return it->second;
 
@@ -194,18 +160,10 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     if (it != connections_.end())
         it->second.Close();
 
-    // Parse root
-    std::string user, host;
-    int port;
-    if (!ParseRoot(root, user, host, port, err)) {
-        static SSHConnection bad;
-        return bad;
-    }
-
+    const std::string& user = addr.user;
     SSHConnection conn;
-    conn.socket_fd = ConnectSocket(host, port, err);
+    conn.socket_fd = ConnectSocket(addr.host, addr.port, err);
     if (conn.socket_fd == kInvalidSocket) {
-        static SSHConnection bad;
         return bad;
     }
 
@@ -213,7 +171,6 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     if (!conn.session) {
         err = "libssh2_session_init failed";
         close_socket(conn.socket_fd);
-        static SSHConnection bad;
         return bad;
     }
 
@@ -223,27 +180,25 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
         libssh2_session_last_error(conn.session, &msg, nullptr, 0);
         err = "SSH handshake failed: " + std::string(msg);
         conn.Close();
-        static SSHConnection bad;
         return bad;
     }
 
     // Authenticate
-    // token format: "keyfile:/path/to/key[:passphrase]" | "agent:" | "password:pw"
+    const std::string method = cred.Get(SFTPCredential::kMethod);
     int rc = -1;
-    if (token.substr(0, 8) == "keyfile:") {
-        std::string rest = token.substr(8);
-        // Split at the LAST colon: a Windows key path carries one of its own
-        // ("C:\\Users\\me\\id_rsa"), and splitting at the first turned the
-        // drive letter into the key path and the rest into a passphrase.
-        auto colon = rest.rfind(':');
-        std::string keyfile = (colon == std::string::npos) ? rest : rest.substr(0, colon);
-        std::string passphrase = (colon == std::string::npos) ? "" : rest.substr(colon + 1);
-        // derive public key path: keyfile + ".pub"
+    if (method == "keyfile") {
+        const std::string keyfile = cred.Get(SFTPCredential::kKeyPath);
+        const std::string passphrase = cred.Get(SFTPCredential::kPassphrase);
+        // libssh2 derives the public key from the private one when given no
+        // file for it, so <KEY_PATH>.pub is optional.  It is still passed when
+        // present, for libssh2 builds whose crypto backend cannot derive it.
         std::string pubkey = keyfile + ".pub";
-        rc = libssh2_userauth_publickey_fromfile(conn.session, user.c_str(), pubkey.c_str(),
-                                                 keyfile.c_str(),
-                                                 passphrase.empty() ? nullptr : passphrase.c_str());
-    } else if (token.substr(0, 6) == "agent:") {
+        if (!std::ifstream(pubkey))
+            pubkey.clear();
+        rc = libssh2_userauth_publickey_fromfile(
+            conn.session, user.c_str(), pubkey.empty() ? nullptr : pubkey.c_str(), keyfile.c_str(),
+            passphrase.empty() ? nullptr : passphrase.c_str());
+    } else if (method == "agent") {
         LIBSSH2_AGENT* agent = libssh2_agent_init(conn.session);
         libssh2_agent_connect(agent);
         libssh2_agent_list_identities(agent);
@@ -256,17 +211,16 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
             prev = identity;
         }
         libssh2_agent_free(agent);
-    } else if (token.substr(0, 9) == "password:") {
-        std::string pw = token.substr(9);
+    } else if (method == "password") {
+        const std::string pw = cred.Get(SFTPCredential::kPassword);
         rc = libssh2_userauth_password(conn.session, user.c_str(), pw.c_str());
     }
 
     if (rc != 0) {
         char* msg;
         libssh2_session_last_error(conn.session, &msg, nullptr, 0);
-        err = "SSH auth failed: " + std::string(msg);
+        err = "SSH auth failed for user '" + user + "': " + std::string(msg);
         conn.Close();
-        static SSHConnection bad;
         return bad;
     }
 
@@ -274,12 +228,11 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     if (!conn.sftp) {
         err = "SFTP init failed";
         conn.Close();
-        static SSHConnection bad;
         return bad;
     }
 
-    connections_[root] = std::move(conn);
-    return connections_[root];
+    connections_[key] = std::move(conn);
+    return connections_[key];
 }
 
 // ─── Stat ─────────────────────────────────────────────────────────────────────

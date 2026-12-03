@@ -14,6 +14,7 @@
 #include "providers/gdrive_backend.hpp"
 #include "providers/onedrive_backend.hpp"
 #include "providers/sftp_backend.hpp"
+#include "providers/sftp_util.hpp"
 #include "providers/sharepoint_backend.hpp"
 #include "providers/vfs_backend.hpp"
 
@@ -68,6 +69,15 @@ static std::shared_ptr<ICloudAuthProvider> MakeVFSAuth(const SecretParams& p) {
             throw InvalidInputException("vfs: CA_CERT '%s' cannot be read", cred.ca_cert);
     }
     return std::make_shared<VFSAuth>(std::move(cred));
+}
+
+// The options every sftp provider accepts.
+static SFTPCredential SFTPCommonCredential(const SecretParams& p, const char* method) {
+    SFTPCredential cred;
+    cred.Set(SFTPCredential::kMethod, method);
+    cred.Set(SFTPCredential::kUser, p.Get("user"));
+    cred.Set(SFTPCredential::kHost, p.Get("host"));
+    return cred;
 }
 
 // Fallback client for the Microsoft device-code login when CLIENT_ID is not
@@ -179,22 +189,26 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
     });
 
     // ── SFTP ──────────────────────────────────────────────────────────────────
-    // The SFTP backend receives its credentials through the "token" string:
-    //   "keyfile:/home/user/.ssh/id_rsa[:passphrase]", "agent:", "password:secret"
+    // The SFTP backend receives the secret's options joined into one string;
+    // see SFTPCredential.  USER is the user for URLs that name none, and HOST,
+    // when set, is the only host the secret's credentials are sent to.
     secrets.Register(loader, "sftp", "keyfile", {"host", "user", "key_path", "passphrase"},
                      [](const SecretParams& p) -> AuthPtr {
-                         std::string tok = "keyfile:" + Require(p, "key_path", "sftp keyfile");
-                         if (!p.Get("passphrase").empty())
-                             tok += ":" + p.Get("passphrase");
-                         return std::make_shared<SFTPAuth>(tok);
+                         auto cred = SFTPCommonCredential(p, "keyfile");
+                         cred.Set(SFTPCredential::kKeyPath, Require(p, "key_path", "sftp keyfile"));
+                         cred.Set(SFTPCredential::kPassphrase, p.Get("passphrase"));
+                         return std::make_shared<SFTPAuth>(cred.Join());
                      });
-    secrets.Register(loader, "sftp", "agent", {"host", "user"}, [](const SecretParams&) -> AuthPtr {
-        return std::make_shared<SFTPAuth>("agent:");
-    });
+    secrets.Register(loader, "sftp", "agent", {"host", "user"},
+                     [](const SecretParams& p) -> AuthPtr {
+                         return std::make_shared<SFTPAuth>(SFTPCommonCredential(p, "agent").Join());
+                     });
     secrets.Register(loader, "sftp", "password", {"host", "user", "password"},
                      [](const SecretParams& p) -> AuthPtr {
-                         return std::make_shared<SFTPAuth>("password:" +
-                                                           Require(p, "password", "sftp password"));
+                         auto cred = SFTPCommonCredential(p, "password");
+                         cred.Set(SFTPCredential::kPassword,
+                                  Require(p, "password", "sftp password"));
+                         return std::make_shared<SFTPAuth>(cred.Join());
                      });
 
     // ── VFS (cloudfs-agent) ───────────────────────────────────────────────────
