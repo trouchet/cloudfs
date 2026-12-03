@@ -17,6 +17,11 @@ All notable changes to CloudFS are recorded here. The format follows
   HTTP scheme; `cloudfs_metrics_snapshot()` returns them as versioned JSON
   (`schema_version` "1.0") and `cloudfs_metrics_reset()` zeroes them. Off by
   default; the names and output may change without notice (#68).
+- The metrics snapshot also counts the file system operations DuckDB asks for,
+  for every scheme: calls and total duration of each (`fs_open_total`,
+  `fs_read_total`, `fs_glob_total`, ...), the bytes handed to DuckDB
+  (`fs_read_bytes`) and the upload chunks sent (`fs_upload_chunks_total`) (#69).
+  See [Metrics](README.md#metrics-experimental).
 - `cloudfs-agent` flags `--bind` (listen address), `--allow-root-export` and
   `--allow-plaintext` (#98; see Changed).
 - Benchmark comparison paths L0 (`local`) and L2 (`cloudfs-vfs`) and the

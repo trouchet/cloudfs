@@ -1,5 +1,6 @@
 #pragma once
-// HTTP metrics for CloudHttpClient (BENCH-001A, #67).
+// HTTP metrics for CloudHttpClient (BENCH-001A, #67), and the operations of
+// CloudFileSystem that DuckDB asked for (BENCH-001C, #69).
 //
 // Counts every logical request, every attempt and every response that goes
 // through CloudHttpClient::Execute() and ReadRange(), plus the retry waits
@@ -67,6 +68,28 @@ struct HttpAttemptSample {
     int64_t total_us = -1;
 };
 
+// A CloudFileSystem operation, as DuckDB asked for it (#69).  Each counts its
+// calls, failed ones included, and their total duration.
+enum class FsOp : uint8_t {
+    kOpen,
+    kRead,
+    kWrite,
+    kFileExists,
+    kDirectoryExists,
+    kListFiles,
+    kGlob,
+    kMoveFile,
+    kRemoveFile,
+    kRemoveDirectory,
+    kCreateDirectory,
+    kUploadFinish,
+    kUploadAbort,
+};
+constexpr size_t kFsOpCount = static_cast<size_t>(FsOp::kUploadAbort) + 1;
+
+// The name used in metric keys: "open", "file_exists", "upload_finish", ...
+const char* FsOpName(FsOp op);
+
 // Why RetryClock stopped retrying before running out of attempts.
 enum class HttpRetryStop : uint8_t { kWaitTooLong, kElapsed };
 
@@ -119,8 +142,16 @@ struct HttpMetricsSnapshot {
     int64_t retry_stopped_elapsed = 0;
     std::array<Endpoint, kHttpEndpointCount> endpoints{};
 
+    struct FsOpCounts {
+        int64_t calls = 0;
+        int64_t duration_us = 0;
+    };
+    std::array<FsOpCounts, kFsOpCount> fs_ops{};
+    int64_t fs_read_bytes = 0;    // bytes handed to DuckDB by Read()
+    int64_t fs_upload_chunks = 0; // upload chunks the backend accepted
+
     // Every counter as (key, value), keys defined here only.  The aggregate
-    // keys are always present; the per-status, per-CURLcode and per-endpoint
+    // and fs_ keys are always present; the per-status, per-CURLcode and per-endpoint
     // keys only when non-zero, so the list stays short.
     std::vector<std::pair<std::string, int64_t>> Flatten() const;
 };
@@ -162,6 +193,13 @@ class HttpMetrics {
     void RecordRetryAfterReceived();
     void RecordRetryStopped(HttpRetryStop why);
 
+    // A CloudFileSystem operation that took `duration_us` (ignored when < 0).
+    void RecordFsOp(FsOp op, int64_t duration_us);
+    // Read() handed `bytes` bytes to DuckDB.
+    void RecordFsReadBytes(int64_t bytes);
+    // The backend accepted one upload chunk.
+    void RecordFsUploadChunk();
+
   private:
     using Counter = std::atomic<int64_t>;
     struct EndpointCounters {
@@ -200,6 +238,13 @@ class HttpMetrics {
     Counter retry_stopped_wait_too_long_{0};
     Counter retry_stopped_elapsed_{0};
     std::array<EndpointCounters, kHttpEndpointCount> endpoints_;
+    struct FsOpCounters {
+        Counter calls{0};
+        Counter duration_us{0};
+    };
+    std::array<FsOpCounters, kFsOpCount> fs_ops_;
+    Counter fs_read_bytes_{0};
+    Counter fs_upload_chunks_{0};
 };
 
 } // namespace duckdb
