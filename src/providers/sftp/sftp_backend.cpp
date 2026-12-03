@@ -363,13 +363,21 @@ bool SFTPBackend::UploadChunk(const CloudUploadSession& s, const char* data, int
     if (!conn.IsValid())
         return false;
 
-    unsigned long open_flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT;
+    // Only the first chunk creates the file.  A later chunk whose file is gone
+    // (removed by DuckDB after a failed COPY, or by someone else) must fail:
+    // recreating it and seeking to the chunk's offset left a file of the full
+    // size whose first bytes were all NUL (#102).
+    unsigned long open_flags = LIBSSH2_FXF_WRITE;
     if (off == 0)
-        open_flags |= LIBSSH2_FXF_TRUNC;
+        open_flags |= LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC;
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, s.upload_url.c_str(), open_flags, 0644);
     if (!fh) {
-        err = "sftp open for write failed: " + s.upload_url + " (" +
-              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
+        const auto status = libssh2_sftp_last_error(conn.sftp);
+        if (off > 0 && status == LIBSSH2_FX_NO_SUCH_FILE)
+            err = "sftp upload failed: " + s.upload_url + " was removed while being written";
+        else
+            err =
+                "sftp open for write failed: " + s.upload_url + " (" + SftpErrorText(status) + ")";
         return false;
     }
 
@@ -452,10 +460,21 @@ bool SFTPBackend::AbortUpload(const CloudUploadSession& session, const std::stri
         return true;
     const std::string& root = session.item_id.empty() ? "" : session.item_id;
     auto& conn = GetConnection(root, token, err);
-    if (!conn.IsValid())
-        return true; // best effort — connection unavailable
-    libssh2_sftp_unlink(conn.sftp, session.upload_url.c_str()); // delete partial file
-    return true; // non-fatal if unlink fails (file may not exist yet)
+    if (!conn.IsValid()) {
+        err = "sftp: cannot remove the partial file " + session.upload_url + ": " + err;
+        return false;
+    }
+    // The upload writes the destination itself, so aborting it removes what
+    // was written.  A file that is already gone is what we want.
+    if (libssh2_sftp_unlink(conn.sftp, session.upload_url.c_str()) != 0) {
+        const auto status = libssh2_sftp_last_error(conn.sftp);
+        if (status != LIBSSH2_FX_NO_SUCH_FILE && status != LIBSSH2_FX_NO_SUCH_PATH) {
+            err = "sftp: cannot remove the partial file " + session.upload_url + " (" +
+                  SftpErrorText(status) + ")";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace duckdb

@@ -10,6 +10,7 @@
 
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 // Windows SDK defines CreateDirectory/RemoveDirectory/MoveFile as macros
 // that expand to CreateDirectoryA/W etc., breaking the override declarations.
@@ -105,7 +106,12 @@ class CloudFileSystem : public FileSystem {
                    FileOpener* opener = nullptr) override;
     void MoveFile(const string& src, const string& dst,
                   optional_ptr<FileOpener> opener = nullptr) override;
+    // Removing a file that a handle of this file system is still writing
+    // abandons that write first, as on a local disk: DuckDB removes the
+    // target of a failed COPY before it destroys the handle, which would
+    // otherwise complete the upload and bring the file back (#102).
     void RemoveFile(const string& f, optional_ptr<FileOpener> opener = nullptr) override;
+    bool TryRemoveFile(const string& f, optional_ptr<FileOpener> opener = nullptr) override;
     bool FileExists(const string& f, optional_ptr<FileOpener> opener = nullptr) override;
 
     vector<OpenFileInfo> Glob(const string& path, FileOpener* opener = nullptr) override;
@@ -171,11 +177,20 @@ class CloudFileSystem : public FileSystem {
                       const std::string& name_pattern, vector<OpenFileInfo>& results,
                       const std::string& token);
 
+    // Handles with an upload in progress, by URL: registered when opened for
+    // writing, removed when the upload is finished or aborted.
+    void TrackUpload(CloudFileHandle& h);
+    void UntrackUpload(CloudFileHandle& h);
+    // Abort every upload in progress to `url`.  True when there was one.
+    bool AbortUploadsTo(const std::string& url) noexcept;
+
     std::unordered_map<std::string, unique_ptr<ICloudBackend>> backends_;
     CloudSecretRegistry secrets_;
     CloudCache cache_;
     CloudHttpClient http_; // shared HTTP client (all backends may use it)
     mutable std::mutex mu_;
+    std::mutex uploads_mu_;
+    std::unordered_multimap<std::string, CloudFileHandle*> uploads_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
