@@ -2,6 +2,7 @@
 
 #include "providers/sftp_util.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,9 +24,16 @@ static const socket_fd_t kInvalidSocket = INVALID_SOCKET;
 static void close_socket(socket_fd_t fd) {
     closesocket(fd);
 }
+#ifndef SHUT_RDWR
+#define SHUT_RDWR SD_BOTH
+#endif
 #else
+#include <cerrno>
+
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using socket_fd_t = int;
@@ -59,6 +67,32 @@ void SSHConnection::Close() {
         close_socket(socket_fd);
         socket_fd = kInvalidSocket;
     }
+    broken = false;
+}
+
+// The server stopped answering: whatever libssh2 was waiting for may still
+// arrive, so the session cannot be used again.  Shutting the socket down makes
+// the goodbye messages of the later Close() fail at once instead of waiting
+// for the server a second time.
+void SSHConnection::Abandon() {
+    if (socket_fd != kInvalidSocket)
+        ::shutdown(socket_fd, SHUT_RDWR);
+    broken = true;
+}
+
+static std::string TimeoutText(int64_t seconds) {
+    return "timed out: no answer from the server for " + std::to_string(seconds) + " s (" +
+           SFTPBackend::kTimeoutSetting + ")";
+}
+
+// After a failed libssh2 call: true, with err set and the connection
+// abandoned, when the call gave up waiting for the server.
+static bool TimedOut(SSHConnection& conn, const std::string& what, std::string& err) {
+    if (!conn.session || libssh2_session_last_errno(conn.session) != LIBSSH2_ERROR_TIMEOUT)
+        return false;
+    err = what + ": " + TimeoutText(conn.timeout_s);
+    conn.Abandon();
+    return true;
 }
 
 SFTPBackend::~SFTPBackend() {
@@ -119,7 +153,61 @@ static std::string SftpErrorText(unsigned long code) {
     }
 }
 
-static socket_fd_t ConnectSocket(const std::string& host, int port, std::string& err) {
+static bool SetNonBlocking(socket_fd_t fd, bool on) {
+#ifdef _WIN32
+    u_long mode = on ? 1 : 0;
+    return ioctlsocket(fd, FIONBIO, &mode) == 0;
+#else
+    const int flags = fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && fcntl(fd, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0;
+#endif
+}
+
+// Connects within timeout_s: a host that drops the SYN would otherwise keep
+// connect() waiting for the system's limit, minutes on Linux.
+static bool ConnectWithTimeout(socket_fd_t fd, const struct addrinfo* ai, int64_t timeout_s,
+                               bool& timed_out) {
+    if (!SetNonBlocking(fd, true))
+        return false;
+    if (::connect(fd, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
+#ifdef _WIN32
+        if (WSAGetLastError() != WSAEWOULDBLOCK)
+            return false;
+        fd_set writable, failed;
+        FD_ZERO(&writable);
+        FD_ZERO(&failed);
+        FD_SET(fd, &writable);
+        FD_SET(fd, &failed);
+        timeval tv;
+        tv.tv_sec = (long)timeout_s;
+        tv.tv_usec = 0;
+        const int ready = select(0, nullptr, &writable, &failed, &tv);
+#else
+        if (errno != EINPROGRESS)
+            return false;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int ready;
+        do {
+            ready = poll(&pfd, 1, (int)(timeout_s * 1000));
+        } while (ready < 0 && errno == EINTR);
+#endif
+        if (ready == 0)
+            timed_out = true;
+        if (ready <= 0)
+            return false;
+        int so_error = 0;
+        socklen_t so_len = sizeof(so_error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&so_error, &so_len) != 0 || so_error != 0)
+            return false;
+    }
+    return SetNonBlocking(fd, false);
+}
+
+static socket_fd_t ConnectSocket(const std::string& host, int port, int64_t timeout_s,
+                                 std::string& err) {
     struct addrinfo hints = {};
     struct addrinfo* res = nullptr;
     hints.ai_family = AF_UNSPEC;
@@ -129,14 +217,23 @@ static socket_fd_t ConnectSocket(const std::string& host, int port, std::string&
         err = "DNS resolution failed for: " + host;
         return kInvalidSocket;
     }
-    socket_fd_t fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd == kInvalidSocket || ::connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
-        freeaddrinfo(res);
-        err = "TCP connect failed to " + host + ":" + port_str;
-        return kInvalidSocket;
+    // Every address of the host in turn, as ssh does.
+    bool timed_out = false;
+    for (auto* ai = res; ai; ai = ai->ai_next) {
+        socket_fd_t fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd == kInvalidSocket)
+            continue;
+        if (ConnectWithTimeout(fd, ai, timeout_s, timed_out)) {
+            freeaddrinfo(res);
+            return fd;
+        }
+        close_socket(fd);
     }
     freeaddrinfo(res);
-    return fd;
+    err = "TCP connect failed to " + host + ":" + port_str;
+    if (timed_out)
+        err += ": " + TimeoutText(timeout_s);
+    return kInvalidSocket;
 }
 
 // ─── Host key verification ────────────────────────────────────────────────────
@@ -295,9 +392,14 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     // One connection per server, user and credential: two secrets for the
     // same server must not share a session authenticated with only one of them.
     const std::string key = addr.Key() + '\x1f' + token;
+    // Read on every call, so that a changed setting applies to open sessions.
+    const int64_t timeout_s = std::max<int64_t>(1, timeout_s_ ? timeout_s_() : kDefaultTimeoutS);
     auto it = connections_.find(key);
-    if (it != connections_.end() && it->second.IsValid())
+    if (it != connections_.end() && it->second.IsValid()) {
+        it->second.timeout_s = timeout_s;
+        libssh2_session_set_timeout(it->second.session, (long)(timeout_s * 1000));
         return it->second;
+    }
 
     // Close stale if exists
     if (it != connections_.end())
@@ -305,7 +407,8 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
 
     const std::string& user = addr.user;
     SSHConnection conn;
-    conn.socket_fd = ConnectSocket(addr.host, addr.port, err);
+    conn.timeout_s = timeout_s;
+    conn.socket_fd = ConnectSocket(addr.host, addr.port, timeout_s, err);
     if (conn.socket_fd == kInvalidSocket) {
         return bad;
     }
@@ -318,7 +421,14 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     }
 
     libssh2_session_set_blocking(conn.session, 1);
+    // Every blocking libssh2 call (handshake, authentication, each SFTP
+    // request) fails with LIBSSH2_ERROR_TIMEOUT after this long.
+    libssh2_session_set_timeout(conn.session, (long)(timeout_s * 1000));
     if (libssh2_session_handshake(conn.session, conn.socket_fd) != 0) {
+        if (TimedOut(conn, "SSH handshake with " + addr.HostPort() + " failed", err)) {
+            conn.Close();
+            return bad;
+        }
         char* msg;
         libssh2_session_last_error(conn.session, &msg, nullptr, 0);
         err = "SSH handshake failed: " + std::string(msg);
@@ -366,6 +476,10 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
     }
 
     if (rc != 0) {
+        if (TimedOut(conn, "SSH auth failed for user '" + user + "'", err)) {
+            conn.Close();
+            return bad;
+        }
         char* msg;
         libssh2_session_last_error(conn.session, &msg, nullptr, 0);
         err = "SSH auth failed for user '" + user + "': " + std::string(msg);
@@ -375,7 +489,8 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
 
     conn.sftp = libssh2_sftp_init(conn.session);
     if (!conn.sftp) {
-        err = "SFTP init failed";
+        if (!TimedOut(conn, "SFTP init failed", err))
+            err = "SFTP init failed";
         conn.Close();
         return bad;
     }
@@ -393,6 +508,8 @@ bool SFTPBackend::Stat(const std::string& root, const std::string& path, const s
 
     LIBSSH2_SFTP_ATTRIBUTES attrs{};
     if (libssh2_sftp_stat(conn.sftp, path.c_str(), &attrs) != 0) {
+        if (TimedOut(conn, "sftp stat failed: " + path, err))
+            return false;
         auto sftp_err = libssh2_sftp_last_error(conn.sftp);
         if (sftp_err == LIBSSH2_FX_NO_SUCH_FILE || sftp_err == LIBSSH2_FX_NO_SUCH_PATH)
             err = CloudError::NotFound(path);
@@ -419,6 +536,8 @@ int64_t SFTPBackend::ReadRange(const CloudItem& item, const std::string& root,
 
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, item.path.c_str(), LIBSSH2_FXF_READ, 0);
     if (!fh) {
+        if (TimedOut(conn, "sftp open failed: " + item.path, err))
+            return -1;
         err = "sftp open failed: " + item.path + " (" +
               SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return -1;
@@ -432,7 +551,8 @@ int64_t SFTPBackend::ReadRange(const CloudItem& item, const std::string& root,
         if (n == 0)
             break; // EOF
         if (n < 0) {
-            err = "sftp read error";
+            if (!TimedOut(conn, "sftp read failed: " + item.path, err))
+                err = "sftp read error";
             libssh2_sftp_close(fh);
             return -1;
         }
@@ -458,6 +578,8 @@ bool SFTPBackend::ListFolder(const std::string& root, const std::string& folder_
 
     LIBSSH2_SFTP_HANDLE* dh = libssh2_sftp_opendir(conn.sftp, folder_id.c_str());
     if (!dh) {
+        if (TimedOut(conn, "sftp opendir failed: " + folder_id, err))
+            return false;
         err = "sftp opendir failed: " + folder_id + " (" +
               SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return false;
@@ -470,6 +592,10 @@ bool SFTPBackend::ListFolder(const std::string& root, const std::string& folder_
     while (true) {
         int rc = libssh2_sftp_readdir_ex(dh, name_buf, sizeof(name_buf), longentry,
                                          sizeof(longentry), &attrs);
+        if (rc < 0 && TimedOut(conn, "sftp listing failed: " + folder_id, err)) {
+            libssh2_sftp_closedir(dh);
+            return false;
+        }
         if (rc <= 0)
             break;
         std::string name(name_buf);
@@ -521,6 +647,8 @@ bool SFTPBackend::UploadChunk(const CloudUploadSession& s, const char* data, int
         open_flags |= LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC;
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, s.upload_url.c_str(), open_flags, 0644);
     if (!fh) {
+        if (TimedOut(conn, "sftp open for write failed: " + s.upload_url, err))
+            return false;
         const auto status = libssh2_sftp_last_error(conn.sftp);
         if (off > 0 && status == LIBSSH2_FX_NO_SUCH_FILE)
             err = "sftp upload failed: " + s.upload_url + " was removed while being written";
@@ -535,7 +663,8 @@ bool SFTPBackend::UploadChunk(const CloudUploadSession& s, const char* data, int
     while (written < size) {
         int n = libssh2_sftp_write(fh, data + written, (size_t)(size - written));
         if (n < 0) {
-            err = "sftp write error";
+            if (!TimedOut(conn, "sftp write failed: " + s.upload_url, err))
+                err = "sftp write error";
             libssh2_sftp_close(fh);
             return false;
         }
@@ -556,6 +685,8 @@ bool SFTPBackend::DeleteItem(const std::string& root, const std::string& id,
         return true;
     if (libssh2_sftp_rmdir(conn.sftp, id.c_str()) == 0)
         return true;
+    if (TimedOut(conn, "sftp delete failed: " + id, err))
+        return false;
     err = "sftp delete failed: " + id + " (" + SftpErrorText(libssh2_sftp_last_error(conn.sftp)) +
           ")";
     return false;
@@ -571,6 +702,8 @@ bool SFTPBackend::CreateFolder(const std::string& root, const std::string& paren
     if (libssh2_sftp_mkdir(conn.sftp, path.c_str(),
                            LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IXGRP) !=
         0) {
+        if (TimedOut(conn, "sftp mkdir failed: " + path, err))
+            return false;
         err = "sftp mkdir failed: " + path + " (" +
               SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
         return false;
@@ -600,10 +733,13 @@ bool SFTPBackend::MoveItem(const std::string& root, const CloudItem& src_item,
     if (libssh2_sftp_posix_rename_ex(sftp, src_path.data(), src_path.size(), dst_path.data(),
                                      dst_path.size()) == 0)
         return true;
+    if (TimedOut(conn, "sftp rename failed: " + src_path + " -> " + dst_path, err))
+        return false;
 #endif
 
     SFTPRenameOps ops;
-    ops.rename = [sftp](const std::string& from, const std::string& to, std::string& e) {
+    SSHConnection* c = &conn;
+    ops.rename = [sftp, c](const std::string& from, const std::string& to, std::string& e) {
         // SFTP version 3 has no rename flags: an existing destination makes
         // OpenSSH fail the rename, whatever is asked here.
         if (libssh2_sftp_rename_ex(sftp, from.data(), (unsigned int)from.size(), to.data(),
@@ -611,13 +747,15 @@ bool SFTPBackend::MoveItem(const std::string& root, const CloudItem& src_item,
                                    LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC |
                                        LIBSSH2_SFTP_RENAME_NATIVE) == 0)
             return true;
-        e = SftpErrorText(libssh2_sftp_last_error(sftp));
+        if (!TimedOut(*c, "rename", e))
+            e = SftpErrorText(libssh2_sftp_last_error(sftp));
         return false;
     };
-    ops.remove = [sftp](const std::string& path, std::string& e) {
+    ops.remove = [sftp, c](const std::string& path, std::string& e) {
         if (libssh2_sftp_unlink(sftp, path.c_str()) == 0)
             return true;
-        e = SftpErrorText(libssh2_sftp_last_error(sftp));
+        if (!TimedOut(*c, "remove", e))
+            e = SftpErrorText(libssh2_sftp_last_error(sftp));
         return false;
     };
     ops.exists = [sftp](const std::string& path) {
@@ -647,6 +785,8 @@ bool SFTPBackend::AbortUpload(const CloudUploadSession& session, const std::stri
     // The upload writes the destination itself, so aborting it removes what
     // was written.  A file that is already gone is what we want.
     if (libssh2_sftp_unlink(conn.sftp, session.upload_url.c_str()) != 0) {
+        if (TimedOut(conn, "sftp: cannot remove the partial file " + session.upload_url, err))
+            return false;
         const auto status = libssh2_sftp_last_error(conn.sftp);
         if (status != LIBSSH2_FX_NO_SUCH_FILE && status != LIBSSH2_FX_NO_SUCH_PATH) {
             err = "sftp: cannot remove the partial file " + session.upload_url + " (" +

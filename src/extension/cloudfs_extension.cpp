@@ -240,18 +240,27 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
     secrets.Register(loader, "vfs", "token", {"token", "ca_cert"}, MakeVFSAuth);
 }
 
-// SET cloudfs_http_timeout.  The HTTP client is shared by every session of the
-// database and reads the database-wide value, so a session-only value would
-// show in current_setting() and do nothing: it is refused.  A plain RESET
-// only resets the session's copy, so the database's is written here too.
-static void SetHttpTimeout(ClientContext& context, SetScope scope, Value& parameter) {
+// SET cloudfs_http_timeout and cloudfs_sftp_timeout.  The HTTP client and the
+// SFTP connections are shared by every session of the database and read the
+// database-wide value, so a session-only value would show in
+// current_setting() and do nothing: it is refused.  A plain RESET only resets
+// the session's copy, so the database's is written here too.
+static void SetDatabaseSeconds(const char* name, ClientContext& context, SetScope scope,
+                               Value& parameter) {
     if (scope == SetScope::SESSION || scope == SetScope::LOCAL)
         throw InvalidInputException("%s applies to the whole database: use SET or SET GLOBAL",
-                                    CloudFileSystem::kHttpTimeoutSetting);
+                                    name);
     if (parameter.IsNull() || parameter.GetValue<int64_t>() < 1)
-        throw InvalidInputException("%s must be at least 1 (seconds)",
-                                    CloudFileSystem::kHttpTimeoutSetting);
-    DBConfig::GetConfig(context).SetOption(CloudFileSystem::kHttpTimeoutSetting, parameter);
+        throw InvalidInputException("%s must be at least 1 (seconds)", name);
+    DBConfig::GetConfig(context).SetOption(name, parameter);
+}
+
+static void SetHttpTimeout(ClientContext& context, SetScope scope, Value& parameter) {
+    SetDatabaseSeconds(CloudFileSystem::kHttpTimeoutSetting, context, scope, parameter);
+}
+
+static void SetSftpTimeout(ClientContext& context, SetScope scope, Value& parameter) {
+    SetDatabaseSeconds(SFTPBackend::kTimeoutSetting, context, scope, parameter);
 }
 
 // SET cloudfs_metrics.  Like cloudfs_http_timeout: the HTTP client, and so its
@@ -286,7 +295,15 @@ static void LoadInternal(ExtensionLoader& loader) {
     cfs->RegisterBackend(make_uniq<OneDriveBackend>(cfs->GetHttpClient()));
     cfs->RegisterBackend(make_uniq<GDriveBackend>(cfs->GetHttpClient()));
     cfs->RegisterBackend(make_uniq<DropboxBackend>(cfs->GetHttpClient()));
-    cfs->RegisterBackend(make_uniq<SFTPBackend>());
+    // The database owns the file system and so outlives the backend.
+    DatabaseInstance* instance = &db;
+    cfs->RegisterBackend(make_uniq<SFTPBackend>([instance]() -> int64_t {
+        Value v;
+        if (!DBConfig::GetConfig(*instance).TryGetCurrentSetting(SFTPBackend::kTimeoutSetting, v) ||
+            v.IsNull())
+            return SFTPBackend::kDefaultTimeoutS;
+        return v.GetValue<int64_t>();
+    }));
     cfs->RegisterBackend(make_uniq<VFSBackend>(cfs->GetHttpClient()));
 
     DBConfig::GetConfig(db).AddExtensionOption(
@@ -294,6 +311,12 @@ static void LoadInternal(ExtensionLoader& loader) {
         "Seconds an HTTP request (vfs://, spfs://, odfs://, gdfs://, dbxfs://) may go without "
         "receiving data, connecting included, before it fails with a timeout",
         LogicalType::BIGINT, Value::BIGINT(CloudHttpClient::kDefaultStallTimeoutS), SetHttpTimeout,
+        SetScope::GLOBAL);
+    DBConfig::GetConfig(db).AddExtensionOption(
+        SFTPBackend::kTimeoutSetting,
+        "Seconds an sftp:// connection may wait for the server (connecting, the SSH handshake, "
+        "each SFTP request) before the operation fails with a timeout",
+        LogicalType::BIGINT, Value::BIGINT(SFTPBackend::kDefaultTimeoutS), SetSftpTimeout,
         SetScope::GLOBAL);
     DBConfig::GetConfig(db).AddExtensionOption(
         CloudFileSystem::kMetricsSetting,

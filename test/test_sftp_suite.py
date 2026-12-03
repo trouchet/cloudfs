@@ -38,6 +38,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -696,6 +697,111 @@ class ReconnectTest(SFTPTest):
         self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(1,)])
         self.server.restart()
         self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(1,)])
+
+
+class SilentServer:
+    """Accepts TCP connections and never sends a byte, like a hung sshd."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.clients = []
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            self.clients.append(client)
+
+    def close(self):
+        self.sock.close()
+        for client in self.clients:
+            client.close()
+
+
+def descendants(pid):
+    out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+    found = [int(p) for p in out]
+    for child in list(found):
+        found += descendants(child)
+    return found
+
+
+class TimeoutTest(SFTPTest):
+    """cloudfs_sftp_timeout bounds a connection to a server that stops answering (#104)."""
+
+    TIMEOUT = 2
+    MARGIN = 8  # seconds allowed beyond the timeout: process start, connect, teardown
+
+    @classmethod
+    def populate(cls, root):
+        with open(os.path.join(root, "t.csv"), "w") as f:
+            f.write("x\n1\n")
+
+    def timed_failure(self, con, sql):
+        start = time.monotonic()
+        message = self.assertFails(sql, con=con)
+        return time.monotonic() - start, message
+
+    def test_setting(self):
+        con = connect()
+        self.assertEqual(con.execute("SELECT current_setting('cloudfs_sftp_timeout')").fetchall(), [(30,)])
+
+    def test_server_that_never_speaks_ssh(self):
+        silent = SilentServer()
+        try:
+            # In a child process: without a timeout the query would hang the suite.
+            start = time.monotonic()
+            with self.assertRaises(AssertionError) as ctx:
+                run_isolated(
+                    [
+                        f"SET cloudfs_sftp_timeout = {self.TIMEOUT}",
+                        self.secret,
+                        f"SELECT * FROM read_csv('sftp://{USER}@127.0.0.1:{silent.port}/x.csv')",
+                    ],
+                    timeout=self.TIMEOUT + 60,
+                )
+            elapsed = time.monotonic() - start
+        finally:
+            silent.close()
+        message = str(ctx.exception)
+        self.assertIn("timed out", message)
+        self.assertIn("cloudfs_sftp_timeout", message)
+        self.assertLess(elapsed, self.TIMEOUT + self.MARGIN)
+
+    def test_server_that_stops_answering(self):
+        con = connect(threads=1)
+        con.execute(self.secret)
+        con.execute(f"SET cloudfs_sftp_timeout = {self.TIMEOUT}")
+        url = self.url("t.csv")
+        self.assertEqual(con.execute(f"SELECT sum(x) FROM read_csv('{url}')").fetchall(), [(1,)])
+        # Freeze the server side of the established session: it stays connected
+        # and never answers again.
+        sessions = descendants(self.server.proc.pid)
+        self.assertTrue(sessions, "the sshd session process was not found")
+        for pid in sessions:
+            os.kill(pid, signal.SIGSTOP)
+        try:
+            # The cache would answer without asking the server.
+            con.execute("SELECT cloudfs_clear_cache()")
+            elapsed, message = self.timed_failure(con, f"SELECT sum(x) FROM read_csv('{url}')")
+        finally:
+            for pid in sessions:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+        self.assertIn("timed out", message)
+        self.assertIn("cloudfs_sftp_timeout", message)
+        self.assertLess(elapsed, self.TIMEOUT + self.MARGIN)
+        # The timed-out session is dropped; the next query connects afresh.
+        self.assertEqual(con.execute(f"SELECT sum(x) FROM read_csv('{url}')").fetchall(), [(1,)])
 
 
 if __name__ == "__main__":

@@ -254,7 +254,21 @@ RESET cloudfs_http_timeout;
 ```
 
 Each request, its retries and the waits between them included, also ends after 2
-minutes. The setting does not apply to `sftp://`.
+minutes.
+
+`sftp://` has its own setting, `cloudfs_sftp_timeout`: each step of an SFTP
+connection (the TCP connect, the SSH handshake and authentication, and every
+SFTP request: a stat, a read, a write, a listing) fails when the server has not
+completed it within that many seconds, with an error that says
+`timed out: no answer from the server for 30 s (cloudfs_sftp_timeout)`. The
+session that timed out is closed, and the next query opens a new one. A single
+request that keeps receiving data but takes longer than the timeout also fails,
+so raise the setting for very slow links.
+
+```sql
+SET cloudfs_sftp_timeout = 10;  -- seconds; default 30, for the whole database
+RESET cloudfs_sftp_timeout;
+```
 
 ### Metrics (experimental)
 

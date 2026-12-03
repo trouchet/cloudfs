@@ -2,6 +2,7 @@
 #include "../core/cloud_backend.hpp"
 #include "../core/cloud_http.hpp"
 
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 
@@ -40,14 +41,25 @@ struct SSHConnection {
     libssh2_socket_t socket_fd = LIBSSH2_INVALID_SOCKET;
     LIBSSH2_SESSION* session = nullptr;
     LIBSSH2_SFTP* sftp = nullptr;
+    int64_t timeout_s = 30; // cloudfs_sftp_timeout when last used
+    bool broken = false;    // abandoned after a timeout; reconnect on next use
 
-    bool IsValid() const { return session && sftp; }
+    bool IsValid() const { return session && sftp && !broken; }
     void Close();
+    void Abandon();
 };
 
 class SFTPBackend : public ICloudBackend {
   public:
-    SFTPBackend() = default;
+    // SET cloudfs_sftp_timeout: seconds a connection may wait for the server,
+    // connecting included, before the operation fails (#104).
+    static constexpr const char* kTimeoutSetting = "cloudfs_sftp_timeout";
+    static constexpr int64_t kDefaultTimeoutS = 30;
+
+    // timeout_s returns the current cloudfs_sftp_timeout; it is read every
+    // time a connection is used.
+    explicit SFTPBackend(std::function<int64_t()> timeout_s = nullptr)
+        : timeout_s_(std::move(timeout_s)) {}
     ~SFTPBackend() override;
 
     std::string Scheme() const override { return "sftp"; }
@@ -111,6 +123,7 @@ class SFTPBackend : public ICloudBackend {
     SSHConnection& GetConnection(const std::string& root, const std::string& token,
                                  std::string& err);
 
+    std::function<int64_t()> timeout_s_;
     std::unordered_map<std::string, SSHConnection> connections_;
     std::mutex conn_mutex_;
 };

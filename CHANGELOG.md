@@ -7,6 +7,9 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- `cloudfs_sftp_timeout` (seconds, default 30, database-wide): how long an
+  `sftp://` connection waits for the server at each step before the operation
+  fails (#104). See [Timeouts](README.md#timeouts).
 - [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
   evidence level per cell.
 - Experimental HTTP metrics for the benchmarks: `SET cloudfs_metrics = true`
@@ -27,6 +30,7 @@ All notable changes to CloudFS are recorded here. The format follows
   (`SHA256:...`, as `ssh-keygen -lf` prints it). An unknown or changed key fails
   with an error that shows the server's key type and SHA256 fingerprint and how
   to trust it. To migrate:
+
   - if you already `ssh` to the server from the same account, nothing changes:
     its key is in `~/.ssh/known_hosts`;
   - otherwise add the server to `~/.ssh/known_hosts` (`ssh-keyscan`, then
@@ -35,6 +39,7 @@ All notable changes to CloudFS are recorded here. The format follows
   - for a throwaway test server only, `HOST_KEY_CHECK 'off'` restores the old
     behaviour. See
     [Host key verification](docs/CREDENTIALS.md#host-key-verification).
+
 - `ls(url, pattern := ...)` filters folders too: a folder row appears only when
   its name matches. With `recursive := true` the walk still descends into every
   folder, so `ls(url, recursive := true, pattern := '*.csv')` returns every CSV
@@ -67,6 +72,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- `sftp://` had no timeout: a server that accepted the TCP connection and never
+  spoke SSH, a host that dropped packets, or a server that stopped answering
+  mid-session froze the query indefinitely. Connecting, the SSH handshake and
+  every SFTP request now fail after `cloudfs_sftp_timeout` seconds (default 30)
+  with `timed out: no answer from the server for 30 s (cloudfs_sftp_timeout)`,
+  and the stalled session is replaced on the next query (#104). Connecting also
+  tries every address of the host instead of only the first.
 - `sftp://`: `COPY ... TO` over an existing file failed with
   `sftp rename failed` against OpenSSH, whose SFTP rename refuses an existing
   destination. The rename now uses `posix-rename@openssh.com` when libssh2 and
@@ -108,8 +120,7 @@ All notable changes to CloudFS are recorded here. The format follows
   says `timed out: no data from the server for 30 s`, and is not retried. The
   new `cloudfs_http_timeout` setting changes the 30 s
   (`SET cloudfs_http_timeout = 10`). The 2-minute limit per request now covers
-  its last attempt too, instead of only the waits between attempts. SFTP is not
-  covered yet.
+  its last attempt too, instead of only the waits between attempts.
 - Cached metadata is kept per secret. Two secrets scoped to different paths of
   the same root (`odfs://me/a` and `odfs://me/b` for two OneDrive accounts) no
   longer share one drive ID for 24 hours, and an existence check (`glob()`
