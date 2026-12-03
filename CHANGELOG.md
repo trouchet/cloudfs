@@ -7,6 +7,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W4 mutation workloads `w4-move`, `w4-delete` and `w4-abort`, on L0
+  and L2, through the `COPY` statements that make DuckDB move, remove or abort a
+  file. After a move the destination must have the origin's SHA-256; after a
+  delete no file may be left; after an abort the destination must be gone and
+  `residual_files` (files left on the agent's root and spool files on the
+  client) must be 0, or the sample fails. L2 samples record moves, removes and
+  their time (#82).
 - Benchmarks: W4 upload workloads `w4-upload` (exactly `params.size_mib` MiB of
   known content, 0 for an empty file) and `w4-copy-parquet`, with
   `params.overwrite`, on L0 and L2. Each file is read back from disk and its

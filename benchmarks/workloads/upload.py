@@ -252,10 +252,11 @@ class Upload(_Upload):
     id = "w4-upload"
     target_name = "upload.bin"
     copy_options = "FORMAT csv, HEADER false"
+    default_size_mib = 1
 
     def rows_for(self, params):
         """Lines for ``params.size_mib`` (default 1); ValueError unless a whole, non-negative number of KiB."""
-        mib = params.get("size_mib", 1)
+        mib = params.get("size_mib", self.default_size_mib)
         if isinstance(mib, bool) or not isinstance(mib, (int, float)) or mib < 0:
             raise ValueError(f"{self.id}: params.size_mib must be a number >= 0, got {mib!r}")
         rows = mib * MiB / LINE_BYTES
