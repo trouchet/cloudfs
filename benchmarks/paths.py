@@ -364,6 +364,11 @@ def sample_metrics(duration_ns, result, snapshot):
     the file read is known, ``transfer_fraction``: the bytes received over that
     physical size (W2, RFC §5).
 
+    A sample that writes (``result.written_bytes`` set, W4) records
+    ``bytes_written``; its throughput is the bytes sent (the snapshot's
+    ``request_bytes_sent``, as ``bytes_sent``) or, without HTTP metrics, the
+    bytes written; with HTTP metrics it records ``upload_metrics`` too.
+
     With HTTP metrics, ``open_latency_ms`` is the mean time CloudFS took to open
     a file in the sample (the snapshot's ``fs_open`` counters, W3, RFC §5); on
     L0 the time to first row stands for it.
@@ -372,19 +377,25 @@ def sample_metrics(duration_ns, result, snapshot):
     metrics = {"duration_ms": duration_ns / 1e6, "rows": result.rows}
     if result.time_to_first_row_ns is not None:
         metrics["time_to_first_row_ms"] = result.time_to_first_row_ns / 1e6
+    writing = result.written_bytes is not None
+    if writing:
+        metrics["bytes_written"] = result.written_bytes
     if snapshot is not None:
         version = str(snapshot.get("schema_version", ""))
         if version.split(".")[0] != SNAPSHOT_MAJOR:
             raise ValueError(f"cloudfs_metrics_snapshot() schema_version {version!r} is not supported")
         counters = snapshot["metrics"]
         transferred = counters["response_bytes_received"]
+        if writing:
+            transferred = metrics["bytes_sent"] = counters.get("request_bytes_sent", 0)
+            metrics.update(upload_metrics(counters, result.written_bytes))
         metrics["bytes_received"] = transferred
         metrics["http_requests"] = counters.get("http_requests_total", 0)
         metrics["http_attempts"] = counters.get("http_attempts_total", 0)
         if result.rows:
             metrics["http_requests_per_row"] = metrics["http_requests"] / result.rows
     else:
-        transferred = result.source_bytes
+        transferred = result.written_bytes if writing else result.source_bytes
     if transferred is not None:
         metrics["bytes_transferred"] = transferred
         if seconds > 0:
@@ -401,4 +412,25 @@ def sample_metrics(duration_ns, result, snapshot):
         opens = counters.get("fs_open_total", 0)
         if opens:
             metrics["open_latency_ms"] = counters.get("fs_open_duration_us_total", 0) / opens / 1000
+    return metrics
+
+
+def upload_metrics(counters, written_bytes):
+    """The upload counters of a metrics snapshot (W4, RFC §5): chunks, their mean size, finish and abort.
+
+    ``upload_chunks`` counts the chunks the backend accepted, the final one
+    included; ``upload_chunk_bytes`` is their mean size (the bytes written over
+    the chunks); ``upload_finish_ms`` and ``upload_abort_ms`` are the time
+    CloudFS spent finishing (the final chunk included) and aborting uploads.
+    """
+    chunks = counters.get("fs_upload_chunks_total", 0)
+    metrics = {
+        "upload_chunks": chunks,
+        "upload_finishes": counters.get("fs_upload_finish_total", 0),
+        "upload_finish_ms": counters.get("fs_upload_finish_duration_us_total", 0) / 1000,
+        "upload_aborts": counters.get("fs_upload_abort_total", 0),
+        "upload_abort_ms": counters.get("fs_upload_abort_duration_us_total", 0) / 1000,
+    }
+    if chunks:
+        metrics["upload_chunk_bytes"] = written_bytes / chunks
     return metrics

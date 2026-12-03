@@ -376,6 +376,65 @@ duration (on L2 the bytes received). On L2, `open_latency_ms` is the mean time
 CloudFS took to open the file (`fs_open` counters); on L0 use
 `time_to_first_row_ms`. CPU and memory are in `resources.json`.
 
+### W4: uploads
+
+Two workloads write one file with `COPY ... TO` on every path: `w4-upload`, a
+sequential upload of exactly `params.size_mib` MiB (default 1; 0 writes an empty
+file) of known content, and `w4-copy-parquet`, a `COPY` of a generated table of
+`params.rows` rows (default 1 000 000) to Parquet. With
+`params.overwrite = true` the destination already exists, larger and with other
+bytes, before each sample. The RFC sizes are 1, 16, 128 and 512 MiB; run the
+larger two by hand.
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload w4-upload --path local,cloudfs-vfs   # params = { size_mib = 128 }
+```
+
+The paths only read the dataset, so the file is written in a scratch folder of
+the dataset, `.bench-w4/<run id>/<path id>/`, removed when the run ends. It
+needs `vfs-local`: after each sample, untimed, the file is read back from the
+local disk (on L2 the agent's `--root`), and the result is its size and SHA-256.
+A sample fails if that is not the expected content, if anything else is left in
+the folder, or, on L2, if CloudFS did not finish exactly one upload or aborted
+one; so an incomplete upload never counts as a success.
+
+Each sample records `file_bytes` and `bytes_written`; `mib_per_second` is the
+bytes sent over the duration (on L2 `bytes_sent`, the snapshot's
+`request_bytes_sent`). On L2 it also records `upload_chunks` and their mean size
+`upload_chunk_bytes` (8 MiB chunks to the agent), `upload_finish_ms` (the
+finish, final chunk included), `upload_finishes` and `upload_aborts`. The peak
+memory of the client and the agent and the peak size of DuckDB's
+`temp_directory`, where CloudFS spools uploads that need their size up front,
+come from the resource sampler (`resources.*`).
+
+### W4: mutations and clean-up
+
+DuckDB has no SQL to move or delete a file, so three workloads reach CloudFS's
+`MoveFile` and `RemoveFile` through the `COPY` that calls them, in the same
+scratch folder (`vfs-local` on L2):
+
+- `w4-move`: `COPY ... TO` with `USE_TMP_FILE` writes `params.size_mib` MiB
+  (default 64 KiB) to a temporary file and moves it over the destination. The
+  origin must be gone and the destination must have the origin's SHA-256; on L2
+  CloudFS must have moved one file.
+- `w4-delete`: `params.files` files (default 16), one per sub-folder, are
+  written before each sample, untimed; a `COPY` of no rows with `PARTITION_BY`
+  and `OVERWRITE` then removes each one. No file may be left; on L2 CloudFS must
+  have removed each. DuckDB removes files, not folders, and no SQL moves or
+  removes a folder.
+- `w4-abort`: a `COPY` whose query fails with `error()` after `params.size_mib`
+  MiB (default 16, more than one 8 MiB chunk), so the upload is aborted after
+  some chunks. The destination must not exist and `residual_files` (files left
+  in the scratch folder, where a session left open shows as a partial file, plus
+  `cloudfs_upload_*` spool files in the client's `temp_directory`) must be 0; on
+  L2 CloudFS must have aborted the upload after at least one chunk and finished
+  none.
+
+On L2 the samples record `moves`, `move_ms`, `removes` and `remove_ms` from the
+metrics snapshot, next to the request counts and, for `w4-abort`,
+`upload_aborts` and `upload_chunks`.
+
 ## Summaries
 
 ```bash

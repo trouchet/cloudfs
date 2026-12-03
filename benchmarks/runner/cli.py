@@ -33,6 +33,8 @@ from benchmarks.workloads import analytical  # noqa: F401 - registers the W2 wor
 from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
 from benchmarks.workloads import namespace  # noqa: F401 - registers the W1 workloads
 from benchmarks.workloads import sequential  # noqa: F401 - registers the W3 workloads
+from benchmarks.workloads import mutations  # noqa: F401 - registers the W4 mutation workloads
+from benchmarks.workloads import upload  # noqa: F401 - registers the W4 upload workloads
 
 
 def _parser(registry):
