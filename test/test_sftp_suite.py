@@ -75,6 +75,18 @@ def keygen(path):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], check=True)
 
 
+def fingerprint(public_key_path):
+    """The key's SHA256 fingerprint as OpenSSH prints it: SHA256:<base64>."""
+    out = subprocess.run(["ssh-keygen", "-lf", public_key_path], capture_output=True, text=True, check=True).stdout
+    return out.split()[1]
+
+
+def known_hosts_line(port, public_key_path):
+    with open(public_key_path) as f:
+        algorithm, key = f.read().split()[:2]
+    return f"[127.0.0.1]:{port} {algorithm} {key}\n"
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -101,6 +113,11 @@ class SSHServer:
         self.client_key = os.path.join(workdir, "client_ed25519")
         if not os.path.exists(self.client_key):
             keygen(self.client_key)
+        # The client trusts this server's key, and only it, through this file:
+        # every secret of the suite names it with KNOWN_HOSTS.
+        self.known_hosts = os.path.join(workdir, f"known_hosts_{self.port}")
+        with open(self.known_hosts, "w") as f:
+            f.write(known_hosts_line(self.port, self.host_key + ".pub"))
         authorized = os.path.join(workdir, "authorized_keys")
         shutil.copy(self.client_key + ".pub", authorized)
         os.chmod(authorized, 0o600)
@@ -178,18 +195,19 @@ print(json.dumps(rows, default=str))
 """
 
 
-def run_isolated(statements, threads=0, timeout=120):
+def run_isolated(statements, threads=0, timeout=120, env=None):
     """Run statements in a child process, so a crash cannot take the suite down.
 
     Returns the rows of the last statement; raises AssertionError on any failure."""
     p = subprocess.run(
         [sys.executable, "-c", CHILD, EXTENSION, str(threads), json.dumps(statements)],
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout,
     )
     if p.returncode != 0:
-        raise AssertionError(f"exit {p.returncode}: {p.stderr.strip()[-400:]}")
+        raise AssertionError(f"exit {p.returncode}: {p.stderr.strip()[-2000:]}")
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
@@ -217,7 +235,10 @@ class SFTPTest(unittest.TestCase):
         os.makedirs(cls.root)
         cls.populate(cls.root)
         cls.server = SSHServer(cls.dir)
-        cls.secret = f"CREATE SECRET sftp_main (TYPE sftp, PROVIDER keyfile, KEY_PATH '{cls.server.client_key}')"
+        cls.trust = f", KNOWN_HOSTS '{cls.server.known_hosts}'"
+        cls.secret = (
+            f"CREATE SECRET sftp_main (TYPE sftp, PROVIDER keyfile, KEY_PATH '{cls.server.client_key}'{cls.trust})"
+        )
         cls.con = connect(threads=1)
         cls.con.execute(cls.secret)
 
@@ -258,7 +279,7 @@ class AuthTest(SFTPTest):
         wrong = os.path.join(self.dir, "wrong_ed25519")
         keygen(wrong)
         con = connect()
-        con.execute(f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{wrong}')")
+        con.execute(f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{wrong}'{self.trust})")
         self.assertFails(f"SELECT * FROM read_csv('{self.url('t.csv')}')", "SSH auth failed", con=con)
 
     def test_missing_secret(self):
@@ -287,7 +308,7 @@ class AuthTest(SFTPTest):
                     "1",
                     json.dumps(
                         [
-                            "CREATE SECRET s (TYPE sftp, PROVIDER agent)",
+                            f"CREATE SECRET s (TYPE sftp, PROVIDER agent{self.trust})",
                             f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')",
                         ]
                     ),
@@ -318,7 +339,7 @@ class ConnectionOptionsTest(SFTPTest):
         return f"sftp://127.0.0.1:{self.server.port}{os.path.join(self.root, rel)}"
 
     def key_secret(self, key_path, extra=""):
-        return f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{key_path}'{extra})"
+        return f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{key_path}'{self.trust}{extra})"
 
     def sum_x(self, con, url):
         return con.execute(f"SELECT sum(x) FROM read_csv('{url}')").fetchall()
@@ -374,19 +395,104 @@ class ConnectionOptionsTest(SFTPTest):
 
 
 class HostKeyTest(SFTPTest):
+    """The server's host key is verified before any credential is sent (#95)."""
+
     @classmethod
     def populate(cls, root):
         with open(os.path.join(root, "t.csv"), "w") as f:
             f.write("x\n1\n")
 
-    @unittest.expectedFailure  # trouchet/cloudfs#95: host keys are never verified
+    def key_secret(self, options):
+        return f"CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '{self.server.client_key}'{options})"
+
+    def count(self, secret, env=None):
+        return run_isolated([secret, f"SELECT count(*) FROM read_csv('{self.url('t.csv')}')"], env=env)
+
+    def failure(self, secret, env=None):
+        with self.assertRaises(AssertionError) as ctx:
+            self.count(secret, env=env)
+        return str(ctx.exception)
+
+    def home_with(self, known_hosts_content):
+        """An environment whose HOME has this ~/.ssh/known_hosts (None: no file)."""
+        home = tempfile.mkdtemp(dir=self.dir)
+        if known_hosts_content is not None:
+            os.makedirs(os.path.join(home, ".ssh"))
+            with open(os.path.join(home, ".ssh", "known_hosts"), "w") as f:
+                f.write(known_hosts_content)
+        return dict(os.environ, HOME=home)
+
+    def other_key_line(self):
+        other = os.path.join(self.dir, "other_host_ed25519")
+        if not os.path.exists(other):
+            keygen(other)
+        return known_hosts_line(self.server.port, other + ".pub")
+
+    @property
+    def server_fingerprint(self):
+        return fingerprint(self.server.host_key + ".pub")
+
+    def test_known_hosts_file(self):
+        self.assertEqual(self.count(self.key_secret(self.trust)), [[1]])
+
+    def test_default_known_hosts_file(self):
+        env = self.home_with(known_hosts_line(self.server.port, self.server.host_key + ".pub"))
+        self.assertEqual(self.count(self.key_secret(""), env=env), [[1]])
+
+    def test_hashed_known_hosts_file(self):
+        env = self.home_with(known_hosts_line(self.server.port, self.server.host_key + ".pub"))
+        path = os.path.join(env["HOME"], ".ssh", "known_hosts")
+        subprocess.run(["ssh-keygen", "-q", "-H", "-f", path], check=True, capture_output=True)
+        with open(path) as f:
+            self.assertTrue(f.read().startswith("|1|"), "ssh-keygen -H hashes the host name")
+        self.assertEqual(self.count(self.key_secret(""), env=env), [[1]])
+
+    def test_unknown_host_is_rejected(self):
+        message = self.failure(self.key_secret(""), env=self.home_with(None))
+        self.assertIn("is not known", message)
+        self.assertIn("ssh-ed25519", message)
+        self.assertIn(self.server_fingerprint, message)
+        self.assertIn(f"ssh-keyscan -p {self.server.port} 127.0.0.1", message)
+
+    def test_different_key_in_known_hosts_is_rejected(self):
+        message = self.failure(self.key_secret(""), env=self.home_with(self.other_key_line()))
+        self.assertIn("has CHANGED", message)
+        self.assertIn(self.server_fingerprint, message)
+
     def test_changed_host_key_is_rejected(self):
+        original = self.server.host_key
         new_key = os.path.join(self.dir, "host2_ed25519")
-        keygen(new_key)
+        if not os.path.exists(new_key):
+            keygen(new_key)
         self.server.restart(host_key=new_key)
-        # A new process has no cached connection: it must notice the different key.
-        with self.assertRaises(AssertionError):
-            run_isolated([self.secret, f"SELECT count(*) FROM read_csv('{self.url('t.csv')}')"])
+        try:
+            # A new process has no cached connection: it must notice the different key.
+            message = self.failure(self.secret)
+            self.assertIn("has CHANGED", message)
+            self.assertIn(fingerprint(new_key + ".pub"), message)
+        finally:
+            self.server.restart(host_key=original)
+
+    def test_pinned_fingerprint(self):
+        secret = self.key_secret(f", HOST_KEY_FINGERPRINT '{self.server_fingerprint}'")
+        self.assertEqual(self.count(secret, env=self.home_with(None)), [[1]])
+
+    def test_pinned_fingerprint_mismatch_is_rejected(self):
+        wrong = fingerprint(os.path.join(self.dir, "client_ed25519.pub"))
+        message = self.failure(self.key_secret(f", HOST_KEY_FINGERPRINT '{wrong}'"), env=self.home_with(None))
+        self.assertIn("does not match HOST_KEY_FINGERPRINT", message)
+        self.assertIn(self.server_fingerprint, message)
+
+    def test_check_off(self):
+        secret = self.key_secret(", HOST_KEY_CHECK 'off'")
+        self.assertEqual(self.count(secret, env=self.home_with(self.other_key_line())), [[1]])
+
+    def test_password_is_not_sent_to_an_unknown_host(self):
+        # The check comes before authentication: the error is the host key's.
+        secret = "CREATE SECRET s (TYPE sftp, PROVIDER password, PASSWORD 'hunter2')"  # pragma: allowlist secret
+        message = self.failure(secret, env=self.home_with(None))
+        self.assertIn("is not known", message)
+        self.assertNotIn("auth", message)
 
 
 class ExploreTest(SFTPTest):

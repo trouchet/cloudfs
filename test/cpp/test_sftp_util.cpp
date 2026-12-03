@@ -1,6 +1,7 @@
 // Unit tests for providers/sftp_util.hpp: how an sftp secret's options
-// travel to the backend, how the URL's authority is read (#103), and how a
-// file is renamed over an existing one (#100).
+// travel to the backend, how the URL's authority is read (#103), how a host
+// key fingerprint is written (#95), and how a file is renamed over an existing
+// one (#100).
 //
 // Standalone on purpose (no DuckDB, no libssh2, no test framework).
 //
@@ -12,11 +13,13 @@
 #include <map>
 #include <string>
 
+using duckdb::NormalizeSFTPFingerprint;
 using duckdb::ParseSFTPAuthority;
 using duckdb::ReplaceSFTPFile;
 using duckdb::ResolveSFTPAddress;
 using duckdb::SFTPAddress;
 using duckdb::SFTPCredential;
+using duckdb::SFTPFingerprint;
 using duckdb::SFTPRenameOps;
 
 static int g_failures = 0;
@@ -236,11 +239,32 @@ static void TestReplace() {
     }
 }
 
+static void TestFingerprint() {
+    unsigned char digest[32];
+    for (int i = 0; i < 32; i++)
+        digest[i] = (unsigned char)i;
+    const std::string want = "SHA256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    Check("fingerprint as OpenSSH prints it", SFTPFingerprint(digest, 32), want);
+    unsigned char ff[32];
+    for (auto& b : ff)
+        b = 0xff;
+    Check("all ones", SFTPFingerprint(ff, 32), "SHA256:" + std::string(42, '/') + "8");
+
+    Check("normalized as given", NormalizeSFTPFingerprint(want), want);
+    Check("without prefix", NormalizeSFTPFingerprint(want.substr(7)), want);
+    Check("lower-case prefix and padding",
+          NormalizeSFTPFingerprint("sha256:" + want.substr(7) + "="), want);
+    Check("too short", NormalizeSFTPFingerprint("SHA256:abc"), "");
+    Check("MD5 form", NormalizeSFTPFingerprint("MD5:12:34"), "");
+    Check("not base64", NormalizeSFTPFingerprint("SHA256:" + std::string(42, 'A') + "!"), "");
+}
+
 int main() {
     TestCredential();
     TestAuthority();
     TestResolve();
     TestReplace();
+    TestFingerprint();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

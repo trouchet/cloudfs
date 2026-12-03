@@ -60,6 +60,35 @@ SELECT * FROM 'sftp://example.com/f.csv';
 ----
 the secret is for HOST 'files.example.com', not for 'example.com'
 
+# Host key options are checked when the secret is created (#95).
+statement error
+CREATE OR REPLACE SECRET sftp_hk (TYPE sftp, PROVIDER password, PASSWORD 'x', HOST_KEY_CHECK 'maybe');
+----
+HOST_KEY_CHECK must be 'strict' (the default) or 'off'
+
+statement error
+CREATE OR REPLACE SECRET sftp_hk (TYPE sftp, PROVIDER agent, HOST_KEY_FINGERPRINT 'MD5:12:34');
+----
+is not a SHA256 fingerprint
+
+statement error
+CREATE OR REPLACE SECRET sftp_hk (TYPE sftp, PROVIDER agent, KNOWN_HOSTS '__TEST_DIR__/no_such_known_hosts');
+----
+cannot be read
+
+statement error
+CREATE OR REPLACE SECRET sftp_hk (TYPE sftp, PROVIDER agent, HOST_KEY_CHECK 'off',
+    HOST_KEY_FINGERPRINT 'SHA256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8');
+----
+contradicts
+
+statement ok
+CREATE OR REPLACE SECRET sftp_hk (TYPE sftp, PROVIDER agent, HOST_KEY_CHECK 'OFF', SCOPE 'sftp://nowhere');
+
+statement ok
+CREATE OR REPLACE SECRET sftp_hk (TYPE sftp, PROVIDER agent, SCOPE 'sftp://nowhere',
+    HOST_KEY_FINGERPRINT 'sha256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=');
+
 # SharePoint token secret
 statement ok
 CREATE OR REPLACE SECRET sp (TYPE sharepoint, PROVIDER token, TOKEN 'tok');

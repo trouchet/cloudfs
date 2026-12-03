@@ -3,6 +3,7 @@
 #include "providers/sftp_util.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -138,6 +139,146 @@ static socket_fd_t ConnectSocket(const std::string& host, int port, std::string&
     return fd;
 }
 
+// ─── Host key verification ────────────────────────────────────────────────────
+// The server's key is checked right after the handshake, before any
+// credential is sent: against HOST_KEY_FINGERPRINT when the secret pins one,
+// otherwise against a known_hosts file (KNOWN_HOSTS, or ~/.ssh/known_hosts).
+// An unknown or different key fails the connection.  HOST_KEY_CHECK 'off'
+// skips the check, for throwaway test servers only.
+
+static std::string DefaultKnownHostsPath() {
+#ifdef _WIN32
+    const char* home = std::getenv("USERPROFILE");
+#else
+    const char* home = std::getenv("HOME");
+#endif
+    return home && *home ? std::string(home) + "/.ssh/known_hosts" : std::string();
+}
+
+static const char* HostKeyAlgorithm(int type) {
+    switch (type) {
+    case LIBSSH2_HOSTKEY_TYPE_RSA:
+        return "ssh-rsa";
+    case LIBSSH2_HOSTKEY_TYPE_DSS:
+        return "ssh-dss";
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_256:
+        return "ecdsa-sha2-nistp256";
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_384:
+        return "ecdsa-sha2-nistp384";
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_521:
+        return "ecdsa-sha2-nistp521";
+    case LIBSSH2_HOSTKEY_TYPE_ED25519:
+        return "ssh-ed25519";
+    default:
+        return "unknown";
+    }
+}
+
+static int KnownHostKeyType(int type) {
+    switch (type) {
+    case LIBSSH2_HOSTKEY_TYPE_RSA:
+        return LIBSSH2_KNOWNHOST_KEY_SSHRSA;
+    case LIBSSH2_HOSTKEY_TYPE_DSS:
+        return LIBSSH2_KNOWNHOST_KEY_SSHDSS;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_256:
+        return LIBSSH2_KNOWNHOST_KEY_ECDSA_256;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_384:
+        return LIBSSH2_KNOWNHOST_KEY_ECDSA_384;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_521:
+        return LIBSSH2_KNOWNHOST_KEY_ECDSA_521;
+    case LIBSSH2_HOSTKEY_TYPE_ED25519:
+        return LIBSSH2_KNOWNHOST_KEY_ED25519;
+    default:
+        return LIBSSH2_KNOWNHOST_KEY_UNKNOWN;
+    }
+}
+
+static bool VerifyHostKey(LIBSSH2_SESSION* session, const SFTPAddress& addr,
+                          const SFTPCredential& cred, std::string& err) {
+    if (cred.Get(SFTPCredential::kHostKeyCheck) == "off")
+        return true;
+
+    size_t key_len = 0;
+    int key_type = LIBSSH2_HOSTKEY_TYPE_UNKNOWN;
+    const char* key = libssh2_session_hostkey(session, &key_len, &key_type);
+    const char* digest = libssh2_hostkey_hash(session, LIBSSH2_HOSTKEY_HASH_SHA256);
+    if (!key || !digest) {
+        err = "sftp: cannot read the host key of " + addr.HostPort();
+        return false;
+    }
+    const std::string fingerprint = SFTPFingerprint((const unsigned char*)digest, 32);
+    const std::string presented = std::string(HostKeyAlgorithm(key_type)) + " key " + fingerprint;
+
+    const std::string pinned = cred.Get(SFTPCredential::kHostKeyFingerprint);
+    if (!pinned.empty()) {
+        if (NormalizeSFTPFingerprint(pinned) == fingerprint)
+            return true;
+        err = "sftp: the host key of " + addr.HostPort() +
+              " does not match HOST_KEY_FINGERPRINT: the server presented the " + presented +
+              ", the secret expects " + pinned +
+              ". If the server's key was replaced on purpose, update HOST_KEY_FINGERPRINT; "
+              "otherwise something may be impersonating the server.";
+        return false;
+    }
+
+    std::string path = cred.Get(SFTPCredential::kKnownHosts);
+    const bool explicit_path = !path.empty();
+    if (!explicit_path)
+        path = DefaultKnownHostsPath();
+
+    LIBSSH2_KNOWNHOSTS* hosts = libssh2_knownhost_init(session);
+    if (!hosts) {
+        err = "sftp: cannot check the host key of " + addr.HostPort() + " (out of memory)";
+        return false;
+    }
+    // A missing default file means no host is known yet: the check fails below
+    // with the instructions to trust this one.
+    if (!path.empty() &&
+        libssh2_knownhost_readfile(hosts, path.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) < 0 &&
+        explicit_path) {
+        libssh2_knownhost_free(hosts);
+        err = "sftp: cannot read KNOWN_HOSTS '" + path + "'";
+        return false;
+    }
+    struct libssh2_knownhost* found = nullptr;
+    const int check = libssh2_knownhost_checkp(
+        hosts, addr.host.c_str(), addr.port, key, key_len,
+        LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | KnownHostKeyType(key_type),
+        &found);
+    libssh2_knownhost_free(hosts);
+
+    const std::string file = path.empty() ? std::string("~/.ssh/known_hosts") : path;
+    const std::string entry =
+        addr.port == 22 ? addr.host : "[" + addr.host + "]:" + std::to_string(addr.port);
+    const std::string scan = "ssh-keyscan " +
+                             (addr.port == 22 ? "" : "-p " + std::to_string(addr.port) + " ") +
+                             addr.host + " >> " + file;
+    switch (check) {
+    case LIBSSH2_KNOWNHOST_CHECK_MATCH:
+        return true;
+    case LIBSSH2_KNOWNHOST_CHECK_MISMATCH:
+        err = "sftp: the host key of " + addr.HostPort() +
+              " has CHANGED: the server presented the " + presented + ", which is not the key " +
+              file + " has for " + entry +
+              ". Either the server's key was replaced, or something is impersonating the "
+              "server. If the change is expected, remove the old entry (ssh-keygen -R '" +
+              entry + "' -f " + file + ") and add the new one, or set HOST_KEY_FINGERPRINT '" +
+              fingerprint + "' on the secret.";
+        return false;
+    case LIBSSH2_KNOWNHOST_CHECK_NOTFOUND:
+        err = "sftp: the host key of " + addr.HostPort() +
+              " is not known: the server presented the " + presented + ", and " + file +
+              " has no entry for " + entry +
+              ". If that is the server's key (ssh-keygen -lf on its host key, or ask its "
+              "administrator), trust it with: " +
+              scan + ", or set HOST_KEY_FINGERPRINT '" + fingerprint + "' on the secret.";
+        return false;
+    default:
+        err = "sftp: cannot check the host key of " + addr.HostPort() + " against " + file;
+        return false;
+    }
+}
+
 SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::string& token,
                                           std::string& err) {
     std::lock_guard<std::mutex> lk(conn_mutex_);
@@ -181,6 +322,12 @@ SSHConnection& SFTPBackend::GetConnection(const std::string& root, const std::st
         char* msg;
         libssh2_session_last_error(conn.session, &msg, nullptr, 0);
         err = "SSH handshake failed: " + std::string(msg);
+        conn.Close();
+        return bad;
+    }
+
+    // Before any credential is sent.
+    if (!VerifyHostKey(conn.session, addr, cred, err)) {
         conn.Close();
         return bad;
     }

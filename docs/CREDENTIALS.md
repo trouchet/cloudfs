@@ -325,6 +325,8 @@ Every provider also accepts:
 | `USER` | The user for URLs that name none: `sftp://host/path`. A user in the URL (`sftp://me@host/path`) takes precedence.       |
 | `HOST` | The only host the secret is sent to. A URL naming another host fails instead of offering this secret's key or password. |
 
+and the host key options below.
+
 Generate a key pair with [`ssh-keygen`](https://man.openbsd.org/ssh-keygen) (it
 creates an Ed25519 key by default) and install the public key on the server. For
 `agent`, start [`ssh-agent`](https://man.openbsd.org/ssh-agent) and add the key
@@ -339,6 +341,51 @@ SELECT * FROM 'sftp://server.example.com/data/file.parquet';
 `KEY_PATH` may contain any character, `:` included
 (`C:\Users\me\.ssh\id_ed25519`). The public key is derived from the private one,
 so `<KEY_PATH>.pub` does not have to exist; when it does, it is used.
+
+### Host key verification
+
+Before sending a key or password, CloudFS checks that the server is the one you
+expect, the way `ssh` does. A server whose key is unknown, or different from the
+one on record, is refused: the error shows the key it presented (algorithm and
+SHA256 fingerprint) and how to trust it.
+
+| Option                 | Meaning                                                                                                           |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `KNOWN_HOSTS`          | An OpenSSH `known_hosts` file to check the key against. Default: `~/.ssh/known_hosts`.                            |
+| `HOST_KEY_FINGERPRINT` | The key's fingerprint, `SHA256:<base64>` as `ssh-keygen -lf` prints it. When set, `known_hosts` is not consulted. |
+| `HOST_KEY_CHECK`       | `strict` (default) or `off`. `off` accepts any server: insecure, for throwaway test servers only.                 |
+
+If you already connect to the server with `ssh`, its key is in
+`~/.ssh/known_hosts` and nothing needs to be done. Otherwise, get the
+fingerprint from the server's administrator, or on the server itself:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+# 256 SHA256:yR3k...Qx8 root@server (ED25519)
+```
+
+and pin it in the secret:
+
+```sql
+CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '/home/me/.ssh/id_ed25519',
+                 HOST 'server.example.com', HOST_KEY_FINGERPRINT 'SHA256:yR3k...Qx8');
+```
+
+Or add the server to a `known_hosts` file. `ssh-keyscan` fetches the key over
+the network without checking it, so compare its fingerprint with the one above
+before trusting it:
+
+```bash
+ssh-keyscan -p 2222 server.example.com > /tmp/server.keys
+ssh-keygen -lf /tmp/server.keys          # compare with the server's fingerprint
+cat /tmp/server.keys >> ~/.ssh/known_hosts
+```
+
+Entries for a port other than 22 are written `[host]:port`, as `ssh` does;
+hashed host names (`HashKnownHosts yes`) are understood. When the server's key
+changes on purpose, remove the old entry with
+`ssh-keygen -R '[server.example.com]:2222'` and add the new one, or update
+`HOST_KEY_FINGERPRINT`. Certificates (`@cert-authority`) are not supported.
 
 ## VFS agent
 

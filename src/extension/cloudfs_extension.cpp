@@ -71,12 +71,31 @@ static std::shared_ptr<ICloudAuthProvider> MakeVFSAuth(const SecretParams& p) {
     return std::make_shared<VFSAuth>(std::move(cred));
 }
 
-// The options every sftp provider accepts.
+// The options every sftp provider accepts, checked here so that a mistake
+// fails CREATE SECRET rather than the first query.
 static SFTPCredential SFTPCommonCredential(const SecretParams& p, const char* method) {
     SFTPCredential cred;
     cred.Set(SFTPCredential::kMethod, method);
     cred.Set(SFTPCredential::kUser, p.Get("user"));
     cred.Set(SFTPCredential::kHost, p.Get("host"));
+
+    const auto check = StringUtil::Lower(p.Get("host_key_check"));
+    if (!check.empty() && check != "strict" && check != "off")
+        throw InvalidInputException("sftp: HOST_KEY_CHECK must be 'strict' (the default) or 'off'");
+    const auto pinned = p.Get("host_key_fingerprint");
+    const auto known_hosts = p.Get("known_hosts");
+    if (check == "off" && (!pinned.empty() || !known_hosts.empty()))
+        throw InvalidInputException(
+            "sftp: HOST_KEY_CHECK 'off' contradicts HOST_KEY_FINGERPRINT and KNOWN_HOSTS");
+    if (!pinned.empty() && NormalizeSFTPFingerprint(pinned).empty())
+        throw InvalidInputException("sftp: HOST_KEY_FINGERPRINT '%s' is not a SHA256 fingerprint "
+                                    "such as 'SHA256:<43 base64 characters>' (ssh-keygen -lf)",
+                                    pinned);
+    if (!known_hosts.empty() && !std::ifstream(known_hosts))
+        throw InvalidInputException("sftp: KNOWN_HOSTS '%s' cannot be read", known_hosts);
+    cred.Set(SFTPCredential::kHostKeyCheck, check);
+    cred.Set(SFTPCredential::kHostKeyFingerprint, NormalizeSFTPFingerprint(pinned));
+    cred.Set(SFTPCredential::kKnownHosts, known_hosts);
     return cred;
 }
 
@@ -191,25 +210,31 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
     // ── SFTP ──────────────────────────────────────────────────────────────────
     // The SFTP backend receives the secret's options joined into one string;
     // see SFTPCredential.  USER is the user for URLs that name none, and HOST,
-    // when set, is the only host the secret's credentials are sent to.
-    secrets.Register(loader, "sftp", "keyfile", {"host", "user", "key_path", "passphrase"},
+    // when set, is the only host the secret's credentials are sent to.  The
+    // server's host key is checked against HOST_KEY_FINGERPRINT or KNOWN_HOSTS
+    // (default ~/.ssh/known_hosts) unless HOST_KEY_CHECK is 'off'.
+    secrets.Register(loader, "sftp", "keyfile",
+                     {"host", "user", "key_path", "passphrase", "known_hosts",
+                      "host_key_fingerprint", "host_key_check"},
                      [](const SecretParams& p) -> AuthPtr {
                          auto cred = SFTPCommonCredential(p, "keyfile");
                          cred.Set(SFTPCredential::kKeyPath, Require(p, "key_path", "sftp keyfile"));
                          cred.Set(SFTPCredential::kPassphrase, p.Get("passphrase"));
                          return std::make_shared<SFTPAuth>(cred.Join());
                      });
-    secrets.Register(loader, "sftp", "agent", {"host", "user"},
+    secrets.Register(loader, "sftp", "agent",
+                     {"host", "user", "known_hosts", "host_key_fingerprint", "host_key_check"},
                      [](const SecretParams& p) -> AuthPtr {
                          return std::make_shared<SFTPAuth>(SFTPCommonCredential(p, "agent").Join());
                      });
-    secrets.Register(loader, "sftp", "password", {"host", "user", "password"},
-                     [](const SecretParams& p) -> AuthPtr {
-                         auto cred = SFTPCommonCredential(p, "password");
-                         cred.Set(SFTPCredential::kPassword,
-                                  Require(p, "password", "sftp password"));
-                         return std::make_shared<SFTPAuth>(cred.Join());
-                     });
+    secrets.Register(
+        loader, "sftp", "password",
+        {"host", "user", "password", "known_hosts", "host_key_fingerprint", "host_key_check"},
+        [](const SecretParams& p) -> AuthPtr {
+            auto cred = SFTPCommonCredential(p, "password");
+            cred.Set(SFTPCredential::kPassword, Require(p, "password", "sftp password"));
+            return std::make_shared<SFTPAuth>(cred.Join());
+        });
 
     // ── VFS (cloudfs-agent) ───────────────────────────────────────────────────
     secrets.Register(loader, "vfs", "token", {"token", "ca_cert"}, MakeVFSAuth);
