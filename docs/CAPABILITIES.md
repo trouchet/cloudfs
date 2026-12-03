@@ -59,6 +59,15 @@ Readers:
 method is never called there, so the base-class walk in `ICloudBackend` is what
 runs.
 
+SFTP `MoveItem` onto an existing file (what `COPY ... TO` does by default: it
+writes `tmp_<name>` and renames it over `<name>`) uses OpenSSH's
+`posix-rename@openssh.com` extension, which replaces the file atomically, when
+both libssh2 (1.11.1 or later) and the server support it. Otherwise the existing
+file is first renamed to `.<name>.cloudfs-old-<random>`, the new one is renamed
+into place and the old one is removed. Between the two renames `<name>` does not
+exist, so a reader at that moment gets "not found". If the second rename fails,
+the old file is moved back; if that fails too, the error says where it is.
+
 "Pre-authenticated reads" means the backend hands `CloudFileSystem` a URL that
 carries its own credential (`@microsoft.graph.downloadUrl`, Dropbox
 `get_temporary_link`). Google Drive, SFTP and VFS read through the API instead.

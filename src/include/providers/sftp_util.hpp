@@ -1,10 +1,12 @@
 #pragma once
 // The parts of the SFTP backend that need neither libssh2 nor DuckDB: how a
-// secret's options travel to the backend, and how a URL's authority is read.
+// secret's options travel to the backend, how a URL's authority is read, and
+// how a file is renamed over an existing one.
 // Kept apart so that test/cpp/test_sftp_util.cpp can test them on their own.
 
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <string>
 
@@ -178,6 +180,68 @@ inline bool ResolveSFTPAddress(const std::string& root, const SFTPCredential& cr
               "'; give the secret a matching HOST, or a SCOPE per server";
         return false;
     }
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ReplaceSFTPFile
+// Renames src onto dst, replacing dst when it exists.  SFTP version 3, which
+// OpenSSH speaks, has no "rename and overwrite": its rename fails when the
+// destination exists.  The OpenSSH extension posix-rename@openssh.com does
+// overwrite, atomically; when it is unavailable the existing file is moved
+// aside first:
+//
+//   1. rename dst -> backup   (dst missing from here ...)
+//   2. rename src -> dst      (... to here: readers get "not found")
+//   3. remove backup
+//
+// A failure at 2 moves the backup back.  At every step either the original
+// or the new file is reachable, under dst or, when even the move back fails,
+// under the backup name that the error reports.
+// ─────────────────────────────────────────────────────────────────────────────
+struct SFTPRenameOps {
+    // Each returns true on success; on failure it sets err.
+    std::function<bool(const std::string& from, const std::string& to, std::string& err)> rename;
+    std::function<bool(const std::string& path, std::string& err)> remove;
+    // True when path exists; false when it does not or cannot be checked.
+    std::function<bool(const std::string& path)> exists;
+    // A name in dst's folder that is not in use, for the backup.
+    std::function<std::string(const std::string& dst)> backup_name;
+};
+
+inline bool ReplaceSFTPFile(const SFTPRenameOps& ops, const std::string& src,
+                            const std::string& dst, std::string& err) {
+    std::string rename_err;
+    if (ops.rename(src, dst, rename_err))
+        return true;
+    if (!ops.exists(dst)) {
+        err = "sftp rename failed: " + src + " -> " + dst + " (" + rename_err + ")";
+        return false;
+    }
+
+    const std::string backup = ops.backup_name(dst);
+    std::string step_err;
+    if (!ops.rename(dst, backup, step_err)) {
+        err = "sftp rename failed: cannot move the existing " + dst + " aside to replace it (" +
+              step_err + ")";
+        return false;
+    }
+    if (!ops.rename(src, dst, step_err)) {
+        std::string back_err;
+        if (ops.rename(backup, dst, back_err)) {
+            err = "sftp rename failed: " + src + " -> " + dst + " (" + step_err +
+                  "); the existing file was kept";
+        } else {
+            err = "sftp rename failed: " + src + " -> " + dst + " (" + step_err +
+                  "), and moving the existing file back failed too (" + back_err +
+                  "): it is now at " + backup;
+        }
+        return false;
+    }
+    std::string remove_err;
+    // The new file is in place; a backup that cannot be removed is left over
+    // but the replace itself succeeded.
+    ops.remove(backup, remove_err);
     return true;
 }
 

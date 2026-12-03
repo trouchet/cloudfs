@@ -2,8 +2,10 @@
 
 #include "providers/sftp_util.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 #ifdef _WIN32
@@ -439,18 +441,49 @@ bool SFTPBackend::MoveItem(const std::string& root, const CloudItem& src_item,
     auto& conn = GetConnection(root, token, err);
     if (!conn.IsValid())
         return false;
-    std::string dst_path = dst_parent.id + "/" + dst_name;
-    // LIBSSH2_SFTP_RENAME_OVERWRITE allows replacing an existing destination
-    int rc = libssh2_sftp_rename_ex(
-        conn.sftp, src_item.id.c_str(), (unsigned int)src_item.id.size(), dst_path.c_str(),
-        (unsigned int)dst_path.size(),
-        LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE);
-    if (rc != 0) {
-        err = "sftp rename failed: " + src_item.id + " -> " + dst_path + " (" +
-              SftpErrorText(libssh2_sftp_last_error(conn.sftp)) + ")";
+    LIBSSH2_SFTP* sftp = conn.sftp;
+    const std::string& src_path = src_item.id;
+    const std::string dst_dir = dst_parent.id == "/" ? "" : dst_parent.id;
+    const std::string dst_path = dst_dir + "/" + dst_name;
+
+#ifdef libssh2_sftp_posix_rename
+    // libssh2 1.11.1 and later: OpenSSH's posix-rename@openssh.com replaces
+    // the destination atomically.  libssh2 refuses it without a round trip
+    // when the server does not offer the extension; the swap below follows.
+    if (libssh2_sftp_posix_rename_ex(sftp, src_path.data(), src_path.size(), dst_path.data(),
+                                     dst_path.size()) == 0)
+        return true;
+#endif
+
+    SFTPRenameOps ops;
+    ops.rename = [sftp](const std::string& from, const std::string& to, std::string& e) {
+        // SFTP version 3 has no rename flags: an existing destination makes
+        // OpenSSH fail the rename, whatever is asked here.
+        if (libssh2_sftp_rename_ex(sftp, from.data(), (unsigned int)from.size(), to.data(),
+                                   (unsigned int)to.size(),
+                                   LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC |
+                                       LIBSSH2_SFTP_RENAME_NATIVE) == 0)
+            return true;
+        e = SftpErrorText(libssh2_sftp_last_error(sftp));
         return false;
-    }
-    return true;
+    };
+    ops.remove = [sftp](const std::string& path, std::string& e) {
+        if (libssh2_sftp_unlink(sftp, path.c_str()) == 0)
+            return true;
+        e = SftpErrorText(libssh2_sftp_last_error(sftp));
+        return false;
+    };
+    ops.exists = [sftp](const std::string& path) {
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        return libssh2_sftp_lstat(sftp, path.c_str(), &attrs) == 0;
+    };
+    ops.backup_name = [dst_dir, dst_name](const std::string&) {
+        std::random_device rd;
+        char suffix[17];
+        snprintf(suffix, sizeof(suffix), "%08x%08x", rd(), rd());
+        return dst_dir + "/." + dst_name + ".cloudfs-old-" + suffix;
+    };
+    return ReplaceSFTPFile(ops, src_path, dst_path, err);
 }
 
 bool SFTPBackend::AbortUpload(const CloudUploadSession& session, const std::string& token,
