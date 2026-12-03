@@ -1,23 +1,17 @@
 // cloudfs-agent — lightweight filesystem HTTP bridge for DuckDB cloudfs.
 //
-// Deploy on any Linux server:
+// On the client's host, or behind an SSH tunnel or a TLS-terminating proxy on
+// the agent's host (listens on 127.0.0.1 by default):
 //   ./cloudfs-agent --token my-secret-token --port 8765 --root /data
 //
-// The agent listens on every interface by default. Bind it to a single
-// address when the client is local or reachable over a private network:
-//   ./cloudfs-agent --token my-secret-token --bind 127.0.0.1 --root /data
-//
-// With TLS (recommended whenever the agent is reachable off-host):
-//   ./cloudfs-agent --token my-secret-token --port 8766 --tls \
+// Reachable off-host, with TLS:
+//   ./cloudfs-agent --token my-secret-token --bind 0.0.0.0 --port 8766 --tls \
 //     --cert /etc/cloudfs/cert.pem --key /etc/cloudfs/key.pem --root /data
 //
-// --root defaults to / for backwards compatibility, which exports the whole
-// filesystem. Always pass a --root; exporting / requires --allow-root-export.
+// --root is required. Exporting / needs --allow-root-export, and plain HTTP on
+// any address but loopback needs --allow-plaintext.
 //
-// Systemd unit (runs as non-root, reads /data):
-//   [Service]
-//   ExecStart=/usr/local/bin/cloudfs-agent --token ${CLOUDFS_TOKEN} --root /data
-//   Restart=always
+// Systemd unit (runs as non-root, reads /data): see cloudfs-agent.service.
 
 package main
 
@@ -43,10 +37,11 @@ import (
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 var (
-	flagToken    = flag.String("token", "", "Bearer token for authentication (required)")
-	flagBind     = flag.String("bind", "0.0.0.0", "Address to listen on (e.g. 127.0.0.1)")
+	flagToken = flag.String("token", "", "Bearer token for authentication (required)")
+	flagBind  = flag.String("bind", "127.0.0.1",
+		"Address to listen on; 0.0.0.0 for every interface (needs --tls or --allow-plaintext)")
 	flagPort     = flag.Int("port", 8765, "Port to listen on")
-	flagRoot     = flag.String("root", "/", "Root directory to expose")
+	flagRoot     = flag.String("root", "", "Directory to export (required)")
 	flagTLS      = flag.Bool("tls", false, "Enable TLS")
 	flagCert     = flag.String("cert", "", "TLS certificate file")
 	flagKey      = flag.String("key", "", "TLS private key file")
@@ -54,11 +49,13 @@ var (
 	flagMaxSize  = flag.Int64("max-upload-mb", 10240, "Max upload size in MB")
 	flagVersion  = "0.2.0"
 
-	// Exporting the whole filesystem is almost never intended, but --root
-	// has defaulted to / since the first release. Keep the default and
-	// require an explicit opt-in instead of silently serving /.
+	// Exporting the whole filesystem is almost never intended: it needs an
+	// explicit opt-in.
 	flagAllowRootExport = flag.Bool("allow-root-export", false,
 		"Permit --root / (exports the entire filesystem)")
+	// Plain HTTP off-host sends the token and every file in the clear.
+	flagAllowPlaintext = flag.Bool("allow-plaintext", false,
+		"Permit plain HTTP on an address other than loopback")
 )
 
 // ─── Item represents a file or directory ─────────────────────────────────────
@@ -122,9 +119,57 @@ func checkRootExport(root string, allow bool) error {
 	return nil
 }
 
+// startup is what checkStartup validates: the flags, before the root is
+// resolved.
+type startup struct {
+	token, bind, root string
+	tls               bool
+	cert, key         string
+	allowRootExport   bool
+	allowPlaintext    bool
+}
+
+// isLoopback reports whether bind only accepts connections from this host.
+// An empty bind, like 0.0.0.0 and ::, means every interface.
+func isLoopback(bind string) bool {
+	if bind == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(bind)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkStartup refuses the configurations that would expose more than asked
+// for: no token, no root, the whole filesystem, or plain HTTP off-host.
+func checkStartup(s startup) error {
+	if s.token == "" {
+		return errors.New("--token is required. Generate one with: openssl rand -hex 32")
+	}
+	if s.root == "" {
+		return errors.New("--root is required: the directory to export, for example --root /srv/data")
+	}
+	if err := checkRootExport(filepath.Clean(s.root), s.allowRootExport); err != nil {
+		return err
+	}
+	if s.tls && (s.cert == "" || s.key == "") {
+		return errors.New("--tls requires --cert and --key")
+	}
+	if !s.tls && !isLoopback(s.bind) && !s.allowPlaintext {
+		return fmt.Errorf("--bind %q without --tls would send the token and every file in the "+
+			"clear. Pass --tls --cert --key, keep the default --bind 127.0.0.1 behind an SSH "+
+			"tunnel or a TLS proxy, or pass --allow-plaintext if the network is trusted", s.bind)
+	}
+	return nil
+}
+
 // listenAddr is the address the HTTP server binds to.
 func listenAddr(bind string, port int) string {
 	return net.JoinHostPort(bind, strconv.Itoa(port))
+}
+
+// listen opens the server's socket on bind:port only.
+func listen(bind string, port int) (net.Listener, error) {
+	return net.Listen("tcp", listenAddr(bind, port))
 }
 
 // ─── Path validation ──────────────────────────────────────────────────────────
@@ -797,11 +842,12 @@ func handleUploadAbort(w http.ResponseWriter, r *http.Request) {
 func main() {
 	flag.Parse()
 
-	if *flagToken == "" {
-		log.Fatal("--token is required. Generate one with: openssl rand -hex 32")
-	}
-	if *flagTLS && (*flagCert == "" || *flagKey == "") {
-		log.Fatal("--tls requires --cert and --key")
+	if err := checkStartup(startup{
+		token: *flagToken, bind: *flagBind, root: *flagRoot,
+		tls: *flagTLS, cert: *flagCert, key: *flagKey,
+		allowRootExport: *flagAllowRootExport, allowPlaintext: *flagAllowPlaintext,
+	}); err != nil {
+		log.Fatal(err)
 	}
 
 	// Clean and validate root
@@ -833,26 +879,26 @@ func main() {
 	mux.HandleFunc("/v1/upload/finish", authMiddleware(handleUploadFinish))
 	mux.HandleFunc("/v1/upload/abort", authMiddleware(handleUploadAbort))
 
-	addr := listenAddr(*flagBind, *flagPort)
+	ln, err := listen(*flagBind, *flagPort)
+	if err != nil {
+		log.Fatal(err)
+	}
 	mode := "HTTP"
 	if *flagTLS {
 		mode = "HTTPS"
 	}
-	log.Printf("cloudfs-agent v%s | %s | root=%s | bind=%s | port=%d | read-only=%v",
-		flagVersion, mode, *flagRoot, *flagBind, *flagPort, *flagReadOnly)
-	if *flagBind == "0.0.0.0" || *flagBind == "::" {
-		log.Printf("warning: listening on every interface. Pass --bind 127.0.0.1 " +
-			"to restrict the agent to this host.")
-	}
-	if !*flagTLS {
-		log.Printf("warning: serving plaintext HTTP. The bearer token and all file " +
-			"contents travel unencrypted; pass --tls --cert --key off-host.")
+	log.Printf("cloudfs-agent v%s | %s | root=%s | listening on %s | read-only=%v",
+		flagVersion, mode, *flagRoot, ln.Addr(), *flagReadOnly)
+	if !*flagTLS && !isLoopback(*flagBind) {
+		log.Printf("warning: serving plain HTTP beyond this host (--allow-plaintext). The " +
+			"bearer token and all file contents travel unencrypted.")
 	}
 
+	srv := &http.Server{Handler: mux}
 	if *flagTLS {
-		log.Fatal(http.ListenAndServeTLS(addr, *flagCert, *flagKey, mux))
+		log.Fatal(srv.ServeTLS(ln, *flagCert, *flagKey))
 	} else {
-		log.Fatal(http.ListenAndServe(addr, mux))
+		log.Fatal(srv.Serve(ln))
 	}
 }
 

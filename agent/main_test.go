@@ -2,15 +2,19 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // list calls handleList and follows next_cursor until the listing is complete.
@@ -621,5 +625,114 @@ func TestListUnreadableFolder(t *testing.T) {
 				t.Errorf("list %s: error %q reveals the export root", c.query, body)
 			}
 		}
+	}
+}
+
+// ─── Startup defaults and validation (#98) ───────────────────────────────────
+
+func TestSafeDefaults(t *testing.T) {
+	for name, want := range map[string]string{
+		"bind":            "127.0.0.1",
+		"root":            "",
+		"tls":             "false",
+		"allow-plaintext": "false",
+	} {
+		f := flag.Lookup(name)
+		if f == nil {
+			t.Errorf("--%s is not defined", name)
+			continue
+		}
+		if f.DefValue != want {
+			t.Errorf("--%s defaults to %q, want %q", name, f.DefValue, want)
+		}
+	}
+}
+
+func TestCheckStartup(t *testing.T) {
+	ok := startup{token: "t", bind: "127.0.0.1", root: "/srv/data"}
+	cases := []struct {
+		name string
+		edit func(*startup)
+		want string // "" when the configuration must be accepted
+	}{
+		{"loopback over plain HTTP", func(*startup) {}, ""},
+		{"localhost over plain HTTP", func(s *startup) { s.bind = "localhost" }, ""},
+		{"IPv6 loopback over plain HTTP", func(s *startup) { s.bind = "::1" }, ""},
+		{"no token", func(s *startup) { s.token = "" }, "--token is required"},
+		{"no root", func(s *startup) { s.root = "" }, "--root is required"},
+		{"root /", func(s *startup) { s.root = "/" }, "--allow-root-export"},
+		{"root / allowed", func(s *startup) { s.root = "/"; s.allowRootExport = true }, ""},
+		{"every interface over plain HTTP", func(s *startup) { s.bind = "0.0.0.0" }, "--allow-plaintext"},
+		{"empty bind over plain HTTP", func(s *startup) { s.bind = "" }, "--allow-plaintext"},
+		{"IPv6 any over plain HTTP", func(s *startup) { s.bind = "::" }, "--allow-plaintext"},
+		{"LAN address over plain HTTP", func(s *startup) { s.bind = "192.168.1.10" }, "--allow-plaintext"},
+		{"host name over plain HTTP", func(s *startup) { s.bind = "files.example" }, "--allow-plaintext"},
+		{"every interface, plain HTTP allowed", func(s *startup) {
+			s.bind = "0.0.0.0"
+			s.allowPlaintext = true
+		}, ""},
+		{"every interface over TLS", func(s *startup) {
+			s.bind = "0.0.0.0"
+			s.tls, s.cert, s.key = true, "c.pem", "k.pem"
+		}, ""},
+		{"TLS without a key", func(s *startup) { s.tls, s.cert = true, "c.pem" }, "--tls requires --cert and --key"},
+	}
+	for _, c := range cases {
+		s := ok
+		c.edit(&s)
+		err := checkStartup(s)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", c.name, err)
+		case c.want != "" && err == nil:
+			t.Errorf("%s: accepted, want an error with %q", c.name, c.want)
+		case c.want != "" && !strings.Contains(err.Error(), c.want):
+			t.Errorf("%s: error %q does not mention %q", c.name, err, c.want)
+		}
+	}
+}
+
+func TestListenBindsOnlyTheGivenAddress(t *testing.T) {
+	ln, err := listen("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().(*net.TCPAddr)
+	if !addr.IP.IsLoopback() || addr.IP.IsUnspecified() {
+		t.Fatalf("listening on %s, want 127.0.0.1 only", addr)
+	}
+	// Another local address of this host must not reach it.
+	ifaces, _ := net.InterfaceAddrs()
+	for _, a := range ifaces {
+		ip, _, err := net.ParseCIDR(a.String())
+		if err != nil || ip.IsLoopback() || ip.To4() == nil {
+			continue
+		}
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(addr.Port)), time.Second)
+		if err == nil {
+			c.Close()
+			t.Errorf("reachable through %s, want loopback only", ip)
+		}
+	}
+}
+
+func TestPingDoesNotRevealTheRoot(t *testing.T) {
+	root := t.TempDir()
+	*flagRoot = root
+	rec := httptest.NewRecorder()
+	handlePing(rec, httptest.NewRequest(http.MethodGet, "/v1/ping", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ping: status %d", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("ping: %v: %s", err, rec.Body.String())
+	}
+	if body["status"] != "ok" || body["version"] != flagVersion {
+		t.Errorf("ping: %s", rec.Body.String())
+	}
+	if _, ok := body["root"]; ok || strings.Contains(rec.Body.String(), root) {
+		t.Errorf("ping reveals the root: %s", rec.Body.String())
 	}
 }

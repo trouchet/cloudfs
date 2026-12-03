@@ -497,7 +497,7 @@ it:
 
 ```bash
 (cd agent && go build -o ../cloudfs-agent .)
-./cloudfs-agent --token your-agent-token --bind 127.0.0.1 --port 8765 --root /data
+./cloudfs-agent --token your-agent-token --port 8765 --root /data
 ```
 
 ```sql
@@ -508,14 +508,38 @@ SELECT * FROM ls('vfs://localhost:8765/');
 The agent serves whatever `--root` points at to anyone holding the token, so
 scope both the root and the listen address:
 
-| Flag          | Default   | Notes                                                              |
-| ------------- | --------- | ------------------------------------------------------------------ |
-| `--token`     | —         | Required. `openssl rand -hex 32`                                   |
-| `--bind`      | `0.0.0.0` | Every interface. Use `127.0.0.1` when the client is local          |
-| `--port`      | `8765`    |                                                                    |
-| `--root`      | `/`       | Exporting `/` requires `--allow-root-export`                       |
-| `--tls`       | off       | With `--cert` and `--key`. Plain HTTP sends the token in the clear |
-| `--read-only` | off       | Rejects every write operation                                      |
+| Flag                  | Default     | Notes                                                               |
+| --------------------- | ----------- | ------------------------------------------------------------------- |
+| `--token`             | —           | Required. `openssl rand -hex 32`                                    |
+| `--root`              | —           | Required. Exporting `/` also needs `--allow-root-export`            |
+| `--bind`              | `127.0.0.1` | This host only. `0.0.0.0` for every interface                       |
+| `--port`              | `8765`      |                                                                     |
+| `--tls`               | off         | With `--cert` and `--key`; required on any `--bind` but loopback    |
+| `--allow-plaintext`   | off         | Plain HTTP on a non-loopback `--bind`: token and files in the clear |
+| `--allow-root-export` | off         | Permits `--root /`                                                  |
+| `--read-only`         | off         | Rejects every write operation                                       |
+
+`/v1/ping` answers the status and version only, never the root's path.
+
+To reach an agent on another machine, either serve TLS on every interface
+(`vfs+tls://` on the client; see [the agent's certificate](docs/CREDENTIALS.md)
+for a self-signed one):
+
+```bash
+./cloudfs-agent --token "$TOKEN" --root /data --bind 0.0.0.0 --port 8766 \
+    --tls --cert /etc/cloudfs/cert.pem --key /etc/cloudfs/key.pem
+```
+
+or keep the default loopback address and tunnel to it over SSH, so the agent is
+never exposed (`vfs://localhost:8765` on the client):
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 user@server
+```
+
+In a container, where the published port arrives on the container's own
+interface, pass `--bind 0.0.0.0` with `--tls`, or with `--allow-plaintext` when
+the port is published to the host's loopback only (`-p 127.0.0.1:8765:8765`).
 
 Symbolic links inside the root are followed only when their target, with every
 link resolved, is still inside the root. Such a link is served as its target:
