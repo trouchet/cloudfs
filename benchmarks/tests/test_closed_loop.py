@@ -124,7 +124,9 @@ class FakeAgentTopology:
 
 
 def load_cfg(workers=(1, 2), ops=None, duration=None, guardrails=None, params=None, warmup=0, **load_kw):
-    table = {"workers": list(workers), **load_kw}
+    table = dict(load_kw)
+    if workers is not None:
+        table["workers"] = list(workers)
     if ops is not None:
         table["ops_per_worker"] = ops
     if duration is not None:

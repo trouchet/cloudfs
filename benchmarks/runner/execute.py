@@ -153,6 +153,8 @@ def _write_resources(run_dir, sampler, topology):
 
 def check_paths(cfg, wl):
     """Raise ValueError if the workload and the run's access paths do not go together."""
+    if getattr(wl, "mixes", False):
+        return  # w5-mix: the load generator checks each mixed workload (BENCH-009B)
     if wl.uses_access_paths and not cfg.paths:
         raise ValueError(f"workload {wl.id!r} runs on access paths: choose them with --path (e.g. local,cloudfs-vfs)")
     if cfg.paths and not wl.uses_access_paths:

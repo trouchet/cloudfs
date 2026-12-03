@@ -7,6 +7,15 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W5 open loop, mixed workloads and saturation analysis. With
+  `mode = "open"` (or `--rates 10,20,40`) each level schedules operations at a
+  fixed arrival rate, served by a pool of workers, and measures latency from the
+  scheduled time, so queueing shows; each level records its achieved rate and
+  whether it kept the target within the documented tolerance (10% by default). A
+  `mix` table with `--workload w5-mix` runs several workloads in seeded
+  proportions, reported per operation type. The summary's `load.saturation`
+  gives the highest level within a p95 SLO, the first that was not, and the
+  marginal gain between levels. Summary schema 1.3 (#84).
 - Benchmarks: W5 closed-loop concurrency. A scenario's `load` table (or
   `--workers 1,2,4,8,16 --duration 10`) runs any workload in levels of
   concurrent worker processes, each with its own DuckDB, on every access path.

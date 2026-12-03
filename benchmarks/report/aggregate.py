@@ -53,7 +53,7 @@ import statistics
 from benchmarks.runner import results, schema
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = "1.2"
+SUMMARY_SCHEMA_VERSION = "1.3"
 SUMMARY_SCHEMA_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schema", f"summary-{SUMMARY_SCHEMA_VERSION}.json"
 )

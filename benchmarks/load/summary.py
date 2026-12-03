@@ -1,4 +1,4 @@
-"""The ``load`` section of ``summary.json``: one entry per level and path of a W5 run (BENCH-009A).
+"""The ``load`` section of ``summary.json``: one entry per level and path of a W5 run (BENCH-009A, BENCH-009B).
 
 Each level is a measurement window, so its statistics come from that window
 alone: the latency of its operations (``ops.jsonl``), its throughput
@@ -6,9 +6,14 @@ alone: the latency of its operations (``ops.jsonl``), its throughput
 sample.  Levels are compared with the first level of the same path
 (``speedup``) and with the previous one (``marginal_ops_per_s_per_worker``,
 the operations per second gained per worker added).
+
+An open level also has its ``target_rate``, ``achieved_rate`` and whether it
+kept the rate within the tolerance (``rate_respected``).  ``saturation``
+analyses the levels of each path (``benchmarks/load/saturation.py``) against
+the scenario's ``slo_p95_ms`` (or the p95 guardrail).
 """
 
-from benchmarks.load import settings
+from benchmarks.load import saturation, settings
 
 RESOURCE_PREFIX = "resources."
 
@@ -74,6 +79,10 @@ def summarize(run, samples, ops, describe):
                 "path": path,
                 "workers": load["workers"],
                 "target_rate": load["target_rate"],
+                "achieved_rate": sample["metrics"].get("achieved_rate"),
+                "rate_respected": (
+                    None if "rate_respected" not in sample["metrics"] else bool(sample["metrics"]["rate_respected"])
+                ),
                 "ended_by": load["ended_by"],
                 "stop_reason": load["stop_reason"],
                 "ops": load["ops"],
@@ -95,6 +104,37 @@ def summarize(run, samples, ops, describe):
         "limitation": settings.LIMITATION,
         "stopped": run["load"]["stopped"],
         "levels": levels,
+        "saturation": _saturation(run["load"], levels),
+    }
+
+
+def _saturation(load, levels):
+    """The saturation analysis of each path's levels (``-`` for a run without paths)."""
+    conf = load.get("settings") or {}
+    slo = conf.get("slo_p95_ms")
+    if slo is None:
+        slo = (conf.get("guardrails") or {}).get("max_p95_ms")
+    open_loop = load["mode"] == "open"
+    by_path = {}
+    for lv in levels:
+        lat = lv["latency_ms"] or {}
+        by_path.setdefault(lv["path"] or "-", []).append(
+            {
+                "workers": lv["workers"],
+                "target_rate": lv["target_rate"],
+                "achieved_rate": lv["achieved_rate"],
+                "ops_per_s": lv["ops_per_s"],
+                "p95_ms": lat.get("p95"),
+                "error_rate": lv["error_rate"],
+            }
+        )
+    tolerance = conf.get("rate_tolerance", settings.DEFAULT_RATE_TOLERANCE)
+    max_error_rate = (conf.get("guardrails") or {}).get("max_error_rate")
+    return {
+        "by_path": {
+            path: saturation.analyze(group, slo, max_error_rate, tolerance, open_loop)
+            for path, group in by_path.items()
+        }
     }
 
 
@@ -102,8 +142,8 @@ def format_table(summary):
     """Plain-text table of the levels for the terminal, ending with the limitation text."""
     load = summary["load"]
     lines = [
-        f"{'path':<12} {'workers':>7} {'ops':>7} {'ops/s':>9} {'speedup':>7} {'p50 ms':>8} {'p95 ms':>8} "
-        f"{'p99 ms':>8} {'errors':>7}  ended by"
+        f"{'path':<12} {'workers':>7} {'target/s':>9} {'ops':>7} {'ops/s':>9} {'speedup':>7} {'p50 ms':>8} "
+        f"{'p95 ms':>8} {'p99 ms':>8} {'errors':>7}  ended by"
     ]
 
     def num(v, fmt="{:.1f}"):
@@ -112,11 +152,32 @@ def format_table(summary):
     for lv in load["levels"]:
         lat = lv["latency_ms"] or {}
         lines.append(
-            f"{lv['path'] or '-':<12} {lv['workers']:>7} {lv['ops']:>7} {num(lv['ops_per_s']):>9} "
+            f"{lv['path'] or '-':<12} {lv['workers']:>7} {num(lv['target_rate'], '{:g}'):>9} {lv['ops']:>7} "
+            f"{num(lv['achieved_rate'] if lv['target_rate'] is not None else lv['ops_per_s']):>9} "
             f"{num(lv['speedup'], '{:.2f}'):>7} {num(lat.get('p50')):>8} {num(lat.get('p95')):>8} "
             f"{num(lat.get('p99')):>8} {num(lv['error_rate'], '{:.1%}'):>7}  {lv['ended_by']}"
         )
     if load["stopped"]:
         lines.append(f"stopped: {load['stopped']}")
+    for path, a in sorted((load.get("saturation") or {}).get("by_path", {}).items()):
+        unit = "ops/s offered" if load["mode"] == "open" else "workers"
+        best = a["sustainable"]
+        sat = a["saturated_at"]
+        lines.append(
+            f"{path}: sustainable within p95 <= {a['slo_p95_ms']} ms: "
+            + (
+                "none"
+                if best is None
+                else f"{best['target_rate'] if load['mode'] == 'open' else best['workers']} "
+                f"{unit} ({num(best['ops_per_s'])} ops/s)"
+            )
+            + (
+                ""
+                if sat is None
+                else f"; saturated at {sat['target_rate'] if load['mode'] == 'open' else sat['workers']} "
+                f"{unit}: {', '.join(sat['why'])}"
+            )
+            + (f"; {len(a['not_judged'])} levels with too few operations for a p95" if a["not_judged"] else "")
+        )
     lines.append(load["limitation"])
     return "\n".join(lines)
