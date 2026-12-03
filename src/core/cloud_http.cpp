@@ -360,10 +360,20 @@ static void RecordAttempt(HttpMetrics& metrics, CURL* c, HttpEndpoint endpoint, 
     metrics.RecordAttempt(s);
 }
 
+bool CloudHttpClient::MetricsOn() {
+    if (metrics_switch_) {
+        const bool on = metrics_switch_();
+        if (on != metrics_.Enabled())
+            metrics_.SetEnabled(on);
+        return on;
+    }
+    return metrics_.Enabled();
+}
+
 // ─── Execute ──────────────────────────────────────────────────────────────────
 HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPolicy& policy) {
     // Decided once per call, so its attempts are counted with its request.
-    const bool metered = metrics_.Enabled();
+    const bool metered = MetricsOn();
     const HttpEndpoint endpoint = metered ? ClassifyEndpoint(req.url) : HttpEndpoint::kOther;
     if (metered)
         metrics_.RecordRequest(endpoint);
@@ -442,7 +452,7 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
                                    int64_t offset, int64_t length, char* out_buffer,
                                    std::string& err, const CloudRetryPolicy& policy,
                                    const std::string& ca_info) {
-    const bool metered = metrics_.Enabled();
+    const bool metered = MetricsOn();
     const HttpEndpoint endpoint = metered ? ClassifyEndpoint(url) : HttpEndpoint::kOther;
     if (metered) {
         metrics_.RecordRequest(endpoint);

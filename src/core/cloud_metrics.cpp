@@ -123,6 +123,24 @@ std::vector<std::pair<std::string, int64_t>> HttpMetricsSnapshot::Flatten() cons
     return out;
 }
 
+std::string MetricsSnapshotJson(const HttpMetricsSnapshot& s) {
+    // The keys are made of [a-z0-9_] only (see Flatten), so need no escaping.
+    std::string out =
+        std::string("{\"schema_version\":\"") + kMetricsSchemaVersion + "\",\"metrics\":{";
+    bool first = true;
+    for (auto& kv : s.Flatten()) {
+        if (!first)
+            out += ',';
+        first = false;
+        out += '"';
+        out += kv.first;
+        out += "\":";
+        out += std::to_string(kv.second);
+    }
+    out += "}}";
+    return out;
+}
+
 // ─── HttpMetrics ──────────────────────────────────────────────────────────────
 static inline void Add(std::atomic<int64_t>& c, int64_t v) {
     c.fetch_add(v, std::memory_order_relaxed);

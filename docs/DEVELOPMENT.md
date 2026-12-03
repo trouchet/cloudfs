@@ -310,8 +310,9 @@ them on a pull request:
 - run the workflow on the branch now:
   `gh workflow run "Main Extension Distribution Pipeline" --ref <branch>`.
 
-The last job, *CI result*, fails when any job that ran failed or was cancelled.
-It is the one check to require if `main` gets branch protection.
+The last job, *CI result*, passes only when every other job passed or was not
+needed; a failed, cancelled or abandoned job (a build no runner picked up) fails
+it. It is the one check to require if `main` gets branch protection.
 
 When you add a directory, add a rule for it to `ci_changes.py` and a test to
 `.github/scripts/test_ci_changes.py`

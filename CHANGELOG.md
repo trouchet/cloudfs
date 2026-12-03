@@ -12,6 +12,11 @@ All notable changes to CloudFS are recorded here. The format follows
   fails (#104). See [Timeouts](README.md#timeouts).
 - [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
   evidence level per cell.
+- Experimental HTTP metrics for the benchmarks: `SET cloudfs_metrics = true`
+  counts the requests, attempts, statuses, retries, bytes and durations of every
+  HTTP scheme; `cloudfs_metrics_snapshot()` returns them as versioned JSON
+  (`schema_version` "1.0") and `cloudfs_metrics_reset()` zeroes them. Off by
+  default; the names and output may change without notice (#68).
 
 ### Changed
 

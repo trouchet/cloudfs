@@ -263,6 +263,15 @@ static void SetSftpTimeout(ClientContext& context, SetScope scope, Value& parame
     SetDatabaseSeconds(SFTPBackend::kTimeoutSetting, context, scope, parameter);
 }
 
+// SET cloudfs_metrics.  Like cloudfs_http_timeout: the HTTP client, and so its
+// counters, are shared by every session of the database.
+static void SetMetrics(ClientContext& context, SetScope scope, Value& parameter) {
+    if (scope == SetScope::SESSION || scope == SetScope::LOCAL)
+        throw InvalidInputException("%s applies to the whole database: use SET or SET GLOBAL",
+                                    CloudFileSystem::kMetricsSetting);
+    DBConfig::GetConfig(context).SetOption(CloudFileSystem::kMetricsSetting, parameter);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // LoadInternal
 // Wires together the CloudFileSystem, its backends, the secret providers and
@@ -309,6 +318,11 @@ static void LoadInternal(ExtensionLoader& loader) {
         "each SFTP request) before the operation fails with a timeout",
         LogicalType::BIGINT, Value::BIGINT(SFTPBackend::kDefaultTimeoutS), SetSftpTimeout,
         SetScope::GLOBAL);
+    DBConfig::GetConfig(db).AddExtensionOption(
+        CloudFileSystem::kMetricsSetting,
+        "Count the HTTP requests of every scheme (experimental, for benchmarks): read them with "
+        "cloudfs_metrics_snapshot(), zero them with cloudfs_metrics_reset()",
+        LogicalType::BOOLEAN, Value::BOOLEAN(false), SetMetrics, SetScope::GLOBAL);
 
     // ── 3. Register secret types for each provider ────────────────────────────
     RegisterSecretProviders(loader, cfs->GetSecrets());
@@ -350,6 +364,26 @@ static void LoadInternal(ExtensionLoader& loader) {
         one.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
         s.AddFunction(one);
         loader.RegisterFunction(s);
+    }
+
+    // Experimental, for the benchmarks (#68); see README "Metrics".  Volatile,
+    // so that a query never reuses a value computed before its reads.  One
+    // value per chunk: a constant vector.
+    {
+        ScalarFunction snapshot(
+            "cloudfs_metrics_snapshot", {}, LogicalType::VARCHAR,
+            [cfs](DataChunk&, ExpressionState&, Vector& r) {
+                r.Reference(Value(MetricsSnapshotJson(cfs->GetHttpClient().Metrics().Snapshot())));
+            });
+        snapshot.SetVolatile();
+        loader.RegisterFunction(snapshot);
+        ScalarFunction reset("cloudfs_metrics_reset", {}, LogicalType::VARCHAR,
+                             [cfs](DataChunk&, ExpressionState&, Vector& r) {
+                                 cfs->GetHttpClient().Metrics().Reset();
+                                 r.Reference(Value("OK: metrics reset"));
+                             });
+        reset.SetVolatile();
+        loader.RegisterFunction(reset);
     }
 
     // Table functions: ls(), stat(), du()

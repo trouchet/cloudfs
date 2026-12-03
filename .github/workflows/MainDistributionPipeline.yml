@@ -229,9 +229,9 @@ jobs:
       - name: Run the tests
         run: python -m unittest discover -s benchmarks/tests -t . -v
 
-  # One check that sums up the run: it fails when a job that ran failed or was
-  # cancelled, and passes when the others passed or were not needed.  Make this
-  # the required check if main gets branch protection.
+  # One check that sums up the run: it passes only when every job passed or was
+  # not needed (see .github/scripts/ci_result.py).  Make this the required
+  # check if main gets branch protection.
   ci-result:
     name: CI result
     if: ${{ always() }}
@@ -247,14 +247,8 @@ jobs:
       - bench-unit
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - name: Check the jobs' results
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: |
-          echo "$RESULTS" | python3 -c '
-          import json, sys
-          bad = {job: n["result"] for job, n in json.load(sys.stdin).items() if n["result"] in ("failure", "cancelled")}
-          for job, result in sorted(bad.items()):
-              print(f"{job}: {result}")
-          sys.exit(1 if bad else 0)
-          '
+        run: echo "$RESULTS" | python3 .github/scripts/ci_result.py
