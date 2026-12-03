@@ -88,24 +88,25 @@ class OneDriveBackend : public ICloudBackend {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// OneDriveAuth (same Microsoft Device Code Flow as SharePoint)
-// Re-uses SharePointDeviceCodeAuth with different default scope.
+// OneDriveAuth (same Microsoft Device Code Flow as SharePoint, with a
+// different default scope).  `scope` is the OAUTH_SCOPE option, "" for
+// kDefaultScope; offline_access is always added, as for SharePoint.
 // ─────────────────────────────────────────────────────────────────────────────
 class OneDriveAuth : public OAuth2AuthBase {
   public:
-    OneDriveAuth(std::string tenant_id, std::string client_id)
+    static constexpr const char* kDefaultScope = "https://graph.microsoft.com/Files.ReadWrite";
+
+    OneDriveAuth(std::string tenant_id, std::string client_id, std::string scope)
         : OAuth2AuthBase("onedrive"), tenant_id_(std::move(tenant_id)),
-          client_id_(std::move(client_id)) {}
+          client_id_(std::move(client_id)),
+          scope_(AddScope(scope.empty() ? kDefaultScope : scope, "offline_access")) {}
 
   protected:
     bool AcquireToken(std::string& err) override;
     bool RefreshToken(std::string& err) override;
 
   private:
-    std::string tenant_id_, client_id_;
-    // Scope: Files.ReadWrite + offline_access
-    static constexpr const char* kScope =
-        "https://graph.microsoft.com/Files.ReadWrite offline_access";
+    std::string tenant_id_, client_id_, scope_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,3 +1,5 @@
+#include "core/cloud_http.hpp"
+
 #include "providers/onedrive_backend.hpp"
 
 #include <chrono>
@@ -9,7 +11,7 @@ namespace duckdb {
 bool OneDriveAuth::AcquireToken(std::string& err) {
     std::string dcode_url =
         "https://login.microsoftonline.com/" + tenant_id_ + "/oauth2/v2.0/devicecode";
-    std::string body = "client_id=" + client_id_ + "&scope=" + std::string(kScope);
+    std::string body = UrlUtil::BuildQuery({{"client_id", client_id_}, {"scope", scope_}});
     std::string resp = PostForm(dcode_url, body, err);
     if (resp.empty())
         return false;
@@ -34,8 +36,10 @@ bool OneDriveAuth::AcquireToken(std::string& err) {
         "https://login.microsoftonline.com/" + tenant_id_ + "/oauth2/v2.0/token";
     while (std::chrono::system_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::seconds(interval));
-        std::string b = "client_id=" + client_id_ + "&device_code=" + device_code +
-                        "&grant_type=urn:ietf:params:oauth:grant-type:device_code";
+        std::string b =
+            UrlUtil::BuildQuery({{"client_id", client_id_},
+                                 {"device_code", device_code},
+                                 {"grant_type", "urn:ietf:params:oauth:grant-type:device_code"}});
         std::string r = PostForm(token_url, b, err);
         if (r.empty())
             continue;
@@ -60,8 +64,10 @@ bool OneDriveAuth::AcquireToken(std::string& err) {
 
 bool OneDriveAuth::RefreshToken(std::string& err) {
     std::string url = "https://login.microsoftonline.com/" + tenant_id_ + "/oauth2/v2.0/token";
-    std::string body = "client_id=" + client_id_ + "&refresh_token=" + token_.refresh_token +
-                       "&grant_type=refresh_token&scope=" + std::string(kScope);
+    std::string body = UrlUtil::BuildQuery({{"client_id", client_id_},
+                                            {"refresh_token", token_.refresh_token},
+                                            {"grant_type", "refresh_token"},
+                                            {"scope", scope_}});
     std::string resp = PostForm(url, body, err);
     if (resp.empty() || !JsonGet(resp, "error").empty())
         return false;
@@ -72,28 +78,11 @@ bool OneDriveAuth::RefreshToken(std::string& err) {
 
 // ─── OneDriveClientCredentialsAuth ───────────────────────────────────────────────────────────
 bool OneDriveClientCredentialsAuth::AcquireToken(std::string& err) {
-    auto form_enc = [](const std::string& s) {
-        static const char hex[] = "0123456789ABCDEF";
-        std::string o;
-        o.reserve(s.size());
-        for (unsigned char c : s) {
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                c == '-' || c == '_' || c == '.' || c == '~') {
-                o += static_cast<char>(c);
-            } else if (c == ' ') {
-                o += '+';
-            } else {
-                o += '%';
-                o += hex[c >> 4];
-                o += hex[c & 15];
-            }
-        }
-        return o;
-    };
     std::string url = "https://login.microsoftonline.com/" + tenant_id_ + "/oauth2/v2.0/token";
-    std::string body = "client_id=" + form_enc(client_id_) +
-                       "&client_secret=" + form_enc(client_secret_) + "&scope=" + form_enc(scope_) +
-                       "&grant_type=client_credentials";
+    std::string body = UrlUtil::BuildQuery({{"client_id", client_id_},
+                                            {"client_secret", client_secret_},
+                                            {"scope", scope_},
+                                            {"grant_type", "client_credentials"}});
     std::string resp = PostForm(url, body, err);
     if (resp.empty())
         return false;

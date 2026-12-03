@@ -190,13 +190,13 @@ The first path segment is not a folder for every scheme:
 
 | `TYPE`       | `PROVIDER`           | Parameters                                                             |
 | ------------ | -------------------- | ---------------------------------------------------------------------- |
-| `sharepoint` | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `SCOPE` (all optional)                       |
-| `sharepoint` | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`                     |
+| `sharepoint` | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `OAUTH_SCOPE` (all optional)                 |
+| `sharepoint` | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH_SCOPE` (optional)    |
 | `sharepoint` | `token`              | `TOKEN`                                                                |
-| `onedrive`   | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID` (both optional)                               |
-| `onedrive`   | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE`                     |
+| `onedrive`   | `oauth` (default)    | `TENANT_ID`, `CLIENT_ID`, `OAUTH_SCOPE` (all optional)                 |
+| `onedrive`   | `client_credentials` | `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH_SCOPE` (optional)    |
 | `onedrive`   | `token`              | `TOKEN`                                                                |
-| `gdrive`     | `oauth` (default)    | `CLIENT_ID`, `CLIENT_SECRET`, `REDIRECT_PORT`                          |
+| `gdrive`     | `oauth` (default)    | `CLIENT_ID`, `CLIENT_SECRET` (optional), `REDIRECT_PORT` (optional)    |
 | `gdrive`     | `service_account`    | `KEY_JSON` (contents of the service account key)                       |
 | `gdrive`     | `token`              | `TOKEN`                                                                |
 | `dropbox`    | `oauth` (default)    | `APP_KEY`, `APP_SECRET`                                                |

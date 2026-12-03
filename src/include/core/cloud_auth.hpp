@@ -149,8 +149,13 @@ class OAuth2AuthBase : public ICloudAuthProvider {
     mutable std::mutex mu_;
     std::string provider_;
 
-    // Helper: POST application/x-www-form-urlencoded and return body
-    static std::string PostForm(const std::string& url, const std::string& body, std::string& err);
+    // POSTs `body`, which must already be application/x-www-form-urlencoded
+    // (UrlUtil::BuildQuery), and returns the response body; "" with `err` set
+    // on a transport failure.  Virtual so that tests can stand in for the
+    // token endpoint.
+    virtual std::string PostForm(const std::string& url, const std::string& body, std::string& err);
+    // `scope` (space-separated) with `word` appended unless already present.
+    static std::string AddScope(const std::string& scope, const std::string& word);
     static std::string JsonGet(const std::string& json, const std::string& key);
     static int JsonGetInt(const std::string& json, const std::string& key);
 };

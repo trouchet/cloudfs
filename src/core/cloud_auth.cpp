@@ -3,6 +3,7 @@
 #include "core/cloud_http.hpp"
 
 #include <cstring>
+#include <sstream>
 
 #include <curl/curl.h>
 
@@ -38,6 +39,15 @@ std::string OAuth2AuthBase::PostForm(const std::string& url, const std::string& 
         return "";
     }
     return resp;
+}
+
+std::string OAuth2AuthBase::AddScope(const std::string& scope, const std::string& word) {
+    std::istringstream words(scope);
+    std::string w;
+    while (words >> w)
+        if (w == word)
+            return scope;
+    return scope.empty() ? word : scope + " " + word;
 }
 
 // Token endpoints answer with a flat JSON object; these are thin wrappers kept

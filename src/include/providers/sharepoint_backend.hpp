@@ -89,12 +89,18 @@ class SharePointBackend : public ICloudBackend {
 // ─────────────────────────────────────────────────────────────────────────────
 // SharePointDeviceCodeAuth
 // Microsoft Device Code Flow for interactive login.
+// `scope` is the OAUTH_SCOPE option, "" for kDefaultScope.  offline_access is
+// always added: without it Microsoft issues no refresh token, and the user
+// would have to sign in again every hour.
 // ─────────────────────────────────────────────────────────────────────────────
 class SharePointDeviceCodeAuth : public OAuth2AuthBase {
   public:
+    static constexpr const char* kDefaultScope = "https://graph.microsoft.com/.default";
+
     SharePointDeviceCodeAuth(std::string tenant_id, std::string client_id, std::string scope)
         : OAuth2AuthBase("sharepoint"), tenant_id_(std::move(tenant_id)),
-          client_id_(std::move(client_id)), scope_(std::move(scope)) {}
+          client_id_(std::move(client_id)),
+          scope_(AddScope(scope.empty() ? kDefaultScope : scope, "offline_access")) {}
 
   protected:
     bool AcquireToken(std::string& err) override;
