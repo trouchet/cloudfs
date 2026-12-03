@@ -186,6 +186,14 @@ python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
     --workload parquet-full-scan --path local,cloudfs-vfs
 ```
 
+`--dataset <dir>` replaces the scenario's `dataset`, so the bundled scenarios
+work without a configuration file of your own:
+
+```bash
+python -m benchmarks run --scenario vfs-local --profile smoke --dataset /tmp/smoke \
+    --workload parquet-full-scan --path local,cloudfs-vfs
+```
+
 `--path` (or a scenario's `paths = ["local", "cloudfs-vfs"]`) runs each
 iteration once per path, the paths alternating, so `samples_planned` is the
 profile's `samples` times the number of paths. Each path has its own DuckDB
@@ -390,6 +398,12 @@ python -m unittest discover -s benchmarks/tests -t .
 
 The tests that start a real agent need `$CLOUDFS_AGENT` or Go on the `PATH` and
 are skipped otherwise.
+
+In CI, *Benchmark smoke (VFS)* runs the command above on every pull request that
+changes `src/`, `agent/` or `benchmarks/` (and on every push to `main`), with
+the extension built for linux_amd64, then `summarize`, and uploads `results/` as
+the `bench-smoke-results` artifact. It fails only on an invalid or failed run,
+never on a performance number.
 
 They need only the Python standard library, except the Parquet and Smoke profile
 tests, which need the `duckdb` package and are skipped without it. CI

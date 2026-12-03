@@ -591,6 +591,26 @@ class CliTest(TempDirTest):
         run, _ = results.load_run(self.only_run_dir(self.tmp))
         self.assertEqual(run["status"], "invalid")
 
+    def test_dataset_option_replaces_the_scenario_dataset(self):
+        # A directory without a manifest fails its integrity check: the run is invalid and names it.
+        data = os.path.join(self.tmp, "not-a-dataset")
+        os.mkdir(data)
+        out_dir = os.path.join(self.tmp, "results")
+        code, _, err = self.main("run", "--workload", "noop", "--dataset", data, "--results-dir", out_dir)
+        self.assertEqual(code, 1)
+        self.assertIn(data, err)
+        run, _ = results.load_run(self.only_run_dir(out_dir))
+        self.assertEqual(run["status"], "invalid")
+        self.assertTrue(any("failed its integrity check" in r for r in run["invalid_reasons"]), run)
+
+    def test_dataset_option_must_be_a_directory(self):
+        code, _, err = self.main(
+            "run", "--workload", "noop", "--dataset", os.path.join(self.tmp, "missing"), "--results-dir", self.tmp
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--dataset", err)
+        self.assertEqual(os.listdir(self.tmp), [])
+
     def test_python_dash_m_benchmarks(self):
         proc = subprocess.run(
             [sys.executable, "-m", "benchmarks", "run", "--workload", "noop", "--results-dir", self.tmp],
