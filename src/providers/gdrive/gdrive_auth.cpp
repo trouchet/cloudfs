@@ -148,11 +148,7 @@ bool GDriveOAuthProvider::RefreshToken(std::string& err) {
     if (!client_secret_.empty())
         form.emplace_back("client_secret", client_secret_);
     std::string resp = PostForm(kTokenUrl, UrlUtil::BuildQuery(form), err);
-    if (resp.empty() || !JsonGet(resp, "error").empty())
-        return false;
-    token_.SetFromResponse(JsonGet(resp, "access_token"), token_.refresh_token,
-                           std::max(JsonGetInt(resp, "expires_in"), 60));
-    return !token_.access_token.empty();
+    return TakeRefreshResponse(resp, 60, err);
 }
 
 // ─── GDriveServiceAccountAuth ─────────────────────────────────────────────────

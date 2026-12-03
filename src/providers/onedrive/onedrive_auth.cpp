@@ -69,11 +69,7 @@ bool OneDriveAuth::RefreshToken(std::string& err) {
                                             {"grant_type", "refresh_token"},
                                             {"scope", scope_}});
     std::string resp = PostForm(url, body, err);
-    if (resp.empty() || !JsonGet(resp, "error").empty())
-        return false;
-    token_.SetFromResponse(JsonGet(resp, "access_token"), JsonGet(resp, "refresh_token"),
-                           std::max(JsonGetInt(resp, "expires_in"), 3600));
-    return !token_.access_token.empty();
+    return TakeRefreshResponse(resp, 3600, err);
 }
 
 // ─── OneDriveClientCredentialsAuth ───────────────────────────────────────────────────────────

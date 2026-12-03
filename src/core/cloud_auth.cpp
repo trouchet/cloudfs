@@ -2,12 +2,70 @@
 
 #include "core/cloud_http.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <iostream>
 #include <sstream>
 
 #include <curl/curl.h>
 
 namespace duckdb {
+
+// ─── Token lifecycle ──────────────────────────────────────────────────────────
+bool OAuth2AuthBase::GetAccessToken(std::string& out, std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (token_.IsValid() && !token_.IsExpiringSoon()) {
+        out = token_.access_token;
+        return true;
+    }
+    // Expired or expiring within 5 minutes: refresh, which never prompts.
+    std::string refresh_err;
+    if (!token_.refresh_token.empty()) {
+        if (RefreshToken(refresh_err)) {
+            out = token_.access_token;
+            return true;
+        }
+        // Still valid for a few minutes: use it, and try again next time.
+        if (token_.IsValid()) {
+            out = token_.access_token;
+            return true;
+        }
+        std::cerr << "\n[cloudfs " << provider_
+                  << "] The access token expired and could not be refreshed: " << refresh_err
+                  << "\nYou need to sign in again.\n";
+    }
+    if (!AcquireToken(err)) {
+        if (!refresh_err.empty())
+            err += " (after the refresh failed: " + refresh_err + ")";
+        return false;
+    }
+    out = token_.access_token;
+    return true;
+}
+
+bool OAuth2AuthBase::TakeRefreshResponse(const std::string& resp, int min_expires_in,
+                                         std::string& err) {
+    const std::string what = provider_ + " refresh: ";
+    if (resp.empty()) {
+        err = what + "token request failed: " + err;
+        return false;
+    }
+    std::string ec = JsonGet(resp, "error");
+    if (!ec.empty()) {
+        std::string description = JsonGet(resp, "error_description");
+        err = what + ec + (description.empty() ? "" : " — " + description);
+        return false;
+    }
+    std::string at = JsonGet(resp, "access_token");
+    if (at.empty()) {
+        err = what + "no access_token in the response";
+        return false;
+    }
+    std::string rt = JsonGet(resp, "refresh_token");
+    token_.SetFromResponse(at, rt.empty() ? token_.refresh_token : rt,
+                           std::max(JsonGetInt(resp, "expires_in"), min_expires_in));
+    return true;
+}
 
 // ─── Shared HTTP POST helper ──────────────────────────────────────────────────
 static size_t WriteCb(char* p, size_t s, size_t n, void* ud) {

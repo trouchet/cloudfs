@@ -108,6 +108,15 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- An `oauth` access token in its last 5 minutes started a new interactive
+  sign-in (a device code, a browser redirect or a pasted code) instead of using
+  the refresh token, so a long session stalled every hour waiting for the user.
+  The refresh token is now used as soon as the access token is within 5 minutes
+  of expiry. When the refresh fails, the reason (`invalid_grant`, ...) is
+  printed before the new sign-in and is part of the error if that sign-in fails;
+  before, it was lost. See
+  [Token expiry and refresh](docs/CREDENTIALS.md#token-expiry-and-refresh)
+  (#44).
 - The interactive `sharepoint` login asked for
   `https://graph.microsoft.com/.default` alone, so Microsoft issued no refresh
   token: the user had to sign in again every hour and `PERSIST_TOKEN` had

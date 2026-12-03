@@ -52,11 +52,7 @@ bool DropboxOAuthProvider::RefreshToken(std::string& err) {
                                             {"client_id", app_key_},
                                             {"client_secret", app_secret_}});
     std::string resp = PostForm(kTokenUrl, body, err);
-    if (resp.empty() || !JsonGet(resp, "error").empty())
-        return false;
-    token_.SetFromResponse(JsonGet(resp, "access_token"), token_.refresh_token,
-                           std::max(JsonGetInt(resp, "expires_in"), 14400));
-    return !token_.access_token.empty();
+    return TakeRefreshResponse(resp, 14400, err);
 }
 
 } // namespace duckdb
