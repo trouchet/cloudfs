@@ -1,10 +1,10 @@
 #pragma once
 #include "../core/cloud_backend.hpp"
 #include "../core/cloud_http.hpp"
+#include "sftp_pool.hpp"
 
 #include <functional>
-#include <mutex>
-#include <unordered_map>
+#include <memory>
 
 #include <libssh2.h>
 #include <libssh2_sftp.h>
@@ -33,8 +33,10 @@ namespace duckdb {
 // Uploads: SFTP write is already streaming — no upload session needed.
 //   We open a remote file handle, write chunks, close.  chunk_alignment=1.
 //
-// Concurrency: each CloudFileHandle gets its own SFTP channel on the
-//   shared SSH session.  The session itself is protected by a mutex.
+// Concurrency: a libssh2 session must not be used by two threads at once,
+//   and DuckDB reads from many threads (#94).  Each server has a pool of up to
+//   kMaxConnectionsPerServer sessions (see providers/sftp_pool.hpp); every
+//   operation borrows one for its whole duration.
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct SSHConnection {
@@ -42,7 +44,14 @@ struct SSHConnection {
     LIBSSH2_SESSION* session = nullptr;
     LIBSSH2_SFTP* sftp = nullptr;
     int64_t timeout_s = 30; // cloudfs_sftp_timeout when last used
-    bool broken = false;    // abandoned after a timeout; reconnect on next use
+    // The server stopped answering: the session is closed instead of going
+    // back to the pool.
+    bool broken = false;
+
+    SSHConnection() = default;
+    SSHConnection(const SSHConnection&) = delete;
+    SSHConnection& operator=(const SSHConnection&) = delete;
+    ~SSHConnection() { Close(); }
 
     bool IsValid() const { return session && sftp && !broken; }
     void Close();
@@ -55,12 +64,14 @@ class SFTPBackend : public ICloudBackend {
     // connecting included, before the operation fails (#104).
     static constexpr const char* kTimeoutSetting = "cloudfs_sftp_timeout";
     static constexpr int64_t kDefaultTimeoutS = 30;
+    // Sessions open at once per server, user and port.
+    static constexpr size_t kMaxConnectionsPerServer = 4;
 
     // timeout_s returns the current cloudfs_sftp_timeout; it is read every
     // time a connection is used.
     explicit SFTPBackend(std::function<int64_t()> timeout_s = nullptr)
-        : timeout_s_(std::move(timeout_s)) {}
-    ~SFTPBackend() override;
+        : timeout_s_(std::move(timeout_s)), pool_(kMaxConnectionsPerServer) {}
+    ~SFTPBackend() override = default;
 
     std::string Scheme() const override { return "sftp"; }
     std::string SecretType() const override { return "sftp"; }
@@ -80,7 +91,7 @@ class SFTPBackend : public ICloudBackend {
     bool ParseUrl(const std::string& url, std::string& out_root, std::string& out_path,
                   std::string& err) const override;
 
-    // The root stays as written; GetConnection() completes it with the secret.
+    // The root stays as written; WithConnection() completes it with the secret.
     bool ResolveRoot(const std::string& root, const std::string&, std::string& out_id,
                      std::string& err) override {
         out_id = root;
@@ -118,14 +129,15 @@ class SFTPBackend : public ICloudBackend {
                      std::string& err) override;
 
   private:
-    // Get or create an SSH+SFTP connection for a root ("[user@]host[:port]")
-    // and a credential (an SFTPCredential joined into a string).
-    SSHConnection& GetConnection(const std::string& root, const std::string& token,
-                                 std::string& err);
+    // Runs `op` on a session for a root ("[user@]host[:port]") and a
+    // credential (an SFTPCredential joined into a string), borrowed from the
+    // pool or opened for it.
+    bool WithConnection(const std::string& root, const std::string& token, std::string& err,
+                        const std::function<bool(SSHConnection&, std::string&)>& op);
 
     std::function<int64_t()> timeout_s_;
-    std::unordered_map<std::string, SSHConnection> connections_;
-    std::mutex conn_mutex_;
+    // Keyed by user@host:port; the credential selects the generation.
+    SFTPSessionPool<SSHConnection> pool_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

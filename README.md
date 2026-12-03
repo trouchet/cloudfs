@@ -270,6 +270,16 @@ SET cloudfs_sftp_timeout = 10;  -- seconds; default 30, for the whole database
 RESET cloudfs_sftp_timeout;
 ```
 
+### SFTP connections
+
+`sftp://` opens up to 4 SSH sessions per server, user and port, and keeps them
+open for later queries. Each SFTP operation (a stat, a listing, a range read, an
+upload chunk) borrows one session for its duration, so DuckDB's threads read the
+row groups of a Parquet file, or the files of a list, in parallel; with more
+threads than sessions, the others wait for a free one. Sessions belong to the
+secret that opened them: a replaced or different secret for the same server gets
+new ones.
+
 ### Metrics (experimental)
 
 > **Experimental.** `cloudfs_metrics`, `cloudfs_metrics_reset()` and

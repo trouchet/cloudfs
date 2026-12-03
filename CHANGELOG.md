@@ -72,6 +72,14 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- `sftp://` failed, or crashed the process, as soon as DuckDB read from more
+  than one thread: every thread used the one libssh2 session of the server at
+  the same time, which libssh2 does not allow. `read_parquet` failed with
+  `sftp open failed` from `SET threads = 2` on, and with the default thread
+  count; lists of files failed too. Each server now has a pool of up to 4
+  sessions and every operation borrows one for its duration; sessions opened
+  with one secret never serve another (#94). See
+  [SFTP connections](README.md#sftp-connections).
 - `sftp://` had no timeout: a server that accepted the TCP connection and never
   spoke SSH, a host that dropped packets, or a server that stopped answering
   mid-session froze the query indefinitely. Connecting, the SSH handshake and
