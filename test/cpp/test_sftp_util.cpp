@@ -1,5 +1,6 @@
 // Unit tests for providers/sftp_util.hpp: how an sftp secret's options
-// travel to the backend, and how the URL's authority is read (#103).
+// travel to the backend, how the URL's authority is read (#103), and how a
+// file is renamed over an existing one (#100).
 //
 // Standalone on purpose (no DuckDB, no libssh2, no test framework).
 //
@@ -8,12 +9,15 @@
 #include "providers/sftp_util.hpp"
 
 #include <cstdio>
+#include <map>
 #include <string>
 
 using duckdb::ParseSFTPAuthority;
+using duckdb::ReplaceSFTPFile;
 using duckdb::ResolveSFTPAddress;
 using duckdb::SFTPAddress;
 using duckdb::SFTPCredential;
+using duckdb::SFTPRenameOps;
 
 static int g_failures = 0;
 
@@ -143,10 +147,100 @@ static void TestResolve() {
     Check("bracketed HOST matches", ResolveSFTPAddress("u@[::1]:22", cred, a, err), true);
 }
 
+// An in-memory folder whose rename fails like OpenSSH's (the destination
+// exists) and whose operations can be made to fail one by one.
+struct FakeFolder {
+    std::map<std::string, std::string> files;
+    int calls = 0;
+    int fail_call = -1; // the n-th rename/remove call (from 0) fails
+
+    bool Fail() { return calls++ == fail_call; }
+
+    SFTPRenameOps Ops() {
+        SFTPRenameOps ops;
+        ops.rename = [this](const std::string& from, const std::string& to, std::string& err) {
+            if (Fail() || !files.count(from) || files.count(to)) {
+                err = "the server rejected the operation";
+                return false;
+            }
+            files[to] = files[from];
+            files.erase(from);
+            return true;
+        };
+        ops.remove = [this](const std::string& path, std::string& err) {
+            if (Fail() || !files.erase(path)) {
+                err = "no such file";
+                return false;
+            }
+            return true;
+        };
+        ops.exists = [this](const std::string& path) { return files.count(path) > 0; };
+        ops.backup_name = [](const std::string& dst) { return dst + ".old"; };
+        return ops;
+    }
+};
+
+static void TestReplace() {
+    std::string err;
+    { // no destination: a plain rename
+        FakeFolder f;
+        f.files = {{"tmp_a", "new"}};
+        Check("rename to a new name", ReplaceSFTPFile(f.Ops(), "tmp_a", "a", err), true);
+        Check("new name holds the data", f.files["a"], "new");
+        Check("only the new name is left", std::to_string(f.files.size()), "1");
+    }
+    { // destination exists: replaced, nothing left over
+        FakeFolder f;
+        f.files = {{"tmp_a", "new"}, {"a", "old"}};
+        Check("replace", ReplaceSFTPFile(f.Ops(), "tmp_a", "a", err), true);
+        Check("replaced content", f.files["a"], "new");
+        Check("no tmp or backup left", std::to_string(f.files.size()), "1");
+    }
+    { // missing source, no destination: the rename's error is reported
+        FakeFolder f;
+        Check("missing source fails", ReplaceSFTPFile(f.Ops(), "tmp_a", "a", err), false);
+        Contains("error names both paths", err, "tmp_a -> a");
+    }
+    // A failure at any step leaves the original or the new file, never neither.
+    for (int fail = 0; fail < 5; fail++) {
+        FakeFolder f;
+        f.files = {{"tmp_a", "new"}, {"a", "old"}};
+        f.fail_call = fail;
+        const bool ok = ReplaceSFTPFile(f.Ops(), "tmp_a", "a", err);
+        const std::string step = "failure at call " + std::to_string(fail);
+        const bool has_new = f.files["a"] == "new" || f.files["tmp_a"] == "new";
+        const bool has_old = f.files["a"] == "old" || f.files["a.old"] == "old";
+        Check(step + ": the original or the new file survives", has_new || has_old, true);
+        if (ok)
+            Check(step + ": success means the new content", f.files["a"], "new");
+        else
+            // Only one call fails, so moving the original back succeeds.
+            Check(step + ": failure keeps the original in place", f.files["a"], "old");
+    }
+    { // step 2 fails and so does moving back: the error says where the original is
+        FakeFolder f;
+        f.files = {{"tmp_a", "new"}, {"a", "old"}};
+        auto ops = f.Ops();
+        int renames = 0;
+        auto base = ops.rename;
+        ops.rename = [&](const std::string& from, const std::string& to, std::string& e) {
+            if (renames++ >= 2) {
+                e = "the server rejected the operation";
+                return false;
+            }
+            return base(from, to, e);
+        };
+        Check("double failure fails", ReplaceSFTPFile(ops, "tmp_a", "a", err), false);
+        Contains("error says where the original is", err, "a.old");
+        Check("original kept under the backup name", f.files["a.old"], "old");
+    }
+}
+
 int main() {
     TestCredential();
     TestAuthority();
     TestResolve();
+    TestReplace();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

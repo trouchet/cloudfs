@@ -25,6 +25,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- `sftp://`: `COPY ... TO` over an existing file failed with
+  `sftp rename failed` against OpenSSH, whose SFTP rename refuses an existing
+  destination. The rename now uses `posix-rename@openssh.com` when libssh2 and
+  the server offer it, and otherwise moves the old file aside, renames the new
+  one into place and removes the old one, moving it back if the second step
+  fails. In that fallback the file is briefly absent between the two renames;
+  see [Capabilities](docs/CAPABILITIES.md) (#100).
 - `sftp://`: a `COPY ... TO` that failed with `USE_TMP_FILE false` left a file
   of the full size, its first ~100 MB all NUL bytes, in place of the target.
   DuckDB removes the target of a failed `COPY` and only then closes the file,

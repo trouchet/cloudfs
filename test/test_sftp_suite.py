@@ -511,11 +511,14 @@ class WriteTest(SFTPTest):
         self.q(f"COPY (SELECT 2 AS x) TO '{self.url('w/ow1.csv')}' (USE_TMP_FILE false)")
         self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow1.csv')}')"), [(2,)])
 
-    @unittest.expectedFailure  # trouchet/cloudfs#100: OpenSSH refuses rename onto an existing file
     def test_overwrite_existing_file(self):
-        self.q(f"COPY (SELECT 1 AS x) TO '{self.url('w/ow2.csv')}'")
-        self.q(f"COPY (SELECT 2 AS x) TO '{self.url('w/ow2.csv')}'")
-        self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow2.csv')}')"), [(2,)])
+        # DuckDB writes tmp_ow2.csv and renames it over ow2.csv, which OpenSSH's
+        # plain SFTP rename refuses (#100).
+        os.makedirs(os.path.join(self.root, "w/ow"))
+        for x in (1, 2, 3):
+            self.q(f"COPY (SELECT {x} AS x) TO '{self.url('w/ow/ow2.csv')}'")
+            self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow/ow2.csv')}')"), [(x,)])
+        self.assertEqual(os.listdir(os.path.join(self.root, "w/ow")), ["ow2.csv"], "no tmp_ or backup file is left")
 
     FAILING_QUERY = (
         "SELECT CASE WHEN i < 2000000 THEN repeat('z', 50) ELSE error('deliberate failure') END AS c "
