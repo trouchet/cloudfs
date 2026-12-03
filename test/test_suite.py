@@ -720,6 +720,58 @@ class FsMetricsTest(MetricsBase):
                 self.assertNotIn(fragment, key)
 
 
+class CacheMetricsTest(MetricsBase):
+    """The CloudCache in the metrics snapshot: the cache_ keys, cold and warm runs (#70)."""
+
+    def cache(self):
+        return {k: v for k, v in self.snapshot().items() if k.startswith("cache_")}
+
+    def cold(self):
+        self.q("SELECT cloudfs_clear_cache()")
+        self.q("SELECT cloudfs_metrics_reset()")
+
+    def test_cold_then_warm(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.cold()
+        self.assertTrue(all(v == 0 for v in self.cache().values()))
+        self.read()
+        cold = self.cache()
+        self.assertGreater(cold["cache_metadata_misses_total"], 0)
+        self.assertGreater(cold["cache_root_misses_total"], 0)
+        self.assertEqual(cold["cache_metadata_hits_total"], 0)
+        self.q("SELECT cloudfs_metrics_reset()")
+        self.read()
+        warm = self.cache()
+        self.assertGreater(warm["cache_metadata_hits_total"], 0)
+        self.assertGreater(warm["cache_root_hits_total"], 0)
+        self.assertEqual(warm["cache_metadata_misses_total"], 0)
+        self.assertEqual(warm["cache_root_misses_total"], 0)
+
+    def test_cold_runs_count_the_same(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        runs = []
+        for _ in range(2):
+            self.cold()
+            self.read()
+            runs.append(self.cache())
+        self.assertEqual(len(runs[0]), 16, runs[0])
+        self.assertGreater(runs[0]["cache_metadata_misses_total"], 0)
+        self.assertEqual(runs[0], runs[1])
+
+    def test_clear_cache_counts_as_an_invalidation(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.q("SELECT cloudfs_clear_cache('vfs')")
+        m = self.cache()
+        self.assertEqual(m["cache_clear_all_total"], 1)
+        self.assertEqual(m["cache_clear_scheme_total"], 1)
+
+    def test_a_write_invalidates_its_path(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q(f"COPY (SELECT 1 AS n) TO '{self.base}/written.csv'")
+        self.assertGreater(self.cache()["cache_invalidate_item_total"], 0)
+
+
 class MockAgent:
     """A stand-in for cloudfs-agent that misbehaves on /v1/read in a scripted way.
 

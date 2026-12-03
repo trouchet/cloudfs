@@ -1,6 +1,7 @@
 #pragma once
 // HTTP metrics for CloudHttpClient (BENCH-001A, #67), and the operations of
-// CloudFileSystem that DuckDB asked for (BENCH-001C, #69).
+// CloudFileSystem that DuckDB asked for (BENCH-001C, #69), and the lookups of
+// its metadata cache, CloudCache (BENCH-002, #70).
 //
 // Counts every logical request, every attempt and every response that goes
 // through CloudHttpClient::Execute() and ReadRange(), plus the retry waits
@@ -90,6 +91,25 @@ constexpr size_t kFsOpCount = static_cast<size_t>(FsOp::kUploadAbort) + 1;
 // The name used in metric keys: "open", "file_exists", "upload_finish", ...
 const char* FsOpName(FsOp op);
 
+// The caches of CloudCache (#70); none of them holds file contents.
+enum class CacheKind : uint8_t {
+    kMetadata,    // path -> CloudItem
+    kDownloadUrl, // item -> pre-authenticated download URL
+    kRoot,        // root -> internal root ID
+};
+constexpr size_t kCacheKindCount = static_cast<size_t>(CacheKind::kRoot) + 1;
+
+// What happened to a cache lookup or entry.  An expired entry found by a
+// lookup is both a kExpiration and a kMiss.  An entry dropped to make room is a
+// kEviction; one dropped then because it had expired, a kExpiration.
+enum class CacheEvent : uint8_t { kHit, kMiss, kExpiration, kEviction };
+constexpr size_t kCacheEventCount = static_cast<size_t>(CacheEvent::kEviction) + 1;
+
+// Entries dropped on request: CloudCache::InvalidateItem, InvalidatePrefix,
+// ClearScheme, ClearAll.
+enum class CacheInvalidation : uint8_t { kItem, kPrefix, kScheme, kAll };
+constexpr size_t kCacheInvalidationCount = static_cast<size_t>(CacheInvalidation::kAll) + 1;
+
 // Why RetryClock stopped retrying before running out of attempts.
 enum class HttpRetryStop : uint8_t { kWaitTooLong, kElapsed };
 
@@ -149,9 +169,12 @@ struct HttpMetricsSnapshot {
     std::array<FsOpCounts, kFsOpCount> fs_ops{};
     int64_t fs_read_bytes = 0;    // bytes handed to DuckDB by Read()
     int64_t fs_upload_chunks = 0; // upload chunks the backend accepted
+    // [kind][event] and [invalidation]
+    std::array<std::array<int64_t, kCacheEventCount>, kCacheKindCount> cache{};
+    std::array<int64_t, kCacheInvalidationCount> cache_invalidations{};
 
     // Every counter as (key, value), keys defined here only.  The aggregate
-    // and fs_ keys are always present; the per-status, per-CURLcode and per-endpoint
+    // fs_ and cache_ keys are always present; the per-status, per-CURLcode and per-endpoint
     // keys only when non-zero, so the list stays short.
     std::vector<std::pair<std::string, int64_t>> Flatten() const;
 };
@@ -200,6 +223,10 @@ class HttpMetrics {
     // The backend accepted one upload chunk.
     void RecordFsUploadChunk();
 
+    // `n` cache events of one kind.
+    void RecordCache(CacheKind kind, CacheEvent event, int64_t n = 1);
+    void RecordCacheInvalidation(CacheInvalidation what);
+
   private:
     using Counter = std::atomic<int64_t>;
     struct EndpointCounters {
@@ -245,6 +272,8 @@ class HttpMetrics {
     std::array<FsOpCounters, kFsOpCount> fs_ops_;
     Counter fs_read_bytes_{0};
     Counter fs_upload_chunks_{0};
+    std::array<std::array<Counter, kCacheEventCount>, kCacheKindCount> cache_{};
+    std::array<Counter, kCacheInvalidationCount> cache_invalidations_{};
 };
 
 } // namespace duckdb

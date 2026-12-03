@@ -47,3 +47,12 @@ WHERE k IN ('fs_open_total', 'fs_read_total', 'fs_write_total', 'fs_file_exists_
             'fs_read_bytes', 'fs_upload_chunks_total', 'fs_open_duration_us_total');
 ----
 16
+
+# The CloudCache (#70): hits, misses, expirations and evictions of each cache,
+# and the invalidations, always present.
+query II
+SELECT count(*), bool_and(json_type(cloudfs_metrics_snapshot(), '$.metrics.' || k) = 'UBIGINT')
+FROM (SELECT unnest(json_keys(cloudfs_metrics_snapshot(), '$.metrics')) AS k)
+WHERE k LIKE 'cache\_%' ESCAPE '\';
+----
+16	true

@@ -71,6 +71,13 @@ const char* FsOpName(FsOp op) {
     return i < kFsOpCount ? kFsOpNames[i] : "other";
 }
 
+// ─── Cache ────────────────────────────────────────────────────────────────────
+static const char* const kCacheKindNames[kCacheKindCount] = {"metadata", "download_url", "root"};
+static const char* const kCacheEventNames[kCacheEventCount] = {"hits", "misses", "expirations",
+                                                               "evictions"};
+static const char* const kCacheInvalidationNames[kCacheInvalidationCount] = {
+    "invalidate_item", "invalidate_prefix", "clear_scheme", "clear_all"};
+
 // ─── Duration buckets ─────────────────────────────────────────────────────────
 int64_t DurationBucketUpperUs(size_t b) {
     if (b + 1 >= kDurationBuckets)
@@ -123,6 +130,12 @@ std::vector<std::pair<std::string, int64_t>> HttpMetricsSnapshot::Flatten() cons
     }
     add("fs_read_bytes", fs_read_bytes);
     add("fs_upload_chunks_total", fs_upload_chunks);
+    for (size_t k = 0; k < kCacheKindCount; ++k)
+        for (size_t e = 0; e < kCacheEventCount; ++e)
+            add(std::string("cache_") + kCacheKindNames[k] + "_" + kCacheEventNames[e] + "_total",
+                cache[k][e]);
+    for (size_t i = 0; i < kCacheInvalidationCount; ++i)
+        add(std::string("cache_") + kCacheInvalidationNames[i] + "_total", cache_invalidations[i]);
 
     // Only when non-zero.
     for (size_t code = 0; code < kHttpStatusSlots; ++code)
@@ -229,6 +242,11 @@ void HttpMetrics::Reset() {
         Zero(op.calls);
         Zero(op.duration_us);
     }
+    for (auto& kind : cache_)
+        for (auto& c : kind)
+            Zero(c);
+    for (auto& c : cache_invalidations_)
+        Zero(c);
 }
 
 HttpMetricsSnapshot HttpMetrics::Snapshot() const {
@@ -277,6 +295,11 @@ HttpMetricsSnapshot HttpMetrics::Snapshot() const {
     }
     s.fs_read_bytes = Load(fs_read_bytes_);
     s.fs_upload_chunks = Load(fs_upload_chunks_);
+    for (size_t k = 0; k < kCacheKindCount; ++k)
+        for (size_t e = 0; e < kCacheEventCount; ++e)
+            s.cache[k][e] = Load(cache_[k][e]);
+    for (size_t i = 0; i < kCacheInvalidationCount; ++i)
+        s.cache_invalidations[i] = Load(cache_invalidations_[i]);
     return s;
 }
 
@@ -379,6 +402,18 @@ void HttpMetrics::RecordFsUploadChunk() {
     if (!Enabled())
         return;
     Add(fs_upload_chunks_, 1);
+}
+
+void HttpMetrics::RecordCache(CacheKind kind, CacheEvent event, int64_t n) {
+    if (!Enabled() || n <= 0)
+        return;
+    Add(cache_[static_cast<size_t>(kind)][static_cast<size_t>(event)], n);
+}
+
+void HttpMetrics::RecordCacheInvalidation(CacheInvalidation what) {
+    if (!Enabled())
+        return;
+    Add(cache_invalidations_[static_cast<size_t>(what)], 1);
 }
 
 } // namespace duckdb
