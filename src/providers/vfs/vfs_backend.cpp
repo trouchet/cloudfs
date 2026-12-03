@@ -32,11 +32,35 @@ HttpResponse VFSBackend::Send(HttpRequest req, const std::string& credential) {
     return resp;
 }
 
+// Every agent request declares whether it may be replayed (#88).  A request
+// that is not idempotent is retried only when the agent cannot have acted on
+// it (no connection, or a 429/503 answer); see HttpIdempotency.
+//
+//   endpoint                 method  replay-safe  why
+//   /v1/ping, /v1/stat       GET     yes          read-only
+//   /v1/list                 GET     yes          read-only; the cursor is an offset
+//   /v1/read (ReadRange)     GET     yes          read-only; always retried
+//   /v1/mkdir                POST    yes          os.MkdirAll: an existing folder is success
+//   /v1/delete               DELETE  yes          os.RemoveAll: a missing path is success
+//   /v1/upload/abort         DELETE  yes          an unknown session (404) is success
+//   /v1/upload/chunk?offset  PUT     yes          writes the same bytes at the same offset
+//   /v1/upload/start         POST    no           each call opens a new session
+//   /v1/upload/finish        PUT     no           closes the session; a replay gets 404
+//                                                 and its body would not be written
+//   /v1/move                 POST    no           a replay after success finds no source
+//
+// One caveat on chunk replays: the agent adds every chunk's bytes to the
+// session's running total, which it checks against --max-size, so a replayed
+// chunk counts twice towards that limit.  The file itself is unchanged.
+static constexpr auto kReplaySafe = HttpIdempotency::kIdempotent;
+static constexpr auto kOnceOnly = HttpIdempotency::kNonIdempotent;
+
 static HttpRequest Request(const std::string& method, const std::string& url,
-                           const std::string& json_body = "") {
+                           HttpIdempotency idempotency, const std::string& json_body = "") {
     HttpRequest r;
     r.method = method;
     r.url = url;
+    r.idempotency = idempotency;
     if (!json_body.empty()) {
         r.body = json_body;
         r.headers["Content-Type"] = "application/json";
@@ -79,7 +103,7 @@ CloudItem VFSBackend::ParseItem(const std::string& json) const {
 bool VFSBackend::Stat(const std::string& root, const std::string& path, const std::string& token,
                       CloudItem& out, std::string& err) {
     std::string url = root + "/v1/stat?" + UrlUtil::BuildQuery({{"path", path}});
-    auto resp = Send(Request("GET", url), token);
+    auto resp = Send(Request("GET", url, kReplaySafe), token);
     if (resp.status == 404) {
         err = CloudError::NotFound(path);
         return false;
@@ -111,7 +135,7 @@ bool VFSBackend::ListFolder(const std::string& root, const std::string& folder_i
         params.push_back({"cursor", cursor});
     std::string url = root + "/v1/list?" + UrlUtil::BuildQuery(params);
 
-    auto resp = Send(Request("GET", url), token);
+    auto resp = Send(Request("GET", url, kReplaySafe), token);
     if (!resp.ok()) {
         err = AgentError("list", resp);
         return false;
@@ -130,7 +154,7 @@ bool VFSBackend::CreateUploadSession(const std::string& root, const std::string&
                                      std::string& err) {
     std::string path = parent_id + "/" + name;
     std::string body = JsonUtil::MakeObject({{"path", path}, {"size", std::to_string(total_size)}});
-    auto resp = Send(Request("POST", root + "/v1/upload/start", body), token);
+    auto resp = Send(Request("POST", root + "/v1/upload/start", kOnceOnly, body), token);
     if (!resp.ok()) {
         err = AgentError("upload start", resp);
         return false;
@@ -152,7 +176,7 @@ bool VFSBackend::UploadChunk(const CloudUploadSession& s, const char* data, int6
         endpoint = s.upload_url + "/v1/upload/chunk?" +
                    UrlUtil::BuildQuery({{"session", s.item_id}, {"offset", std::to_string(off)}});
     }
-    HttpRequest req = Request("PUT", endpoint);
+    HttpRequest req = Request("PUT", endpoint, last ? kOnceOnly : kReplaySafe);
     req.body_data = data;
     req.body_size = size;
     req.headers["Content-Length"] = std::to_string(size);
@@ -167,7 +191,7 @@ bool VFSBackend::UploadChunk(const CloudUploadSession& s, const char* data, int6
 bool VFSBackend::DeleteItem(const std::string& root, const std::string& id,
                             const std::string& token, std::string& err) {
     std::string url = root + "/v1/delete?" + UrlUtil::BuildQuery({{"path", id}});
-    auto resp = Send(Request("DELETE", url), token);
+    auto resp = Send(Request("DELETE", url, kReplaySafe), token);
     if (resp.status == 204 || resp.status == 200)
         return true;
     err = AgentError("delete", resp);
@@ -179,7 +203,7 @@ bool VFSBackend::CreateFolder(const std::string& root, const std::string& parent
                               std::string& err) {
     std::string path = parent_id + "/" + name;
     std::string body = JsonUtil::MakeObject({{"path", path}});
-    auto resp = Send(Request("POST", root + "/v1/mkdir", body), token);
+    auto resp = Send(Request("POST", root + "/v1/mkdir", kReplaySafe, body), token);
     if (!resp.ok()) {
         err = AgentError("mkdir", resp);
         return false;
@@ -196,9 +220,9 @@ bool VFSBackend::MoveItem(const std::string& root, const CloudItem& src_item,
                           const std::string& token, std::string& err) {
     std::string dst_path = dst_parent.id + "/" + dst_name;
     std::string body = JsonUtil::MakeObject({{"from", src_item.id}, {"to", dst_path}});
-    auto resp = Send(Request("POST", root + "/v1/move", body), token);
+    auto resp = Send(Request("POST", root + "/v1/move", kOnceOnly, body), token);
     if (!resp.ok()) {
-        err = "move failed (" + std::to_string(resp.status) + ")";
+        err = AgentError("move", resp);
         return false;
     }
     return true;
@@ -217,7 +241,8 @@ bool VFSBackend::ListFolderRecursive(const std::string& root, const std::string&
                                                                    {"recursive", "true"}};
         if (!cursor.empty())
             params.push_back({"cursor", cursor});
-        auto resp = Send(Request("GET", root + "/v1/list?" + UrlUtil::BuildQuery(params)), token);
+        auto resp = Send(
+            Request("GET", root + "/v1/list?" + UrlUtil::BuildQuery(params), kReplaySafe), token);
         if (!resp.ok()) {
             err = AgentError("list recursive", resp);
             return false;
@@ -243,7 +268,7 @@ bool VFSBackend::AbortUpload(const CloudUploadSession& session, const std::strin
     // upload_url = agent root, item_id = session_id
     std::string url = session.upload_url + "/v1/upload/abort?" +
                       UrlUtil::BuildQuery({{"session", session.item_id}});
-    auto resp = Send(Request("DELETE", url), token);
+    auto resp = Send(Request("DELETE", url, kReplaySafe), token);
     if (resp.status != 204 && resp.status != 200 && resp.status != 404) {
         err = "abort upload failed (" + std::to_string(resp.status) + ")";
         return false;
@@ -253,7 +278,7 @@ bool VFSBackend::AbortUpload(const CloudUploadSession& session, const std::strin
 
 bool VFSBackend::Ping(const std::string& root, const std::string& token, std::string& out_version,
                       std::string& err) {
-    auto resp = Send(Request("GET", root + "/v1/ping"), token);
+    auto resp = Send(Request("GET", root + "/v1/ping", kReplaySafe), token);
     if (!resp.ok()) {
         err = "agent unreachable at " + root;
         return false;
