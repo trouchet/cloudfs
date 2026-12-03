@@ -93,6 +93,9 @@ class FakePath:
         self.events.append("end")
         return snapshot(request_bytes_sent=10)
 
+    def path_metrics(self):
+        return {}
+
 
 class HookedWorkload(workload.Workload):
     id = "hooked-test"
