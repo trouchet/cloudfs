@@ -468,6 +468,53 @@ class WriteTest(CloudfsTest):
             con.close()
 
 
+class AgentStartupTest(unittest.TestCase):
+    """The agent's safe defaults: loopback, a required root, no root in ping (#98)."""
+
+    def start_and_fail(self, *args):
+        proc = subprocess.run([AGENT_BIN, *args], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        return proc.stderr
+
+    def test_root_is_required(self):
+        self.assertIn("--root is required", self.start_and_fail("--token", TOKEN, "--port", str(free_port())))
+
+    def test_plain_http_off_host_needs_an_opt_in(self):
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        err = self.start_and_fail("--token", TOKEN, "--bind", "0.0.0.0", "--port", str(free_port()), "--root", root)
+        self.assertIn("--allow-plaintext", err)
+
+    def test_listens_on_loopback_only_and_ping_hides_the_root(self):
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        agent = Agent(AGENT_BIN, root)
+        try:
+            with socket.create_connection(("127.0.0.1", agent.port), timeout=5) as s:
+                auth = f"Authorization: Bearer {TOKEN}"  # pragma: allowlist secret
+                s.sendall(f"GET /v1/ping HTTP/1.0\r\n{auth}\r\n\r\n".encode())
+                reply = b""
+                while chunk := s.recv(4096):
+                    reply += chunk
+            status, _, body = reply.decode().partition("\r\n\r\n")
+            self.assertIn(" 200 ", status.splitlines()[0])
+            self.assertEqual(sorted(json.loads(body)), ["status", "version"])
+            self.assertNotIn(root, body)
+
+            # Reaching it through another address of this host must fail.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.connect(("192.0.2.1", 9))  # no packet is sent
+                own = probe.getsockname()[0]
+            except OSError:
+                own = None
+            finally:
+                probe.close()
+            if own and not own.startswith("127."):
+                with self.assertRaises(OSError):
+                    socket.create_connection((own, agent.port), timeout=2).close()
+        finally:
+            agent.stop()
+
+
 class UploadLimitTest(unittest.TestCase):
     def test_rejected_upload_leaves_no_partial_file(self):
         root = tempfile.mkdtemp(dir=WORKDIR)

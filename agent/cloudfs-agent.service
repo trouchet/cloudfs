@@ -11,9 +11,10 @@ Type=simple
 User=cloudfs
 Group=cloudfs
 
-# Token stored in /etc/cloudfs/token (chmod 600, owned by cloudfs user)
+# Token stored in /etc/cloudfs/env (chmod 600, owned by cloudfs user)
 # Set CLOUDFS_BIND=127.0.0.1 in that file when the agent only serves
-# clients on this host.
+# clients on this host. Off loopback the agent requires TLS, which this
+# unit always enables.
 EnvironmentFile=/etc/cloudfs/env
 
 ExecStart=/usr/local/bin/cloudfs-agent \

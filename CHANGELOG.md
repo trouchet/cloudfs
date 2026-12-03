@@ -14,6 +14,8 @@ All notable changes to CloudFS are recorded here. The format follows
   HTTP scheme; `cloudfs_metrics_snapshot()` returns them as versioned JSON
   (`schema_version` "1.0") and `cloudfs_metrics_reset()` zeroes them. Off by
   default; the names and output may change without notice (#68).
+- `cloudfs-agent` flags `--bind` (listen address), `--allow-root-export` and
+  `--allow-plaintext` (#98; see Changed).
 
 ### Changed
 
@@ -37,12 +39,31 @@ All notable changes to CloudFS are recorded here. The format follows
   its name matches. With `recursive := true` the walk still descends into every
   folder, so `ls(url, recursive := true, pattern := '*.csv')` returns every CSV
   at any depth and no folder rows (#62).
+
 - `ls()`, `stat()` and `du()` report a missing path, a refused credential or an
   unreachable server as an `IO Error` ("cloudfs: cannot access '<url>': ...")
   instead of an `Invalid Input Error`, the same as reading that URL. A `NULL`
   URL or a URL no backend handles stays an `Invalid Input Error` (#62).
+
 - `cloudfs_clear_cache('all')` and `cloudfs_clear_cache('*')` answer "OK: all
   caches cleared" (#62).
+
+- **Breaking: `cloudfs-agent` starts with safe defaults** (#98). A plain
+  `./cloudfs-agent --token X` used to serve the whole filesystem on every
+  interface over unencrypted HTTP. Now:
+
+  - it listens on `127.0.0.1` only unless given `--bind`;
+  - `--root` is required, and `--root /` also needs `--allow-root-export`;
+  - plain HTTP on any address but loopback is refused unless given `--tls` (with
+    `--cert` and `--key`) or `--allow-plaintext`;
+  - `/v1/ping` no longer returns the root's absolute path.
+
+  Migration: always pass `--root <dir>`. An agent that serves other machines
+  needs `--bind 0.0.0.0` (or the interface's address) and `--tls --cert --key`,
+  which the systemd unit of `agent/setup.sh` already passes; on a trusted
+  network `--allow-plaintext` keeps plain HTTP. In a container, pass
+  `--bind 0.0.0.0`. Agents reached through an SSH tunnel or on the client's host
+  need no change beyond `--root`.
 
 ### Fixed
 
