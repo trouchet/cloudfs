@@ -189,17 +189,16 @@ con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
 con.execute(f"LOAD '{ext}'")
 if threads:
     con.execute(f"SET threads={threads}")
-rows = None
-for s in stmts:
-    rows = con.execute(s).fetchall()
-print(json.dumps(rows, default=str))
+results = [con.execute(s).fetchall() for s in stmts]
+print(json.dumps(results, default=str))
 """
 
 
-def run_isolated(statements, threads=0, timeout=120, env=None):
+def run_isolated(statements, threads=0, timeout=120, env=None, every=False):
     """Run statements in a child process, so a crash cannot take the suite down.
 
-    Returns the rows of the last statement; raises AssertionError on any failure."""
+    Returns the rows of the last statement, or with every=True the rows of each
+    statement; raises AssertionError on any failure."""
     p = subprocess.run(
         [sys.executable, "-c", CHILD, EXTENSION, str(threads), json.dumps(statements)],
         env=env,
@@ -209,7 +208,49 @@ def run_isolated(statements, threads=0, timeout=120, env=None):
     )
     if p.returncode != 0:
         raise AssertionError(f"exit {p.returncode}: {p.stderr.strip()[-2000:]}")
-    return json.loads(p.stdout.strip().splitlines()[-1])
+    results = json.loads(p.stdout.strip().splitlines()[-1])
+    return results if every else results[-1]
+
+
+PAUSING_CHILD = r"""
+import duckdb, json, sys
+ext, threads, before, after = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3]), json.loads(sys.argv[4])
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute(f"LOAD '{ext}'")
+if threads:
+    con.execute(f"SET threads={threads}")
+results = [con.execute(s).fetchall() for s in before]
+print("PAUSED", flush=True)
+sys.stdin.readline()
+results += [con.execute(s).fetchall() for s in after]
+print(json.dumps(results, default=str))
+"""
+
+
+def run_isolated_around(before, action, after, threads=0, timeout=300):
+    """Like run_isolated(every=True), with action() run between the statements
+    `before` and `after`, in the same DuckDB session."""
+    p = subprocess.Popen(
+        [sys.executable, "-c", PAUSING_CHILD, EXTENSION, str(threads), json.dumps(before), json.dumps(after)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = p.stdout.readline()
+        if line.strip() == "PAUSED":
+            action()
+            p.stdin.write("\n")
+            p.stdin.flush()
+        out, err = p.communicate(timeout=timeout)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    if p.returncode != 0:
+        raise AssertionError(f"exit {p.returncode}: {err.strip()[-2000:]}")
+    return json.loads(out.strip().splitlines()[-1])
 
 
 SPECIAL_NAMES = [
@@ -320,7 +361,7 @@ class AuthTest(SFTPTest):
                 timeout=60,
             )
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(json.loads(p.stdout.strip().splitlines()[-1]), [[3]])
+            self.assertEqual(json.loads(p.stdout.strip().splitlines()[-1])[-1], [[3]])
         finally:
             subprocess.run(["ssh-agent", "-k"], env=env, capture_output=True)
 
@@ -538,6 +579,8 @@ class ExploreTest(SFTPTest):
 
 
 class ReadTest(SFTPTest):
+    MULTI = 12  # files in multi/, of each format
+
     @classmethod
     def populate(cls, root):
         con = duckdb.connect()
@@ -552,6 +595,12 @@ class ReadTest(SFTPTest):
             for _ in range(16):
                 f.write(rnd.randbytes(4 << 20))  # 64 MiB
         open(os.path.join(root, "empty.csv"), "w").close()
+        os.makedirs(os.path.join(root, "multi"))
+        for i in range(cls.MULTI):
+            for fmt in ("csv", "parquet"):
+                con.execute(
+                    f"COPY (SELECT i AS id FROM range(1000) t(i)) TO '{root}/multi/f{i:02d}.{fmt}' (FORMAT {fmt})"
+                )
         for name in SPECIAL_NAMES:
             with open(os.path.join(root, name), "w") as f:
                 f.write("x\n42\n")
@@ -576,13 +625,40 @@ class ReadTest(SFTPTest):
                 url = self.url(name).replace("'", "''")
                 self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(42,)])
 
-    @unittest.expectedFailure  # trouchet/cloudfs#94: one libssh2 session shared by all threads
+    # DuckDB reads the row groups of one file, and the files of a list, from
+    # several threads at once (#94).  Every run is in a fresh process, so the
+    # first one also opens its sessions concurrently; DuckDB's own cache of
+    # remote reads is off so that each run reads from the server.
+    NO_FILE_CACHE = "SET enable_external_file_cache = false"
+    RUNS = 10
+
+    def run_parallel(self, query, threads, runs=1):
+        """Rows of `query` in each of `runs` runs, in one child process."""
+        statements = [self.NO_FILE_CACHE, self.secret] + [query] * runs
+        return run_isolated(statements, threads=threads, timeout=300, every=True)[2:]
+
     def test_parquet_with_parallel_threads(self):
-        for _ in range(3):
-            rows = run_isolated(
-                [self.secret, f"SELECT count(*), sum(d) FROM read_parquet('{self.url('t.parquet')}')"], threads=4
-            )
-            self.assertEqual(rows, [[1000000, 999999000000]])
+        query = f"SELECT count(*), sum(d) FROM read_parquet('{self.url('t.parquet')}')"
+        for threads in (1, 2, 4, 8, 0):  # 0: DuckDB's default, one per CPU
+            with self.subTest(threads=threads or "default"):
+                rows = self.run_parallel(query, threads, runs=self.RUNS)
+                self.assertEqual(rows, [[[1000000, 999999000000]]] * self.RUNS)
+
+    def test_many_files_with_threads(self):
+        files = ", ".join(f"'{self.url(f'multi/f{i:02d}.csv')}'" for i in range(self.MULTI))
+        expected = [[self.MULTI * 1000, self.MULTI * 499500]]
+        self.assertEqual(self.run_parallel(f"SELECT count(*), sum(id) FROM read_csv([{files}])", 8), [expected])
+        self.assertEqual(
+            self.run_parallel(f"SELECT count(*), sum(id) FROM read_parquet('{self.url('multi')}/*.parquet')", 8),
+            [expected],
+        )
+
+    def test_large_file_checksum_with_threads(self):
+        expected = sha256(os.path.join(self.root, "big.bin"))
+        for threads in (8, 0):
+            with self.subTest(threads=threads or "default"):
+                rows = self.run_parallel(f"SELECT sha256(content) FROM read_blob('{self.url('big.bin')}')", threads)
+                self.assertEqual(rows, [[[expected]]])
 
 
 class WriteTest(SFTPTest):
@@ -626,6 +702,25 @@ class WriteTest(SFTPTest):
             self.q(f"COPY (SELECT {x} AS x) TO '{self.url('w/ow/ow2.csv')}'")
             self.assertEqual(self.q(f"SELECT x FROM read_csv('{self.url('w/ow/ow2.csv')}')"), [(x,)])
         self.assertEqual(os.listdir(os.path.join(self.root, "w/ow")), ["ow2.csv"], "no tmp_ or backup file is left")
+
+    def test_parallel_partitioned_write(self):
+        # Eight files written at once, each in several chunks, each chunk on
+        # whichever pooled session is free (#94).
+        url = self.url("w/ppart")
+        query = "SELECT i % 8 AS k, i, md5(i::VARCHAR) AS h FROM range(2000000) t(i)"
+        run_isolated([self.secret, f"COPY ({query}) TO '{url}' (FORMAT CSV, PARTITION_BY (k))"], threads=8, timeout=300)
+        local = duckdb.connect()
+        self.assertEqual(
+            local.execute(
+                f"SELECT count(*), sum(i), count(DISTINCT h) FROM read_csv('{self.root}/w/ppart/*/*.csv')"
+            ).fetchall(),
+            [(2000000, 1999999000000, 2000000)],
+        )
+        rows = run_isolated(
+            [self.secret, f"SELECT count(*), sum(i) FROM read_csv('{url}/*/*.csv', hive_partitioning = false)"],
+            threads=8,
+        )
+        self.assertEqual(rows, [[2000000, 1999999000000]])
 
     FAILING_QUERY = (
         "SELECT CASE WHEN i < 2000000 THEN repeat('z', 50) ELSE error('deliberate failure') END AS c "
@@ -685,18 +780,96 @@ class ExternalChangeTest(SFTPTest):
         self.assertEqual(self.total("shrink.csv"), 7)
 
 
+class ClosingServer:
+    """Accepts TCP connections on a port and closes each at once, counting them."""
+
+    def __init__(self, port):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(16)
+        # Polled, so that close() really stops listening: a socket closed
+        # while another thread waits in accept() keeps accepting.
+        self.sock.settimeout(0.1)
+        self.accepted = 0
+        self.closing = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.closing:
+            try:
+                client, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.accepted += 1
+            client.close()
+
+    def close(self):
+        self.closing = True
+        self.thread.join(timeout=5)
+        self.sock.close()
+
+
 class ReconnectTest(SFTPTest):
+    """A session the server dropped is replaced on the next use (#101)."""
+
     @classmethod
     def populate(cls, root):
         with open(os.path.join(root, "t.csv"), "w") as f:
             f.write("x\n1\n")
+        duckdb.connect().execute(
+            f"COPY (SELECT i AS d FROM range(1000000) t(i)) TO '{root}/t.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+        )
 
-    @unittest.expectedFailure  # trouchet/cloudfs#101: the cached connection is never re-established
+    def sum_x(self, con=None):
+        return (con or self.con).execute(f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')").fetchall()
+
     def test_query_after_server_restart(self):
-        url = self.url("t.csv")
-        self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(1,)])
+        self.assertEqual(self.sum_x(), [(1,)])
         self.server.restart()
-        self.assertEqual(self.q(f"SELECT sum(x) FROM read_csv('{url}')"), [(1,)])
+        self.assertEqual(self.sum_x(), [(1,)])
+
+    def test_parallel_query_after_server_restart(self):
+        # Several pooled sessions, all dropped by the restart.  In a child
+        # process: before #94 was fixed, parallel reads could crash.
+        query = f"SELECT count(*), sum(d) FROM read_parquet('{self.url('t.parquet')}')"
+        before = ["SET enable_external_file_cache = false", self.secret, query]
+        rows = run_isolated_around(before, self.server.restart, [query] * 3, threads=8)
+        self.assertEqual(rows[2:], [[[1000000, 499999500000]]] * 4)
+
+    def test_server_down_fails_clearly_and_recovers(self):
+        self.assertEqual(self.sum_x(), [(1,)])
+        self.server.stop()
+        try:
+            for _ in range(2):
+                start = time.monotonic()
+                self.assertFails(f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')", "TCP connect failed")
+                self.assertLess(time.monotonic() - start, 5)
+        finally:
+            self.server.start()
+        self.assertEqual(self.sum_x(), [(1,)])
+
+    def test_persistent_failure_is_not_retried_in_a_loop(self):
+        self.assertEqual(self.sum_x(), [(1,)])
+        self.server.stop()
+        # A server that takes every connection and drops it at once: each
+        # attempt shows up as one accepted connection.
+        closing = ClosingServer(self.server.port)
+        try:
+            for _ in range(3):
+                before = closing.accepted
+                start = time.monotonic()
+                message = self.assertFails(f"SELECT sum(x) FROM read_csv('{self.url('t.csv')}')")
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertIn(f"127.0.0.1:{self.server.port}", message)
+                self.assertLessEqual(closing.accepted - before, 1, message)
+        finally:
+            closing.close()
+            self.server.start()
+        self.assertEqual(self.sum_x(), [(1,)])
 
 
 class SilentServer:
