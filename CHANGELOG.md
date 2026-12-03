@@ -12,6 +12,26 @@ All notable changes to CloudFS are recorded here. The format follows
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the
   metrics snapshot. Smoke now has CSV, NDJSON and binary files of 1 and 16 MiB,
   and Standard has CSV and NDJSON files of 256 MiB (#80).
+- Benchmarks: W2 analytical workloads on Parquet, `w2-full-scan`,
+  `w2-project-1`, `w2-project-4`, `w2-project-all`, `w2-filter-selective` and
+  `w2-filter-empty`, on L0 and L2. Their checksum is an XOR of DuckDB's row
+  hashes, not an MD5 per row, so they measure I/O. L2 samples now record range
+  requests, bytes requested and received, and `transfer_fraction`, the bytes
+  received over the file's physical size (#79).
+- Benchmarks: a fault-injection proxy between CloudFS and a local
+  `cloudfs-agent` (`benchmarks/faultproxy`, `--scenario vfs-local-proxy` or
+  `--faults <rules.toml>`). Seeded rules delay requests or answer 429/503, with
+  `Retry-After` in seconds or as an HTTP-date, without reaching the agent. Each
+  run records the rules and a log of every request (`faults.json`,
+  `faults.jsonl`), and each sample records the proxy's counts next to the new
+  `http_attempts` metric. The upstream must be loopback or the configured VFS
+  endpoint. For tests and benchmarks only (#85).
+- Benchmarks: W1 namespace workloads `w1-stat`, `w1-ls`, `w1-ls-recursive`,
+  `w1-du`, `w1-glob` and `w1-glob-recursive`, on L0 and L2. Each listing is
+  checked against the manifest (no duplicate, missing or extra entry) and
+  records files per second, depth and, on L2, requests per entry. The dataset
+  profiles gain a deep folder chain and an empty folder (`empty_dirs`), and the
+  Stress profile has a folder of five listing pages (#78).
 - [Credentials guide](docs/CREDENTIALS.md#token-lifecycle-and-revocation): how
   long each provider's tokens last, what happens when a refresh fails, how to
   switch account, remove a stored refresh token or revoke CloudFS's access, and
@@ -231,6 +251,12 @@ All notable changes to CloudFS are recorded here. The format follows
   now completed with further requests, and if the bytes still fall short the
   query fails with "the file changed while being read". This covers SFTP end of
   file as well.
+- A failed read is retried according to its status (#58). A 401 renews the
+  access token (an OAuth token is refreshed even if it has not expired by the
+  local clock) and reads again with the new one. A 403 or 410 from an expired
+  pre-authenticated download URL gets a new URL. A 404 (the file was removed), a
+  403 through the API (a missing permission) and a 401 with a fixed `TOKEN` are
+  no longer sent a second time.
 - A `206 Partial Content` response whose `Content-Range` does not start at the
   requested offset is rejected instead of copied into the buffer.
 - HTTP 416 and 404 while reading an open file now say that the file changed or

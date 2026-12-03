@@ -599,10 +599,10 @@ python3 test/test_suite.py
 # sshd on a loopback port with throwaway keys)
 python3 test/test_sftp_suite.py
 
-# Unit tests: request/response helpers, then upload, OAuth persistence and
-# per-secret caching
+# Unit tests: request/response helpers, then upload, OAuth persistence,
+# per-secret caching and read retries
 make -C test/cpp
-make -C test/cpp upload oauth cache
+make -C test/cpp upload oauth cache read
 
 # Agent tests
 (cd agent && go test ./...)

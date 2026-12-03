@@ -206,6 +206,11 @@ def sample_metrics(duration_ns, result, snapshot):
     ``response_bytes_received``; without (L0) they are the size of the files
     the sample read (``result.source_bytes``).
 
+    With HTTP metrics the range reads are recorded too (``range_requests``,
+    ``range_bytes_requested``, ``range_bytes_received``), and, when the size of
+    the file read is known, ``transfer_fraction``: the bytes received over that
+    physical size (W2, RFC §5).
+
     With HTTP metrics, ``open_latency_ms`` is the mean time CloudFS took to open
     a file in the sample (the snapshot's ``fs_open`` counters, W3, RFC §5); on
     L0 the time to first row stands for it.
@@ -222,6 +227,9 @@ def sample_metrics(duration_ns, result, snapshot):
         transferred = counters["response_bytes_received"]
         metrics["bytes_received"] = transferred
         metrics["http_requests"] = counters.get("http_requests_total", 0)
+        metrics["http_attempts"] = counters.get("http_attempts_total", 0)
+        if result.rows:
+            metrics["http_requests_per_row"] = metrics["http_requests"] / result.rows
     else:
         transferred = result.source_bytes
     if transferred is not None:
@@ -231,7 +239,13 @@ def sample_metrics(duration_ns, result, snapshot):
     if seconds > 0:
         metrics["rows_per_second"] = result.rows / seconds
     if snapshot is not None:
-        opens = snapshot["metrics"].get("fs_open_total", 0)
+        counters = snapshot["metrics"]
+        metrics["range_requests"] = counters.get("range_requests_total", 0)
+        metrics["range_bytes_requested"] = counters.get("range_bytes_requested", 0)
+        metrics["range_bytes_received"] = counters.get("range_bytes_received", 0)
+        if result.source_bytes:
+            metrics["transfer_fraction"] = counters["response_bytes_received"] / result.source_bytes
+        opens = counters.get("fs_open_total", 0)
         if opens:
-            metrics["open_latency_ms"] = snapshot["metrics"].get("fs_open_duration_us_total", 0) / opens / 1000
+            metrics["open_latency_ms"] = counters.get("fs_open_duration_us_total", 0) / opens / 1000
     return metrics

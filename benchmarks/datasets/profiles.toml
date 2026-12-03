@@ -14,7 +14,9 @@ seed = 1
 
 # small_tree puts `files` files in `dir` and in each folder of a tree of
 # `depth` levels and `fanout` folders per level, so small/nested below holds
-# files x (1 + fanout + ... + fanout^depth) files.
+# files x (1 + fanout + ... + fanout^depth) files. small/deep is a chain of six
+# folders with one file in each (7 files), and empty_dirs are folders with
+# nothing in them, for the W1 namespace workloads (BENCH-006).
 #
 # The csv/json row counts give files of about 1, 16 and 256 MiB (the W3 sizes,
 # BENCH-007B): a CSV row is about 51 bytes and an NDJSON row about 102, a little
@@ -25,9 +27,11 @@ seed = 1
 [profiles.smoke]
 id = "smoke"
 small_tree = [
-  { dir = "small/flat", files = 80, min_size = 0, max_size = 4096 },
+  { dir = "small/flat", files = 73, min_size = 0, max_size = 4096 },
   { dir = "small/nested", files = 4, depth = 1, fanout = 4, min_size = 1, max_size = 1024 },
+  { dir = "small/deep", files = 1, depth = 6, fanout = 1, min_size = 1, max_size = 1024 },
 ]
+empty_dirs = ["small/empty"]
 csv = [
   { path = "csv/seq-1MiB.csv", rows = 20_980 },
   { path = "csv/seq-16MiB.csv", rows = 327_830 },
@@ -42,14 +46,16 @@ binary = [
 ]
 parquet = [{ path = "parquet/wide-32MiB.parquet", rows = 348_000, row_group_size = 122_880, compression = "zstd" }]
 
-# Standard: 1000 small files in one folder (a full page of the agent's
-# listing), CSV, NDJSON and binary files of 256 MiB and a Parquet of about the
-# same size.
+# Standard: 1000 small files, 993 of them in one folder (nearly a full page
+# of the agent's listing), CSV, NDJSON and binary files of 256 MiB and a
+# Parquet of about the same size.
 [profiles.standard]
 id = "standard"
 small_tree = [
-  { dir = "small/wide", files = 1_000, min_size = 1, max_size = 256 },
+  { dir = "small/wide", files = 993, min_size = 1, max_size = 256 },
+  { dir = "small/deep", files = 1, depth = 6, fanout = 1, min_size = 1, max_size = 256 },
 ]
+empty_dirs = ["small/empty"]
 csv = [{ path = "csv/seq-256MiB.csv", rows = 5_132_740 }]
 json = [
   { path = "json/seq-256MiB.ndjson", rows = 2_602_150, layout = "ndjson" },
@@ -58,12 +64,15 @@ json = [
 binary = [{ path = "binary/256MiB.bin", size = 268_435_456 }]
 parquet = [{ path = "parquet/wide-256MiB.parquet", rows = 2_780_000, row_group_size = 122_880, compression = "zstd" }]
 
-# Stress: 10000 small files, a 1 GiB binary and a ~1 GiB Parquet. Manual runs
-# only; copy this profile into your own file to change the Parquet size.
+# Stress: 10000 small files (4993 in one folder: five pages of the agent's
+# listing), a 1 GiB binary and a ~1 GiB Parquet. Manual runs only; copy this
+# profile into your own file to change the Parquet size.
 [profiles.stress]
 id = "stress"
+empty_dirs = ["small/empty"]
 small_tree = [
-  { dir = "small/wide", files = 5_000, min_size = 1, max_size = 256 },
+  { dir = "small/wide", files = 4_993, min_size = 1, max_size = 256 },
+  { dir = "small/deep", files = 1, depth = 6, fanout = 1, min_size = 1, max_size = 256 },
   { dir = "small/nested", files = 1_000, depth = 1, fanout = 4, min_size = 1, max_size = 1024 },
 ]
 csv = [{ path = "csv/rows-1m.csv", rows = 1_000_000 }]
