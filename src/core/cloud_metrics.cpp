@@ -114,6 +114,7 @@ std::vector<std::pair<std::string, int64_t>> HttpMetricsSnapshot::Flatten() cons
     add("backoff_wait_ms_total", backoff_wait_ms);
     add("retry_stopped_wait_too_long_total", retry_stopped_wait_too_long);
     add("retry_stopped_elapsed_total", retry_stopped_elapsed);
+    add("retry_stopped_not_idempotent_total", retry_stopped_not_idempotent);
     add("request_bytes_sent", bytes_sent);
     add("response_bytes_received", bytes_received);
     add("range_requests_total", range_requests);
@@ -223,6 +224,7 @@ void HttpMetrics::Reset() {
                        &backoff_wait_ms_,
                        &retry_stopped_wait_too_long_,
                        &retry_stopped_elapsed_,
+                       &retry_stopped_not_idempotent_,
                        &fs_read_bytes_,
                        &fs_upload_chunks_})
         Zero(*c);
@@ -279,6 +281,7 @@ HttpMetricsSnapshot HttpMetrics::Snapshot() const {
     s.backoff_wait_ms = Load(backoff_wait_ms_);
     s.retry_stopped_wait_too_long = Load(retry_stopped_wait_too_long_);
     s.retry_stopped_elapsed = Load(retry_stopped_elapsed_);
+    s.retry_stopped_not_idempotent = Load(retry_stopped_not_idempotent_);
     for (size_t i = 0; i < kHttpEndpointCount; ++i) {
         const EndpointCounters& from = endpoints_[i];
         HttpMetricsSnapshot::Endpoint& to = s.endpoints[i];
@@ -379,8 +382,17 @@ void HttpMetrics::RecordRetryAfterReceived() {
 void HttpMetrics::RecordRetryStopped(HttpRetryStop why) {
     if (!Enabled())
         return;
-    Add(why == HttpRetryStop::kWaitTooLong ? retry_stopped_wait_too_long_ : retry_stopped_elapsed_,
-        1);
+    switch (why) {
+    case HttpRetryStop::kWaitTooLong:
+        Add(retry_stopped_wait_too_long_, 1);
+        break;
+    case HttpRetryStop::kElapsed:
+        Add(retry_stopped_elapsed_, 1);
+        break;
+    case HttpRetryStop::kNotIdempotent:
+        Add(retry_stopped_not_idempotent_, 1);
+        break;
+    }
 }
 
 void HttpMetrics::RecordFsOp(FsOp op, int64_t duration_us) {

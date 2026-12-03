@@ -138,6 +138,18 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- `vfs://` no longer repeats a write that may already have taken effect. A
+  request now declares whether it can be sent twice; one that cannot (starting
+  or finishing an upload, a move) is retried only when the agent cannot have
+  acted on it: no connection, or a 429 or 503 answer. After a lost response, a
+  cut-off exchange or a 500, 502 or 504 it fails at once, and the error says
+  `not retried: PUT is not idempotent ...` with the attempt number. Before, a
+  lost answer to `/v1/upload/finish` made the client send it again and fail with
+  `unknown session` although the file was written. Reads, listings, deletes,
+  folder creation and upload chunks (the same bytes at the same offset) are
+  retried as before. The new `retry_stopped_not_idempotent_total` metric counts
+  the retries withheld. The cloud backends keep the old policy until they are
+  classified (#88).
 - Error messages of SharePoint, OneDrive, Google Drive, Dropbox and VFS requests
   now have one form,
   `<provider> <operation> failed (HTTP <status>): <provider code>: <message>`,

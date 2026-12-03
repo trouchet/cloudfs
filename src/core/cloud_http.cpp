@@ -372,6 +372,28 @@ bool CloudHttpClient::MetricsOn() {
     return metrics_.Enabled();
 }
 
+// ─── Idempotency (#88) ────────────────────────────────────────────────────────
+// A transport error that proves the request never reached a server: nothing
+// was sent, so nothing can have been done.
+static bool FailedBeforeSending(CURLcode rc) {
+    return rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_RESOLVE_PROXY ||
+           rc == CURLE_COULDNT_CONNECT;
+}
+
+// An answer in which the server says it did not do the work: throttled (429)
+// or unavailable (503).  A 500, 502 or 504 says no such thing.
+static bool RefusedWithoutActing(long status) {
+    return status == 429 || status == 503;
+}
+
+// The note for a retry withheld because the request is not idempotent.
+static std::string NotIdempotentNote(const HttpRequest& req, int attempt) {
+    return "not retried: " + req.method +
+           " is not idempotent and the failure may have come after the server acted on it"
+           " (attempt " +
+           std::to_string(attempt + 1) + ")";
+}
+
 // ─── Execute ──────────────────────────────────────────────────────────────────
 HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPolicy& policy) {
     // Decided once per call, so its attempts are counted with its request.
@@ -380,8 +402,17 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
     if (metered)
         metrics_.RecordRequest(endpoint);
     RetryClock clock(policy, metered ? &metrics_ : nullptr);
+    const bool once_only = req.idempotency == HttpIdempotency::kNonIdempotent;
+    // A retry the policy would make, withheld because the request may have
+    // taken effect: the caller gets this attempt's response, and why.
+    auto withhold = [&](HttpResponse& resp, int attempt) {
+        if (metered)
+            metrics_.RecordRetryStopped(HttpRetryStop::kNotIdempotent);
+        resp.retry_note = NotIdempotentNote(req, attempt);
+    };
     for (int attempt = 0;; ++attempt) {
         HttpResponse resp;
+        resp.attempts = attempt + 1;
         CURL* c = MakeCurl(resp);
         const int64_t stall_s = StallTimeoutS();
         const int64_t attempt_ms = clock.Remaining();
@@ -433,18 +464,30 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
             resp.status = 0;
             // A timeout is not retried: the server already had the whole
             // stall timeout to answer, and the call's budget may be spent.
+            // A send or receive error may come after the server got the whole
+            // request, so only an idempotent request is retried after one.
             const bool retryable_curl = rc == CURLE_COULDNT_RESOLVE_HOST ||
                                         rc == CURLE_COULDNT_CONNECT || rc == CURLE_SEND_ERROR ||
                                         rc == CURLE_RECV_ERROR;
-            if (retryable_curl && attempt < policy.max_retries &&
-                clock.Wait(attempt, nullptr, resp.retry_note))
+            if (!retryable_curl || attempt >= policy.max_retries)
+                return resp;
+            if (once_only && !FailedBeforeSending(rc)) {
+                withhold(resp, attempt);
+                return resp;
+            }
+            if (clock.Wait(attempt, nullptr, resp.retry_note))
                 continue;
             return resp;
         }
         // Out of attempts, or told to stop: the caller gets this last response
         // (status, headers and body), never an empty one.
-        if (!ShouldRetry(resp.status, policy) || attempt >= policy.max_retries ||
-            !clock.Wait(attempt, &resp, resp.retry_note))
+        if (!ShouldRetry(resp.status, policy) || attempt >= policy.max_retries)
+            return resp;
+        if (once_only && !RefusedWithoutActing(resp.status)) {
+            withhold(resp, attempt);
+            return resp;
+        }
+        if (!clock.Wait(attempt, &resp, resp.retry_note))
             return resp;
     }
 }

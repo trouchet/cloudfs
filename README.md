@@ -257,6 +257,15 @@ RESET cloudfs_http_timeout;
 Each request, its retries and the waits between them included, also ends after 2
 minutes.
 
+A `vfs://` request that would change something if sent twice (starting or
+finishing an upload, a move) is retried only when the agent cannot have acted on
+it: the connection failed, or the agent answered 429 or 503. When the answer is
+lost after the request was sent, or the agent answers 500, 502 or 504, the query
+fails at once with `not retried: ... is not idempotent`, because the write may
+already have happened. Reads, listings, deletes, folder creation and upload
+chunks are retried as described above. The other HTTP schemes do not make this
+distinction yet.
+
 `sftp://` has its own setting, `cloudfs_sftp_timeout`: each step of an SFTP
 connection (the TCP connect, the SSH handshake and authentication, and every
 SFTP request: a stat, a read, a write, a listing) fails when the server has not
@@ -330,7 +339,8 @@ SET cloudfs_metrics = false;         -- stop counting; the values stay readable
   `http_retries_after_status_total`, `http_retries_after_transport_total`,
   `retry_after_received_total`, `retry_after_wait_ms_total`,
   `backoff_wait_ms_total`, `retry_stopped_wait_too_long_total`,
-  `retry_stopped_elapsed_total`, `request_bytes_sent`,
+  `retry_stopped_elapsed_total`, `retry_stopped_not_idempotent_total` (a retry
+  withheld because the request may have taken effect), `request_bytes_sent`,
   `response_bytes_received`, `range_requests_total`, `range_bytes_requested`,
   `range_bytes_received`, `new_connections_total`, `connection_time_us_total`,
   `time_to_first_byte_us_total` and `request_duration_us_total`.

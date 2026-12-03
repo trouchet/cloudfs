@@ -21,6 +21,22 @@ namespace duckdb {
 // HttpRequest / HttpResponse
 // Shared HTTP plumbing used by all backends.
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Whether sending a request twice has the same effect as sending it once, as
+// declared by the code that builds it (#88).  It decides which failures
+// CloudHttpClient may retry after:
+//   kIdempotent     any retryable status or transport error.
+//   kNonIdempotent  only failures that show the server did not act on the
+//                   request: no connection (DNS, connect), or a 429 or 503
+//                   answer.  Never a lost or cut-off exchange (SEND_ERROR,
+//                   RECV_ERROR, a timeout) nor a 500, 502 or 504, which may
+//                   come after the work was done.
+//   kUnspecified    not classified yet: retried like kIdempotent, the policy
+//                   every request had before.  The cloud backends (SharePoint,
+//                   OneDrive, Google Drive, Dropbox) still send these; their
+//                   classification is pending, after their contract tests.
+enum class HttpIdempotency : uint8_t { kUnspecified, kIdempotent, kNonIdempotent };
+
 struct HttpRequest {
     std::string method = "GET";
     std::string url;
@@ -32,6 +48,7 @@ struct HttpRequest {
     // system store (CURLOPT_CAINFO).  Empty: the system store.  Only the VFS
     // backend sets it, from the vfs secret's CA_CERT.
     std::string ca_info;
+    HttpIdempotency idempotency = HttpIdempotency::kUnspecified;
 
     // Range request helpers
     void SetRange(int64_t offset, int64_t length) {
@@ -58,8 +75,11 @@ struct HttpResponse {
     std::string error;
     std::unordered_map<std::string, std::string> headers;
     // Set when CloudHttpClient stopped retrying early: the server asked for a
-    // longer wait than the policy allows, or the total duration ran out.
+    // longer wait than the policy allows, the total duration ran out, or the
+    // request is not idempotent and the failure may have followed its effect.
     std::string retry_note;
+    // The curl_easy_perform() calls of the call this response ends.
+    int attempts = 0;
     bool ok() const { return status >= 200 && status < 300; }
     std::string header(const std::string& k) const {
         auto it = headers.find(k);

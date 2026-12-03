@@ -111,7 +111,9 @@ enum class CacheInvalidation : uint8_t { kItem, kPrefix, kScheme, kAll };
 constexpr size_t kCacheInvalidationCount = static_cast<size_t>(CacheInvalidation::kAll) + 1;
 
 // Why RetryClock stopped retrying before running out of attempts.
-enum class HttpRetryStop : uint8_t { kWaitTooLong, kElapsed };
+// kNotIdempotent: the failure is retryable, but the request is not idempotent
+// and the server may already have acted on it (#88).
+enum class HttpRetryStop : uint8_t { kWaitTooLong, kElapsed, kNotIdempotent };
 
 // Sizes of the fixed tables.
 constexpr size_t kHttpStatusSlots = 600;       // status codes 0..599
@@ -160,6 +162,7 @@ struct HttpMetricsSnapshot {
     int64_t backoff_wait_ms = 0;
     int64_t retry_stopped_wait_too_long = 0;
     int64_t retry_stopped_elapsed = 0;
+    int64_t retry_stopped_not_idempotent = 0;
     std::array<Endpoint, kHttpEndpointCount> endpoints{};
 
     struct FsOpCounts {
@@ -264,6 +267,7 @@ class HttpMetrics {
     Counter backoff_wait_ms_{0};
     Counter retry_stopped_wait_too_long_{0};
     Counter retry_stopped_elapsed_{0};
+    Counter retry_stopped_not_idempotent_{0};
     std::array<EndpointCounters, kHttpEndpointCount> endpoints_;
     struct FsOpCounters {
         Counter calls{0};

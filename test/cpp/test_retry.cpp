@@ -1,6 +1,7 @@
 // Unit tests for CloudHttpClient's retry policy: Retry-After, the total
 // duration limit, and what the caller gets when retries run out (#87); and its
-// timeouts against a server that stops answering (#104).
+// timeouts against a server that stops answering (#104); and which failures
+// a request that is not idempotent may be retried after (#88).
 //
 // A minimal HTTP server runs on a loopback port in a thread and answers each
 // request with the next scripted response.  The policy's sleep is injected, so
@@ -22,6 +23,7 @@
 
 using duckdb::CloudHttpClient;
 using duckdb::CloudRetryPolicy;
+using duckdb::HttpIdempotency;
 using duckdb::HttpRequest;
 using duckdb::HttpResponse;
 using duckdb::ParseRetryAfterMs;
@@ -111,6 +113,71 @@ class HoldingServer {
     std::vector<int> conns_;
     std::thread accept_thread_;
     std::thread trickle_thread_;
+};
+
+// Reads each request, then resets the connection (SO_LINGER 0) without
+// answering, for the first `resets` connections; answers the rest with
+// `response`.  curl sees the reset after sending the whole request:
+// CURLE_RECV_ERROR, the failure where the server may already have acted.
+class ResettingServer {
+  public:
+    ResettingServer(int resets, std::string response)
+        : resets_(resets), response_(std::move(response)) {
+        fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(fd_, (sockaddr*)&addr, sizeof(addr));
+        socklen_t len = sizeof(addr);
+        getsockname(fd_, (sockaddr*)&addr, &len);
+        port_ = ntohs(addr.sin_port);
+        listen(fd_, 16);
+        thread_ = std::thread([this] { Serve(); });
+    }
+    ~ResettingServer() {
+        stop_ = true;
+        shutdown(fd_, SHUT_RDWR);
+        close(fd_);
+        thread_.join();
+    }
+    std::string Url(const std::string& path = "/x") const {
+        return "http://127.0.0.1:" + std::to_string(port_) + path;
+    }
+    int Requests() const { return requests_; }
+
+  private:
+    void Serve() {
+        while (!stop_) {
+            int c = accept(fd_, nullptr, nullptr);
+            if (c < 0)
+                return;
+            std::string req;
+            char buf[4096];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = recv(c, buf, sizeof(buf), 0);
+                if (n <= 0)
+                    break;
+                req.append(buf, (size_t)n);
+            }
+            if (requests_++ < resets_) {
+                linger l{1, 0};
+                setsockopt(c, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+            } else {
+                send(c, response_.data(), response_.size(), 0);
+            }
+            close(c);
+        }
+    }
+
+    int resets_;
+    std::string response_;
+    int fd_ = -1;
+    int port_ = 0;
+    std::atomic<int> requests_{0};
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
 };
 
 static double SecondsSince(std::chrono::steady_clock::time_point t0) {
@@ -293,6 +360,107 @@ int main() {
         CheckTrue("budget: message names the limit",
                   Contains(r.StatusLine(), "timed out: the request did not finish within"),
                   r.StatusLine());
+    }
+
+    // ── Idempotency (#88) ────────────────────────────────────────────────────
+    // A request the caller declares not idempotent is retried only after a
+    // failure that proves the server did not act on it.
+    auto post = [](const std::string& url, HttpIdempotency idem) {
+        HttpRequest r;
+        r.method = "POST";
+        r.url = url;
+        r.body = "{}";
+        r.idempotency = idem;
+        return r;
+    };
+    {
+        ResettingServer s(1, Response(200, "", "ok"));
+        CloudHttpClient client;
+        client.Metrics().SetEnabled(true);
+        std::vector<int> waits;
+        auto r = client.Execute(post(s.Url(), HttpIdempotency::kNonIdempotent), Recording(waits));
+        Check("POST + reset after sending: one attempt", s.Requests(), 1);
+        Check("POST + reset after sending: no wait", (long long)waits.size(), 0);
+        Check("POST + reset after sending: status", r.status, 0);
+        Check("POST + reset after sending: attempts reported", r.attempts, 1);
+        CheckTrue("POST + reset after sending: message says why",
+                  Contains(r.StatusLine(), "not retried: POST is not idempotent"), r.StatusLine());
+        CheckTrue("POST + reset after sending: message keeps the transport error",
+                  Contains(r.StatusLine(), "receiving data"), r.StatusLine());
+        auto m = client.Metrics().Snapshot();
+        Check("POST + reset after sending: retry avoided counted", m.retry_stopped_not_idempotent,
+              1);
+        Check("POST + reset after sending: no retry counted", m.retries, 0);
+        bool listed = false;
+        for (auto& kv : m.Flatten())
+            listed = listed || kv.first == "retry_stopped_not_idempotent_total";
+        CheckTrue("retry_stopped_not_idempotent_total is always in the snapshot", listed);
+    }
+    {
+        ResettingServer s(1, Response(200, "", "ok"));
+        std::vector<int> waits;
+        auto r = Get(s.Url(), Recording(waits));
+        Check("GET + reset: retried", s.Requests(), 2);
+        Check("GET + reset: status", r.status, 200);
+        Check("GET + reset: attempts reported", r.attempts, 2);
+    }
+    {
+        ResettingServer s(1, Response(202, "", ""));
+        CloudHttpClient client;
+        std::vector<int> waits;
+        HttpRequest r;
+        r.method = "PUT";
+        r.url = s.Url("/v1/upload/chunk?session=a&offset=0");
+        r.body = "abc";
+        r.idempotency = HttpIdempotency::kIdempotent;
+        auto resp = client.Execute(r, Recording(waits));
+        Check("PUT declared idempotent + reset: retried", s.Requests(), 2);
+        Check("PUT declared idempotent + reset: status", resp.status, 202);
+    }
+    {
+        // Nothing listens: the request never reached a server.
+        const std::string url = "http://127.0.0.1:" + std::to_string(RefusedPort()) + "/x";
+        CloudHttpClient client;
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        auto r = client.Execute(post(url, HttpIdempotency::kNonIdempotent), p);
+        Check("POST + connection refused: retried", (long long)waits.size(), p.max_retries);
+        Check("POST + connection refused: attempts reported", r.attempts, p.max_retries + 1);
+        CheckTrue("POST + connection refused: not stopped for idempotency",
+                  !Contains(r.StatusLine(), "not idempotent"), r.StatusLine());
+    }
+    {
+        // 429 and 503 are answers: the server says it did not do the work.
+        ScriptedServer s({Response(503, "Retry-After: 1\r\n", "busy"),
+                          Response(429, "Retry-After: 1\r\n", "slow down"),
+                          Response(200, "", "ok")});
+        CloudHttpClient client;
+        std::vector<int> waits;
+        auto r = client.Execute(post(s.Url(), HttpIdempotency::kNonIdempotent), Recording(waits));
+        Check("POST + 503, 429: retried", s.Requests(), 3);
+        Check("POST + 503, 429: status", r.status, 200);
+    }
+    {
+        // A 500, 502 or 504 may come after the server acted.
+        ScriptedServer s({Response(500, "", "boom"), Response(200, "", "ok")});
+        CloudHttpClient client;
+        std::vector<int> waits;
+        auto r = client.Execute(post(s.Url(), HttpIdempotency::kNonIdempotent), Recording(waits));
+        Check("POST + 500: not retried", s.Requests(), 1);
+        Check("POST + 500: last response kept", r.status, 500);
+        CheckTrue("POST + 500: body kept", r.body == "boom", r.body);
+        CheckTrue("POST + 500: message says why", Contains(r.StatusLine(), "not idempotent"),
+                  r.StatusLine());
+    }
+    {
+        // Undeclared requests keep the old policy until their backend is
+        // classified (the cloud providers).
+        ResettingServer s(1, Response(200, "", "ok"));
+        CloudHttpClient client;
+        std::vector<int> waits;
+        auto r = client.Execute(post(s.Url(), HttpIdempotency::kUnspecified), Recording(waits));
+        Check("undeclared POST + reset: retried as before", s.Requests(), 2);
+        Check("undeclared POST + reset: status", r.status, 200);
     }
 
     // ── ReadRange checks that a 206 is the range it asked for (#58) ──────────

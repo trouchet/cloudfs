@@ -180,6 +180,12 @@ jobs:
           export CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
           test -n "$CLOUDFS_EXTENSION"
           python test/test_suite.py
+      # A lost response to a VFS write is not replayed when the write is not
+      # idempotent (#88); the test needs the extension built above.
+      - name: Run the idempotency integration test
+        run: |
+          export CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
+          python -m unittest benchmarks.tests.test_idempotency_integration -v
 
   # End-to-end tests through sftp:// against an unprivileged OpenSSH server that
   # the suite starts on a loopback port with throwaway keys (no credentials).
