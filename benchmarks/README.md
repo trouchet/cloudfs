@@ -2,8 +2,8 @@
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
 this directory currently holds the dataset generators, the runner, the
-comparison paths L0 and L2 with their reference workloads, the aggregator and
-the Markdown report.
+comparison paths L0, L1 and L2 with their reference workloads, the aggregator
+and the Markdown report.
 
 ## Datasets
 
@@ -77,10 +77,11 @@ python -m benchmarks run --scenario default --profile standard --workload noop \
 The configuration is TOML (`benchmarks/runner/default.toml`, read with the
 standard `tomllib`, so Python 3.11 or later). A profile sets `warmup` (run and
 discarded) and `samples` (measured, each one recorded); a scenario sets
-`concurrency` (only 1 until BENCH-009A), `threads`, `cache_state` (`cold` or
-`warm`) and a `params` table passed to the workload. `[defaults]` names the
-scenario and profile used when the command line does not. Every configuration
-error names the invalid key, e.g. `profiles.smoke.samples: must be >= 1`.
+`concurrency` (always 1; concurrent workers are the `load` table of W5),
+`threads`, `cache_state` (`cold` or `warm`) and a `params` table passed to the
+workload. `[defaults]` names the scenario and profile used when the command line
+does not. Every configuration error names the invalid key, e.g.
+`profiles.smoke.samples: must be >= 1`.
 
 A workload subclasses `benchmarks.runner.workload.Workload`, sets a unique `id`,
 implements `setup`, `run_sample` (the only timed call), `verify` (returns a
@@ -92,7 +93,8 @@ Each run writes `results/<run-id>/`:
 - `run.json`: run ID, benchmark version, CloudFS commit SHA (and whether the
   checkout had uncommitted changes), Python, DuckDB and CloudFS versions,
   scenario, profile, workload, concurrency, threads, cache state, iteration
-  counts, start and end times, and `status`.
+  counts, start and end times, `status`, and `load` (the levels and settings of
+  a W5 run, null otherwise).
 
 - `samples.jsonl`: one line per measured iteration, with its duration in
   nanoseconds, its integrity check and the workload's metrics, plus the resource
@@ -109,12 +111,13 @@ Each run writes `results/<run-id>/`:
   agent binary versions or SHA-256. A value this platform cannot provide is
   `null` and `unavailable` says why. The agent token is never written.
 
-`run.json` and `samples.jsonl` follow `benchmarks/schema/result-1.1.json` (runs
-written with 1.0 are still read). `status` is `running` until the run ends, so a
-killed run is never taken for a finished one. A run is `invalid` when any
-iteration fails its integrity check, the run is interrupted or the workload
-raises. Exit status: 0 valid, 1 invalid, 2 configuration or usage error, 130
-interrupted. Anything that aggregates results must read runs through
+`run.json` and `samples.jsonl` (and `ops.jsonl` of a W5 run) follow
+`benchmarks/schema/result-1.2.json` (runs written with 1.0 and 1.1 are still
+read). `status` is `running` until the run ends, so a killed run is never taken
+for a finished one. A run is `invalid` when any iteration fails its integrity
+check, the run is interrupted or the workload raises. Exit status: 0 valid, 1
+invalid, 2 configuration or usage error, 130 interrupted. Anything that
+aggregates results must read runs through
 `benchmarks.runner.results.load_for_aggregation`, which refuses every run that
 is not `valid` and complete.
 
@@ -163,7 +166,7 @@ a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
 workload that sets `needs_extension = True` refuses to start unless
 `$CLOUDFS_EXTENSION` or a build of the checkout exists.
 
-### Access paths (L0 and L2)
+### Access paths (L0, L1 and L2)
 
 The cost of the CloudFS abstraction is measured by running the same workload on
 the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
@@ -173,7 +176,24 @@ the same dataset through several *access paths* (`benchmarks/paths.py`, RFC
   the extension;
 - `cloudfs-vfs` (L2): DuckDB with the CloudFS extension reads `vfs://` from the
   run's agent (topology `vfs-local` or `vfs-remote`), which must serve the
-  dataset at its root.
+  dataset at its root;
+- `raw-http` (L1): direct HTTP to the same agent (`benchmarks/transport.py`,
+  `http.client`, `GET /v1/stat` and `GET /v1/read` with the bearer token), with
+  no DuckDB and no CloudFS, so the cost of the transport and the agent alone. It
+  has no SQL engine and runs only `full-transfer`, streaming the file into
+  SHA-256; it never retries nor caches;
+- `download-then-local` (L1+L0): downloads each file the sample reads through L1
+  into the run's temporary directory, again in every sample, then runs the same
+  SQL on the copy with a local DuckDB. Its samples record `download_ms`,
+  `sql_ms` (from the end of the download to the end of the sample) and
+  `total_ms` (the whole sample), so `total_ms >= download_ms + sql_ms`. It reads
+  whole files only: the W1 listings and globs do not run on it.
+
+Both L1 paths record their own HTTP counts in `http_metrics`, in the shape of
+`cloudfs_metrics_snapshot()` (requests, attempts, bytes received, range
+requests), so `bytes_received`, MiB/s and `transfer_fraction` are derived as on
+L2. The token is sent in the `Authorization` header only and is written to no
+result file.
 
 L0 reads the scenario's `dataset`, so a `vfs-remote` run also needs a local copy
 of the dataset the remote agent serves; the manifest check below proves they are
@@ -185,6 +205,9 @@ python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke
 # a scenario with topology = "vfs-local" and dataset = "/tmp/smoke", then:
 python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
     --workload parquet-full-scan --path local,cloudfs-vfs
+# L0, L1, L2 and download-then-local side by side:
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload full-transfer --path local,raw-http,cloudfs-vfs,download-then-local
 ```
 
 `--dataset <dir>` replaces the scenario's `dataset`, so the bundled scenarios
@@ -238,10 +261,11 @@ the folder); on L2 also `http_requests_per_row`, the requests per entry
 discovered. With `cache_state = "cold"`, each `ls()` of a folder of N entries
 makes ceil(N / 1000) listing requests. Run one folder per run to separate the
 results by depth and size. Only the glob patterns the code supports today are
-used (a last-segment `*` and `**`); see #49. Concurrent listings come with
-BENCH-009A.
+used (a last-segment `*` and `**`); see #49. For concurrent listings, run them
+under a W5 `load` table, with `worker_params` to give each worker its own
+folder.
 
-Each sample of a run on paths (result schema 1.1) records:
+Each sample of a run on paths (result schema 1.1 and later) records:
 
 - `path`, `dataset_manifest_sha256` (the dataset's `manifest.json` read through
   that path, `vfs://` included) and `result` (`rows`, `checksum`);
@@ -309,7 +333,7 @@ seed = 1                      # the same seed gives the same choices
 
 [[rules]]
 endpoint = "read"             # /v1/<op> category, a list of them, or "*"
-action = "respond"            # forward | delay | respond
+action = "respond"            # forward | delay | respond | timeout | reset | lose_response
 status = 429                  # 429 or 503
 retry_after = 1
 retry_after_format = "seconds"  # or "http-date"
@@ -331,16 +355,57 @@ host, and the RTT is still measured to the agent itself.
 The run directory gets:
 
 - `faults.json`: the rules file, its SHA-256, the seed, the rules, the proxy and
-  agent URLs, and the counts of requests, `forwarded`, `injected` and `delayed`;
+  agent URLs, and the counts of requests, `forwarded`, `injected`, `delayed`,
+  `pre_processing`, `post_processing`, `resets`, `lost_responses` and
+  `timeouts`;
 - `faults.jsonl`: one line per request received, with its endpoint category, the
-  action (`forwarded` or `injected`), the status returned and the rule that
-  decided;
-- per sample, `faults.requests`, `faults.forwarded`, `faults.injected` and
-  `faults.delayed`. On L2, `faults.requests` equals `http_attempts`: each
+  action (`forwarded` or `injected`), the status returned (the agent's, for a
+  lost response), the rule that decided, the `fault` and its `phase`;
+- per sample, the same counts prefixed with `faults.` (`faults.requests`,
+  `faults.resets`, ...). On L2, `faults.requests` equals `http_attempts`: each
   attempt CloudFS made went through the proxy once. The `faults.` prefix is
   reserved.
 
-Timeouts, connection resets and lost responses come with BENCH-010B.
+#### Network faults
+
+To check that retries are safe, the network faults tell a failure *before* the
+agent processed the request from one *after* it took effect (`phase` in the log,
+`pre_processing` or `post_processing`):
+
+| `action`        | Phase                 | What the client sees                                                   |
+| --------------- | --------------------- | ---------------------------------------------------------------------- |
+| `reset`         | pre                   | a connection reset; nothing was forwarded                              |
+| `lose_response` | post                  | a connection reset after the agent applied the request                 |
+| `timeout`       | pre (default) or post | no answer for `hold_ms`, then a close; `phase = "post"` forwards first |
+| `respond`       | pre                   | 429 or 503 (above)                                                     |
+
+```toml
+seed = 7
+
+[[rules]]
+endpoint = "upload/finish"
+action = "lose_response"
+count = 1
+
+[[rules]]
+endpoint = "read"
+action = "reset"
+probability = 0.3             # intermittent: the same seed, the same failures
+
+[[rules]]
+endpoint = "stat"
+action = "timeout"
+hold_ms = 5000                # longer than the client's timeout
+phase = "post"
+```
+
+`benchmarks/faultproxy/effects.py` checks the agent's directory after the
+writes: `check(root, {path: Expected})` reports each file `missing`,
+`duplicated` (its content written twice, or a second copy), `corrupted` (any
+other size or SHA-256) or `unexpected`. `test_faultproxy_network.py` uses it to
+show that a lost `/v1/upload/finish` answer leaves the file whole or absent,
+never duplicated or cut, and that a lost `/v1/upload/chunk` answer is replayed
+into a byte-identical file. Changing the retry policy is BENCH-011B (#88).
 
 ### W3: sequential reads
 
@@ -364,6 +429,210 @@ duration (on L2 the bytes received). On L2, `open_latency_ms` is the mean time
 CloudFS took to open the file (`fs_open` counters); on L0 use
 `time_to_first_row_ms`. CPU and memory are in `resources.json`.
 
+### W4: uploads
+
+Two workloads write one file with `COPY ... TO` on every path: `w4-upload`, a
+sequential upload of exactly `params.size_mib` MiB (default 1; 0 writes an empty
+file) of known content, and `w4-copy-parquet`, a `COPY` of a generated table of
+`params.rows` rows (default 1 000 000) to Parquet. With
+`params.overwrite = true` the destination already exists, larger and with other
+bytes, before each sample. The RFC sizes are 1, 16, 128 and 512 MiB; run the
+larger two by hand.
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload w4-upload --path local,cloudfs-vfs   # params = { size_mib = 128 }
+```
+
+The paths only read the dataset, so the file is written in a scratch folder of
+the dataset, `.bench-w4/<run id>/<path id>/`, removed when the run ends. It
+needs `vfs-local`: after each sample, untimed, the file is read back from the
+local disk (on L2 the agent's `--root`), and the result is its size and SHA-256.
+A sample fails if that is not the expected content, if anything else is left in
+the folder, or, on L2, if CloudFS did not finish exactly one upload or aborted
+one; so an incomplete upload never counts as a success.
+
+Each sample records `file_bytes` and `bytes_written`; `mib_per_second` is the
+bytes sent over the duration (on L2 `bytes_sent`, the snapshot's
+`request_bytes_sent`). On L2 it also records `upload_chunks` and their mean size
+`upload_chunk_bytes` (8 MiB chunks to the agent), `upload_finish_ms` (the
+finish, final chunk included), `upload_finishes` and `upload_aborts`. The peak
+memory of the client and the agent and the peak size of DuckDB's
+`temp_directory`, where CloudFS spools uploads that need their size up front,
+come from the resource sampler (`resources.*`).
+
+### W4: mutations and clean-up
+
+DuckDB has no SQL to move or delete a file, so three workloads reach CloudFS's
+`MoveFile` and `RemoveFile` through the `COPY` that calls them, in the same
+scratch folder (`vfs-local` on L2):
+
+- `w4-move`: `COPY ... TO` with `USE_TMP_FILE` writes `params.size_mib` MiB
+  (default 64 KiB) to a temporary file and moves it over the destination. The
+  origin must be gone and the destination must have the origin's SHA-256; on L2
+  CloudFS must have moved one file.
+- `w4-delete`: `params.files` files (default 16), one per sub-folder, are
+  written before each sample, untimed; a `COPY` of no rows with `PARTITION_BY`
+  and `OVERWRITE` then removes each one. No file may be left; on L2 CloudFS must
+  have removed each. DuckDB removes files, not folders, and no SQL moves or
+  removes a folder.
+- `w4-abort`: a `COPY` whose query fails with `error()` after `params.size_mib`
+  MiB (default 16, more than one 8 MiB chunk), so the upload is aborted after
+  some chunks. The destination must not exist and `residual_files` (files left
+  in the scratch folder, where a session left open shows as a partial file, plus
+  `cloudfs_upload_*` spool files in the client's `temp_directory`) must be 0; on
+  L2 CloudFS must have aborted the upload after at least one chunk and finished
+  none.
+
+On L2 the samples record `moves`, `move_ms`, `removes` and `remove_ms` from the
+metrics snapshot, next to the request counts and, for `w4-abort`,
+`upload_aborts` and `upload_chunks`.
+
+### W5: concurrency (closed loop)
+
+A scenario with a `load` table runs its workload as levels of concurrent workers
+(BENCH-009A, RFC §5 W5). Each worker is a separate process with its own access
+path, so its own DuckDB database, CloudFS caches and HTTP metrics, and repeats
+the workload in a closed loop: its next operation starts when the last one ends.
+Any workload works: reads (`full-transfer`, `w2-*`, `w3-*`), listings (`w1-*`)
+and `w5-write`, below.
+
+```toml
+[scenarios.w5]
+topology = "vfs-local"
+dataset = "/tmp/smoke"
+
+[scenarios.w5.load]
+workers = [1, 2, 4, 8, 16]    # one level each; at most max_workers (default 16, ceiling 64)
+duration_s = 10               # per level; or ops_per_worker = N, or both
+worker_params = [{ dir = "small/flat" }, { dir = "small/deep" }]  # optional, cycled over workers
+
+[scenarios.w5.load.guardrails]
+max_error_rate = 0.05         # once min_ops (default 30) operations are done
+max_p95_ms = 5000             # once 30 operations are done
+max_agent_rss_mib = 1024
+max_worker_rss_mib = 2048
+```
+
+```bash
+python -m benchmarks run --config my.toml --scenario w5 --profile smoke \
+    --workload w2-project-1 --path local,cloudfs-vfs [--workers 1,2,4] [--duration 5]
+python -m benchmarks summarize results/<run-id>
+```
+
+`benchmarks/runner/default.toml` has a `w5-closed` scenario to start from. Each
+level runs once per access path, and each (level, path) is one measurement
+window:
+
+- the workers start, connect, set up and run the profile's `warmup` operations;
+  with `cache_state = "cold"` their CloudFS caches are cleared once, then their
+  metrics are reset, and the window starts for all of them at once;
+- each operation is timed alone and checked (`verify` counts against the
+  window's throughput, not against the operation's latency) and goes to
+  `ops.jsonl` with its worker, its start offset in the window and its outcome:
+  `ok`, `error` (it raised: counted in the failure rate, the run stays valid) or
+  `integrity` (a wrong result: the run is invalid);
+- the window ends with its last operation. `samples.jsonl` gets one sample per
+  level and path: `duration_ns` is the window, `load` says how many workers,
+  operations and failures it had and why it ended (`duration`, `ops`,
+  `guardrail`, `timeout`), `http_metrics` is the sum of the workers' snapshots
+  over the whole window (not one query), and the metrics are `ops_per_second`,
+  `error_rate`, `latency_ms_p50` (`p95` only with 30 operations, `p99` with
+  100), the bytes and requests of the window, and the resources of every
+  process: `resources.runner.*`, `resources.agent.*`, `resources.worker-N.*` and
+  their sum, `resources.workers.*`.
+
+Guardrails are checked every `guard_interval_ms` (default 250) during a level
+and once at its end. One that trips stops the workers at once, no level above it
+runs, and the run is recorded with a reason such as
+`blocked: level 3 (8 workers) on cloudfs-vfs: p95 latency 812.0 ms > max_p95_ms 500 after 412 operations`;
+`summarize` classifies it `blocked`. A level that does not end within
+`timeout_s` (default `duration_s` + 60) is stopped the same way, and workers
+that do not leave within `stop_grace_s` are terminated, then killed, so a run
+always ends. A worker that cannot start (within `start_timeout_s`) fails the
+run. With only `duration_s`, a worker stops after 100000 operations anyway.
+
+`summary.json` has a `load` section, for a valid run and for a blocked one (the
+levels it ran, so the curve up to the guardrail stays visible): per level and
+path, `ops_per_s`, `speedup` over the first level, the
+`marginal_ops_per_s_per_worker` gained since the previous level, `error_rate`,
+the latency statistics, `by_op` and the resources per process. `summarize`
+prints the same as a table, followed by the fixed limitation text that comes
+with every W5 result: what a level observes is a limit of the environment and
+topology recorded with the run, never a quota of CloudFS, the agent or a cloud
+provider.
+
+`w5-write` writes one CSV of `params.rows` rows (default 1000) per operation
+with `COPY ... TO` through the path, under `.bench-w5/<run-id>/` of the dataset
+root, in a folder per worker (`params.layout = "per-worker"`, default) or all in
+one (`"shared"`), reads it back and compares its SHA-256 with the same `COPY`
+written locally. The files are removed when the run ends, except on a
+`vfs-remote` agent; a killed run can leave `.bench-w5/` behind, which the
+dataset check then reports as an extra folder.
+
+### W5: arrival rate, mixed workloads and saturation (open loop)
+
+A closed loop hides queues: a slow system just receives fewer requests, and the
+wait a real client would have had never shows (*coordinated omission*). With
+`mode = "open"` (BENCH-009B) the operations arrive on a fixed schedule instead,
+whatever the system does:
+
+```toml
+[scenarios.w5-open.load]
+mode = "open"
+rates = [10, 20, 40, 80]   # operations per second, one level each
+pool = 8                   # worker processes that serve them (default 8)
+duration_s = 10            # each level schedules round(rate * duration_s) operations
+rate_tolerance = 0.1       # default
+slo_p95_ms = 250           # for the saturation analysis (default: guardrails.max_p95_ms)
+```
+
+Operation k of a level is scheduled `k / rate` seconds after the start of the
+window (uniform arrivals, the same on every run). The workers of the pool take
+them in order from one shared queue; a worker that takes one early waits for its
+time, one that takes it late starts at once. Each operation's latency is
+measured from its **scheduled** time:
+`latency_ns = offset_ns - scheduled_offset_ns + duration_ns` in `ops.jsonl`, so
+above capacity the queue shows in the latency. A level ends when its whole
+schedule is served (or a guardrail or `timeout_s` stops it, as in the closed
+loop; far above capacity, the p95 guardrail stops a level long before its queue
+drains). Its sample records `target_rate`, `achieved_rate` (operations completed
+over `max(duration_s, window)`), `rate_respected` (1 when the achieved rate is
+within `rate_tolerance` of the target, the documented tolerance), and
+`start_lag_ms_*`, how late operations started.
+
+A `mix` table, in either mode, runs several workloads in one level with the
+workload `w5-mix`; each operation's type is drawn from the weights with a seeded
+generator (`seed`, default 1), so two runs draw the same sequence:
+
+```toml
+[scenarios.w5-open.load.mix]
+w2-project-1 = 0.7
+w1-ls = 0.2
+w5-write = 0.1
+```
+
+```bash
+python -m benchmarks run --config my.toml --scenario w5-open --workload w5-mix \
+    --path local,cloudfs-vfs [--rates 10,20,40] [--duration 5]
+```
+
+Every operation records its type (`op` in `ops.jsonl`); a mixed level's sample
+has `op.<type>.ops`, `op.<type>.error_rate` and `op.<type>.latency_ms_*`, and
+the summary's `by_op` the same per level, so the effect of one operation type on
+the others shows as the load grows. Each type must return the same logical
+result on every path and level.
+
+The summary's `load.saturation` analyses the levels of each path: `sustainable`
+is the highest level that met the p95 SLO, the `max_error_rate` guardrail and,
+in an open loop, its rate within the tolerance; `saturated_at` is the first that
+did not, with why; `marginal` is the throughput gained between consecutive
+levels, per operation per second offered (1.0 while the system keeps up) or, in
+a closed loop, per worker added. A level with fewer than 30 operations has no
+p95: it is listed in `not_judged`, neither sustainable nor saturated.
+`summarize` prints it under the table. Like every W5 result, it describes the
+environment and topology recorded with the run, not a quota.
+
 ## Summaries
 
 ```bash
@@ -371,7 +640,7 @@ python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 ```
 
 writes `results/<run-id>/summary.json` (schema
-`benchmarks/schema/summary-1.1.json`). Every run gets a summary with a
+`benchmarks/schema/summary-1.3.json`). Every run gets a summary with a
 `classification`:
 
 - `valid`: the run passes `load_for_aggregation`, and only then is it
