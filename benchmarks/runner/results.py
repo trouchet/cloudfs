@@ -29,6 +29,8 @@ from benchmarks.runner import BENCHMARK_VERSION, schema
 
 RUN_FILE = "run.json"
 SAMPLES_FILE = "samples.jsonl"
+# One line per operation of a W5 load run (BENCH-009A); absent otherwise.
+OPS_FILE = "ops.jsonl"
 SCHEMA_VERSION = schema.SCHEMA_VERSION
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -160,6 +162,43 @@ def load_run(run_dir):
     return run, samples
 
 
+def load_ops(run_dir):
+    """The operations of a load run (``ops.jsonl``), as stored; [] when there is none."""
+    ops = []
+    try:
+        f = open(os.path.join(run_dir, OPS_FILE), encoding="utf-8")
+    except FileNotFoundError:
+        return ops
+    with f:
+        for line in f:
+            if line.strip():
+                ops.append(json.loads(line))
+    return ops
+
+
+def _ops_problems(run_dir, run, samples):
+    """What is wrong with ops.jsonl of a load run: schema, ownership, and counts per sample."""
+    try:
+        ops = load_ops(run_dir)
+    except (OSError, ValueError) as e:
+        return [f"{OPS_FILE} unreadable: {e}"]
+    problems = []
+    counts = {}
+    for n, op in enumerate(ops):
+        problems += [f"{OPS_FILE} line {n + 1} {e}" for e in schema.result_errors(op, "op")]
+        if op.get("run_id") != run.get("run_id"):
+            problems.append(f"{OPS_FILE} line {n + 1}: run_id {op.get('run_id')!r} is not this run's")
+        counts[op.get("sample")] = counts.get(op.get("sample"), 0) + 1
+    for sample in samples:
+        expected = (sample.get("load") or {}).get("ops")
+        if counts.get(sample.get("index"), 0) != expected:
+            problems.append(
+                f"sample {sample.get('index')} counts {expected} operations, {OPS_FILE} has "
+                f"{counts.get(sample.get('index'), 0)}"
+            )
+    return problems
+
+
 def load_for_aggregation(run_dir):
     """``(run, samples)`` of a run that may be aggregated; raise InvalidRunError otherwise.
 
@@ -201,6 +240,8 @@ def load_for_aggregation(run_dir):
             f"{len(samples)} samples in samples.jsonl, run.json planned {run.get('samples_planned')} "
             f"and recorded {run.get('samples_recorded')}"
         )
+    if run.get("load") is not None:
+        problems += _ops_problems(run_dir, run, samples)
     if problems:
         raise InvalidRunError(run_dir, problems)
     return run, samples

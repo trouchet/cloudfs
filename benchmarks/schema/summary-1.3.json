@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/trouchet/cloudfs/benchmarks/schema/summary-1.3.json",
+  "title": "CloudFS benchmark run summary, schema version 1.3",
+  "description": "summary.json, written next to run.json by `python -m benchmarks summarize`. Statistics are present only when the run is classified 'valid' (aggregated is true). Any new field means a new schema version. 1.1 adds by_path (BENCH-005A). 1.2 adds load, the per-level view of a W5 load run (BENCH-009A). 1.3 adds the open loop's achieved_rate and rate_respected of each level and load.saturation (BENCH-009B).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "kind", "run_id", "workload_id", "scenario", "profile", "generated_at",
+    "classification", "reasons", "aggregated", "samples", "duration_ns", "metrics", "throughput", "by_path", "load"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.3"},
+    "kind": {"const": "summary"},
+    "run_id": {"description": "null when run.json is unreadable.", "type": ["string", "null"]},
+    "workload_id": {"type": ["string", "null"]},
+    "scenario": {"type": ["string", "null"]},
+    "profile": {"type": ["string", "null"]},
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$"
+    },
+    "classification": {
+      "description": "valid: aggregated. invalid: integrity failure or unreadable/invalid result files. failed: workload error, interruption or a run that never finished. blocked: stopped by a guardrail.",
+      "enum": ["valid", "invalid", "failed", "blocked"]
+    },
+    "reasons": {"description": "Why the run is not valid; empty when it is.", "type": "array", "items": {"type": "string"}},
+    "aggregated": {"type": "boolean"},
+    "samples": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["planned", "recorded", "passed", "failed", "error_rate"],
+      "properties": {
+        "planned": {"type": ["integer", "null"], "minimum": 1},
+        "recorded": {"type": "integer", "minimum": 0},
+        "passed": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "error_rate": {"description": "failed / recorded; null with no samples.", "type": ["number", "null"], "minimum": 0}
+      }
+    },
+    "by_path": {
+      "description": "For a run on access paths: duration_ns, metrics and throughput of each path, computed over that path's samples only; the top-level duration_ns and throughput are then null and metrics empty, so paths are never mixed. null for a run without paths or not aggregated.",
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["duration_ns", "metrics", "throughput"],
+            "properties": {
+              "duration_ns": {"$ref": "#/$defs/stats"},
+              "metrics": {"type": "object", "additionalProperties": {"$ref": "#/$defs/stats"}},
+              "throughput": {"$ref": "#/$defs/throughput"}
+            }
+          }
+        }
+      ]
+    },
+    "duration_ns": {"description": "Statistics of run_sample wall time; null when not aggregated.", "oneOf": [{"type": "null"}, {"$ref": "#/$defs/stats"}]},
+    "metrics": {"description": "Statistics per workload metric, over the samples that recorded it.", "type": "object", "additionalProperties": {"$ref": "#/$defs/stats"}},
+    "throughput": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/throughput"}]},
+    "load": {
+      "description": "For a W5 load run classified valid or blocked: one entry per level and path, in the order they ran, so the curve up to a guardrail stays visible (a blocked run is still not aggregated). The top-level duration_ns and throughput are then null and metrics empty: levels are never mixed into one statistic. null otherwise.",
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "limitation", "stopped", "levels", "saturation"],
+          "properties": {
+            "mode": {"enum": ["closed", "open"]},
+            "limitation": {"description": "Fixed text: what an observed limit is, and that it is not a quota.", "type": "string"},
+            "stopped": {"type": ["string", "null"]},
+            "levels": {"type": "array", "items": {"$ref": "#/$defs/level"}},
+            "saturation": {
+              "description": "Per access path ('-' without paths): the highest level that met the p95 SLO, the error-rate guardrail and (open loop) its target rate within the tolerance; the first that did not, and why; and the marginal gain between levels.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["by_path"],
+              "properties": {"by_path": {"type": "object", "additionalProperties": {"$ref": "#/$defs/saturation"}}}
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workers", "target_rate", "ops_per_s", "p95_ms"],
+      "properties": {
+        "workers": {"type": "integer", "minimum": 1},
+        "target_rate": {"type": ["number", "null"]},
+        "ops_per_s": {"description": "Achieved rate (open loop) or throughput (closed loop).", "type": ["number", "null"]},
+        "p95_ms": {"type": ["number", "null"]}
+      }
+    },
+    "saturation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slo_p95_ms", "max_error_rate", "rate_tolerance", "sustainable", "saturated_at", "not_judged", "marginal"],
+      "properties": {
+        "slo_p95_ms": {"description": "The scenario's slo_p95_ms, or the p95 guardrail; null when neither is set.", "type": ["number", "null"]},
+        "max_error_rate": {"type": ["number", "null"]},
+        "rate_tolerance": {"type": ["number", "null"]},
+        "sustainable": {"description": "The highest level that met every criterion; null when none did.", "oneOf": [{"type": "null"}, {"$ref": "#/$defs/point"}]},
+        "saturated_at": {
+          "description": "The first level that missed a criterion, with why; null when none did.",
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["workers", "target_rate", "ops_per_s", "p95_ms", "why"],
+              "properties": {
+                "workers": {"type": "integer", "minimum": 1},
+                "target_rate": {"type": ["number", "null"]},
+                "ops_per_s": {"type": ["number", "null"]},
+                "p95_ms": {"type": ["number", "null"]},
+                "why": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          ]
+        },
+        "not_judged": {
+          "description": "Levels with too few operations for a p95 (30): neither sustainable nor saturated.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["workers", "target_rate", "ops_per_s", "p95_ms", "why"],
+            "properties": {
+              "workers": {"type": "integer", "minimum": 1},
+              "target_rate": {"type": ["number", "null"]},
+              "ops_per_s": {"type": ["number", "null"]},
+              "p95_ms": {"type": ["number", "null"]},
+              "why": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "marginal": {
+          "description": "Between consecutive levels: achieved ops/s gained per ops/s offered (open loop) or per worker added (closed loop).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to", "gain"],
+            "properties": {
+              "from": {"type": ["number", "null"]},
+              "to": {"type": ["number", "null"]},
+              "gain": {"type": ["number", "null"]}
+            }
+          }
+        }
+      }
+    },
+    "level": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "level", "path", "workers", "target_rate", "achieved_rate", "rate_respected", "ended_by", "stop_reason", "ops", "ops_failed", "integrity_failures",
+        "error_rate", "window_s", "ops_per_s", "speedup", "marginal_ops_per_s_per_worker", "latency_ms", "by_op",
+        "resources", "metrics"
+      ],
+      "properties": {
+        "level": {"type": "integer", "minimum": 0},
+        "path": {"type": ["string", "null"]},
+        "workers": {"type": "integer", "minimum": 1},
+        "target_rate": {"type": ["number", "null"]},
+        "achieved_rate": {"description": "Open loop: operations completed over max(duration_s, window_s); null in a closed loop.", "type": ["number", "null"], "minimum": 0},
+        "rate_respected": {"description": "Open loop: achieved_rate within rate_tolerance of target_rate; null in a closed loop.", "type": ["boolean", "null"]},
+        "ended_by": {"enum": ["duration", "ops", "guardrail", "timeout"]},
+        "stop_reason": {"type": ["string", "null"]},
+        "ops": {"type": "integer", "minimum": 0},
+        "ops_failed": {"type": "integer", "minimum": 0},
+        "integrity_failures": {"type": "integer", "minimum": 0},
+        "error_rate": {"description": "ops_failed / ops; null without operations.", "type": ["number", "null"], "minimum": 0},
+        "window_s": {"type": "number", "minimum": 0},
+        "ops_per_s": {"description": "ops / window_s.", "type": ["number", "null"], "minimum": 0},
+        "speedup": {"description": "ops_per_s over that of the first level of the same path.", "type": ["number", "null"]},
+        "marginal_ops_per_s_per_worker": {"description": "Throughput gained per worker added since the previous level of the same path; null for the first.", "type": ["number", "null"]},
+        "latency_ms": {"description": "Latency of the level's operations; null without operations.", "oneOf": [{"type": "null"}, {"$ref": "#/$defs/stats"}]},
+        "by_op": {
+          "description": "The same, per operation type.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ops", "ops_failed", "error_rate", "ops_per_s", "latency_ms"],
+            "properties": {
+              "ops": {"type": "integer", "minimum": 0},
+              "ops_failed": {"type": "integer", "minimum": 0},
+              "error_rate": {"type": ["number", "null"], "minimum": 0},
+              "ops_per_s": {"type": ["number", "null"], "minimum": 0},
+              "latency_ms": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/stats"}]}
+            }
+          }
+        },
+        "resources": {
+          "description": "Per process (runner, agent, worker-N, and workers: their sum, or the largest for peaks): the resource metrics of the window.",
+          "type": "object",
+          "additionalProperties": {"type": "object", "additionalProperties": {"type": "number"}}
+        },
+        "metrics": {"description": "The level sample's other metrics (HTTP, bytes, rows).", "type": "object", "additionalProperties": {"type": "number"}}
+      }
+    },
+    "throughput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["iterations_per_s", "metrics_per_s"],
+      "properties": {
+        "iterations_per_s": {"type": ["number", "null"], "minimum": 0},
+        "metrics_per_s": {"type": "object", "additionalProperties": {"type": ["number", "null"]}}
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n", "mean", "median", "mad", "min", "max", "p50", "p95", "p99", "omitted"],
+      "properties": {
+        "n": {"description": "Number of values the statistics were computed from.", "type": "integer", "minimum": 1},
+        "mean": {"type": "number"},
+        "median": {"type": "number"},
+        "mad": {"description": "Median absolute deviation from the median, unscaled.", "type": "number", "minimum": 0},
+        "min": {"type": "number"},
+        "max": {"type": "number"},
+        "p50": {"type": "number"},
+        "p95": {"description": "null below 30 values.", "type": ["number", "null"]},
+        "p99": {"description": "null below 100 values.", "type": ["number", "null"]},
+        "omitted": {"description": "Percentile name -> why it is null.", "type": "object", "additionalProperties": {"type": "string"}}
+      }
+    }
+  }
+}

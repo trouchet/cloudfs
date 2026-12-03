@@ -18,6 +18,21 @@ A rules file is TOML::
     action = "delay"
     delay_ms = 100                 # then forwarded
 
+    [[rules]]
+    endpoint = "upload/finish"
+    action = "lose_response"       # forwarded; the agent's answer is replaced by a reset
+
+    [[rules]]
+    endpoint = "read"
+    action = "reset"               # the connection is reset; the agent never sees it
+    probability = 0.3              # intermittent, reproducible from the seed
+
+    [[rules]]
+    endpoint = "stat"
+    action = "timeout"             # no answer for hold_ms, then the connection is closed
+    hold_ms = 5000                 # longer than the client's timeout
+    phase = "pre"                  # pre (default): not forwarded; post: forwarded first
+
 The first rule that matches a request and still applies decides; a request no
 rule takes is forwarded.  ``count`` is spent only by the requests the rule
 acts on.  Each rule draws from its own generator seeded with ``(seed, rule
@@ -25,8 +40,25 @@ index)``, in arrival order, so a sequential client sees the same decisions on
 every run with the same seed.
 
 ``respond`` answers before the agent sees the request: it models a server that
-refused the work (RFC 9110 §15.5.30 and §15.6.4).  Timeouts, resets and lost
-responses after forwarding are BENCH-010B.
+refused the work (RFC 9110 §15.5.30 and §15.6.4).
+
+The network faults (BENCH-010B) tell a failure *before* processing, which the
+agent never saw, from one *after* it, whose effect already took place:
+
+``reset`` (pre-processing)
+    The connection is reset (RST) as soon as the request line and headers are
+    read; nothing is forwarded.
+``lose_response`` (post-processing)
+    The request is forwarded and the agent's whole answer read, then the
+    client's connection is reset instead of passing it on.
+``timeout``
+    Nothing is answered for ``hold_ms``, then the connection is closed; a
+    client whose timeout is shorter gives up first.  With ``phase = "pre"``
+    (the default) the request is not forwarded; with ``phase = "post"`` it is
+    forwarded and the answer withheld.
+
+Every decision carries its phase (``pre_processing``, ``post_processing``, or
+None for a request forwarded and answered normally) and the proxy logs it.
 """
 
 import dataclasses
@@ -35,7 +67,8 @@ import threading
 import tomllib
 import urllib.parse
 
-ACTIONS = ("forward", "delay", "respond")
+ACTIONS = ("forward", "delay", "respond", "timeout", "reset", "lose_response")
+PHASES = {"pre": "pre_processing", "post": "post_processing"}
 STATUSES = (429, 503)
 RETRY_AFTER_FORMATS = ("seconds", "http-date")
 _RULE_KEYS = {
@@ -47,6 +80,8 @@ _RULE_KEYS = {
     "count",
     "probability",
     "delay_ms",
+    "hold_ms",
+    "phase",
 }
 
 
@@ -60,12 +95,14 @@ def endpoint_category(target):
 
 @dataclasses.dataclass(frozen=True)
 class Decision:
-    action: str  # forward | respond
+    action: str  # forward | respond | timeout | reset | lose_response
     rule: int = None  # index of the rule that decided, None when no rule did
     delay_ms: int = 0
     status: int = None
     retry_after: int = None
     retry_after_format: str = "seconds"
+    hold_ms: int = 0
+    phase: str = None  # pre_processing | post_processing | None (no fault)
 
 
 @dataclasses.dataclass
@@ -78,6 +115,17 @@ class Rule:
     count: int = None
     probability: float = None
     delay_ms: int = 0
+    hold_ms: int = 0
+    phase: str = None  # "pre" or "post", for timeout
+
+    def decision_phase(self):
+        if self.action in ("respond", "reset"):
+            return PHASES["pre"]
+        if self.action == "lose_response":
+            return PHASES["post"]
+        if self.action == "timeout":
+            return PHASES[self.phase]
+        return None
 
     def describe(self):
         out = {"endpoint": list(self.endpoints) if len(self.endpoints) > 1 else self.endpoints[0]}
@@ -89,6 +137,9 @@ class Rule:
             out["retry_after_format"] = self.retry_after_format
         if self.action == "delay":
             out["delay_ms"] = self.delay_ms
+        if self.action == "timeout":
+            out["hold_ms"] = self.hold_ms
+            out["phase"] = self.phase
         return out
 
 
@@ -133,6 +184,17 @@ def _rule(data, where):
         rule.delay_ms = _int(data, "delay_ms", where, 0)
     elif "delay_ms" in data:
         raise ValueError(f"{where}.delay_ms: only applies to action \"delay\"")
+    if action == "timeout":
+        if "hold_ms" not in data:
+            raise ValueError(f"{where}.hold_ms: required for action \"timeout\"")
+        rule.hold_ms = _int(data, "hold_ms", where, 0)
+        rule.phase = data.get("phase", "pre")
+        if rule.phase not in PHASES:
+            raise ValueError(f"{where}.phase: must be pre or post, got {rule.phase!r}")
+    else:
+        for key in ("hold_ms", "phase"):
+            if key in data:
+                raise ValueError(f"{where}.{key}: only applies to action \"timeout\"")
     if "count" in data:
         rule.count = _int(data, "count", where, 1)
     if "probability" in data:
@@ -173,7 +235,10 @@ class RuleSet:
                         status=rule.status,
                         retry_after=rule.retry_after,
                         retry_after_format=rule.retry_after_format,
+                        phase=rule.decision_phase(),
                     )
+                if rule.action in ("timeout", "reset", "lose_response"):
+                    return Decision(rule.action, rule=i, hold_ms=rule.hold_ms, phase=rule.decision_phase())
                 return Decision("forward", rule=i, delay_ms=rule.delay_ms)
         return Decision("forward")
 

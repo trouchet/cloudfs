@@ -206,7 +206,20 @@ class ProxyTest(unittest.TestCase):
             [(e["method"], e["endpoint"]) for e in p.log], [(m, rules.endpoint_category(q)) for m, q in sent]
         )
         self.assertEqual([e["seq"] for e in p.log], [0, 1, 2])
-        self.assertEqual(p.counts(), {"requests": 3, "forwarded": 3, "injected": 0, "delayed": 0})
+        self.assertEqual(
+            p.counts(),
+            {
+                "requests": 3,
+                "forwarded": 3,
+                "injected": 0,
+                "delayed": 0,
+                "pre_processing": 0,
+                "post_processing": 0,
+                "resets": 0,
+                "lost_responses": 0,
+                "timeouts": 0,
+            },
+        )
 
     def test_delay_is_applied_before_forwarding(self):
         p = self.start({"rules": [{"endpoint": "stat", "action": "delay", "delay_ms": 200}]})
@@ -234,7 +247,20 @@ class ProxyTest(unittest.TestCase):
         mark = p.mark()
         request(p.url)
         request(p.url)
-        self.assertEqual(p.counts(mark), {"requests": 2, "forwarded": 2, "injected": 0, "delayed": 0})
+        self.assertEqual(
+            p.counts(mark),
+            {
+                "requests": 2,
+                "forwarded": 2,
+                "injected": 0,
+                "delayed": 0,
+                "pre_processing": 0,
+                "post_processing": 0,
+                "resets": 0,
+                "lost_responses": 0,
+                "timeouts": 0,
+            },
+        )
 
     def test_only_a_loopback_or_the_configured_endpoint_is_accepted_upstream(self):
         rs = rules.parse({})
@@ -358,7 +384,20 @@ class ProxyScenarioTest(TempDirTest):
         self.assertEqual(recorded["source"], faults)
         self.assertEqual(recorded["seed"], 1)
         self.assertEqual(recorded["rules"][0]["status"], 429)
-        self.assertEqual(recorded["counts"], {"requests": 4, "forwarded": 3, "injected": 1, "delayed": 0})
+        self.assertEqual(
+            recorded["counts"],
+            {
+                "requests": 4,
+                "forwarded": 3,
+                "injected": 1,
+                "delayed": 0,
+                "pre_processing": 1,
+                "post_processing": 0,
+                "resets": 0,
+                "lost_responses": 0,
+                "timeouts": 0,
+            },
+        )
         self.assertEqual([e["action"] for e in log], ["injected", "forwarded", "forwarded", "forwarded"])
         self.assertEqual([s["metrics"]["faults.injected"] for s in samples], [1, 0])
         self.assertEqual([s["metrics"]["faults.requests"] for s in samples], [2, 2])
