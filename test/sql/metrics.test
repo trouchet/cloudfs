@@ -26,12 +26,13 @@ SELECT * FROM read_csv('vfs://127.0.0.1:1/data/f.csv');
 IO Error
 
 # Off: nothing was counted.
-query IIII
+query IIIII
 SELECT s LIKE '%"http_requests_total":0,%', s LIKE '%"http_attempts_total":0,%',
-       s LIKE '%"http_transport_errors_total":0,%', s LIKE '%"endpoint_%'
+       s LIKE '%"http_transport_errors_total":0,%', s LIKE '%"endpoint_%',
+       s LIKE '%"fs_glob_total":0,%'
 FROM (SELECT cloudfs_metrics_snapshot() AS s);
 ----
-true	true	true	false
+true	true	true	false	true
 
 statement ok
 SET cloudfs_metrics = true;
@@ -54,6 +55,13 @@ SELECT s LIKE '%"http_requests_total":0,%', s LIKE '%"http_attempts_total":0,%',
 FROM (SELECT cloudfs_metrics_snapshot() AS s);
 ----
 false	false	false	true	true
+
+# The file system operation that failed is counted too: read_csv first asks
+# whether the file exists (#69).
+query I
+SELECT s LIKE '%"fs_glob_total":0,%' FROM (SELECT cloudfs_metrics_snapshot() AS s);
+----
+false
 
 # Reset zeroes every counter and keeps collection on.
 query I

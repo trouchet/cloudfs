@@ -279,7 +279,9 @@ RESET cloudfs_sftp_timeout;
 CloudFS can count the HTTP requests it makes (`vfs://`, `spfs://`, `odfs://`,
 `gdfs://`, `dbxfs://`; not `sftp://`): requests, attempts, statuses, transport
 errors, retries and their waits, bytes, range reads, new connections and
-durations. Counting is off by default and applies to the whole database.
+durations. It also counts the file system operations DuckDB asks for, for every
+scheme (`sftp://` included). Counting is off by default and applies to the whole
+database.
 
 ```sql
 SET cloudfs_metrics = true;          -- start counting (default false)
@@ -308,6 +310,17 @@ SET cloudfs_metrics = false;         -- stop counting; the values stay readable
   `response_bytes_received`, `range_requests_total`, `range_bytes_requested`,
   `range_bytes_received`, `new_connections_total`, `connection_time_us_total`,
   `time_to_first_byte_us_total` and `request_duration_us_total`.
+- File system operations, always present: `fs_<op>_total` (calls, failed ones
+  included) and `fs_<op>_duration_us_total` for each `<op>` of `open`, `read`,
+  `write`, `file_exists`, `directory_exists`, `list_files`, `glob`, `move_file`,
+  `remove_file`, `remove_directory`, `create_directory`, `upload_finish` and
+  `upload_abort`; `fs_read_bytes`, the bytes handed to DuckDB (unlike
+  `response_bytes_received`, which counts what came over the network, headers
+  and JSON included); and `fs_upload_chunks_total`, the upload chunks the server
+  accepted. `upload_finish` counts each upload that was completed or tried to be
+  (on close), `upload_abort` each one given up (a failed write, a failed finish,
+  or the file removed while being written), so a finish that fails is counted
+  under both.
 - These appear only when non-zero (absent means 0): `http_status_<code>_total`,
   `http_transport_errors_curl_<CURLcode>_total`, and per endpoint of the VFS
   agent (`stat`, `read`, `list`, `upload_start`, `upload_chunk`,

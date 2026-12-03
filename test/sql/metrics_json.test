@@ -27,3 +27,23 @@ WHERE k IN ('http_requests_total', 'http_attempts_total', 'http_status_total', '
             'connection_time_us_total', 'time_to_first_byte_us_total', 'request_duration_us_total');
 ----
 17	true
+
+# The CloudFileSystem operations (#69): a count and a duration per operation,
+# the bytes handed to DuckDB and the upload chunks sent, always present.
+query II
+SELECT count(*), bool_and(json_type(cloudfs_metrics_snapshot(), '$.metrics.' || k) = 'UBIGINT')
+FROM (SELECT unnest(json_keys(cloudfs_metrics_snapshot(), '$.metrics')) AS k)
+WHERE k LIKE 'fs\_%' ESCAPE '\';
+----
+28	true
+
+query I
+SELECT count(*)
+FROM (SELECT unnest(json_keys(cloudfs_metrics_snapshot(), '$.metrics')) AS k)
+WHERE k IN ('fs_open_total', 'fs_read_total', 'fs_write_total', 'fs_file_exists_total',
+            'fs_directory_exists_total', 'fs_list_files_total', 'fs_glob_total',
+            'fs_move_file_total', 'fs_remove_file_total', 'fs_remove_directory_total',
+            'fs_create_directory_total', 'fs_upload_finish_total', 'fs_upload_abort_total',
+            'fs_read_bytes', 'fs_upload_chunks_total', 'fs_open_duration_us_total');
+----
+16

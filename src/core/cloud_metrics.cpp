@@ -49,6 +49,28 @@ HttpEndpoint ClassifyEndpoint(const std::string& url) {
     return HttpEndpoint::kOther;
 }
 
+// ─── File system operations ───────────────────────────────────────────────────
+static const char* const kFsOpNames[kFsOpCount] = {
+    "open",
+    "read",
+    "write",
+    "file_exists",
+    "directory_exists",
+    "list_files",
+    "glob",
+    "move_file",
+    "remove_file",
+    "remove_directory",
+    "create_directory",
+    "upload_finish",
+    "upload_abort",
+};
+
+const char* FsOpName(FsOp op) {
+    const auto i = static_cast<size_t>(op);
+    return i < kFsOpCount ? kFsOpNames[i] : "other";
+}
+
 // ─── Duration buckets ─────────────────────────────────────────────────────────
 int64_t DurationBucketUpperUs(size_t b) {
     if (b + 1 >= kDurationBuckets)
@@ -94,6 +116,13 @@ std::vector<std::pair<std::string, int64_t>> HttpMetricsSnapshot::Flatten() cons
     add("connection_time_us_total", connect_us);
     add("time_to_first_byte_us_total", time_to_first_byte_us);
     add("request_duration_us_total", duration_us);
+    for (size_t i = 0; i < kFsOpCount; ++i) {
+        const std::string prefix = std::string("fs_") + kFsOpNames[i] + "_";
+        add(prefix + "total", fs_ops[i].calls);
+        add(prefix + "duration_us_total", fs_ops[i].duration_us);
+    }
+    add("fs_read_bytes", fs_read_bytes);
+    add("fs_upload_chunks_total", fs_upload_chunks);
 
     // Only when non-zero.
     for (size_t code = 0; code < kHttpStatusSlots; ++code)
@@ -180,7 +209,9 @@ void HttpMetrics::Reset() {
                        &retry_after_wait_ms_,
                        &backoff_wait_ms_,
                        &retry_stopped_wait_too_long_,
-                       &retry_stopped_elapsed_})
+                       &retry_stopped_elapsed_,
+                       &fs_read_bytes_,
+                       &fs_upload_chunks_})
         Zero(*c);
     for (auto& c : status_)
         Zero(c);
@@ -193,6 +224,10 @@ void HttpMetrics::Reset() {
         Zero(e.duration_count);
         for (auto& c : e.duration_buckets)
             Zero(c);
+    }
+    for (auto& op : fs_ops_) {
+        Zero(op.calls);
+        Zero(op.duration_us);
     }
 }
 
@@ -236,6 +271,12 @@ HttpMetricsSnapshot HttpMetrics::Snapshot() const {
         for (size_t b = 0; b < kDurationBuckets; ++b)
             to.duration_buckets[b] = Load(from.duration_buckets[b]);
     }
+    for (size_t i = 0; i < kFsOpCount; ++i) {
+        s.fs_ops[i].calls = Load(fs_ops_[i].calls);
+        s.fs_ops[i].duration_us = Load(fs_ops_[i].duration_us);
+    }
+    s.fs_read_bytes = Load(fs_read_bytes_);
+    s.fs_upload_chunks = Load(fs_upload_chunks_);
     return s;
 }
 
@@ -317,6 +358,27 @@ void HttpMetrics::RecordRetryStopped(HttpRetryStop why) {
         return;
     Add(why == HttpRetryStop::kWaitTooLong ? retry_stopped_wait_too_long_ : retry_stopped_elapsed_,
         1);
+}
+
+void HttpMetrics::RecordFsOp(FsOp op, int64_t duration_us) {
+    const auto i = static_cast<size_t>(op);
+    if (!Enabled() || i >= kFsOpCount)
+        return;
+    Add(fs_ops_[i].calls, 1);
+    if (duration_us > 0)
+        Add(fs_ops_[i].duration_us, duration_us);
+}
+
+void HttpMetrics::RecordFsReadBytes(int64_t bytes) {
+    if (!Enabled())
+        return;
+    Add(fs_read_bytes_, bytes);
+}
+
+void HttpMetrics::RecordFsUploadChunk() {
+    if (!Enabled())
+        return;
+    Add(fs_upload_chunks_, 1);
 }
 
 } // namespace duckdb

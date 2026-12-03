@@ -187,6 +187,9 @@ class CloudHttpClient {
     // so a setting changed with SET applies to the next request.  Unset, only
     // Metrics().SetEnabled() decides.
     void SetMetricsSwitch(std::function<bool()> on) { metrics_switch_ = std::move(on); }
+    // Metrics().Enabled() after applying the switch, if there is one: what
+    // decides whether the work about to start is counted.
+    bool MetricsOn();
 
   private:
     static size_t WriteCb(char* p, size_t s, size_t n, void* ud);
@@ -197,8 +200,6 @@ class CloudHttpClient {
 
     bool ShouldRetry(long status, const CloudRetryPolicy& policy);
     int64_t StallTimeoutS() const;
-    // Metrics().Enabled() after applying the switch, if there is one.
-    bool MetricsOn();
 
     std::function<int64_t()> stall_timeout_s_;
     std::function<bool()> metrics_switch_;

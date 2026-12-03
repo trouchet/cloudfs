@@ -24,6 +24,8 @@ using duckdb::CloudHttpClient;
 using duckdb::CloudRetryPolicy;
 using duckdb::DurationBucket;
 using duckdb::DurationBucketUpperUs;
+using duckdb::FsOp;
+using duckdb::FsOpName;
 using duckdb::HttpAttemptSample;
 using duckdb::HttpEndpoint;
 using duckdb::HttpMetrics;
@@ -531,6 +533,64 @@ int main() {
         std::printf("collector overhead per instrumented call (request + attempt), %d calls: "
                     "off %.1f ns, on %.1f ns\n",
                     n, off, on);
+    }
+
+    // ── File system operations (BENCH-001C, #69) ─────────────────────────────
+    {
+        HttpMetrics metrics;
+        // Every fs_ key is there from the start, at 0.
+        auto z = metrics.Snapshot();
+        for (const char* key :
+             {"fs_open_total", "fs_open_duration_us_total", "fs_read_total", "fs_read_bytes",
+              "fs_write_total", "fs_file_exists_total", "fs_directory_exists_total",
+              "fs_list_files_total", "fs_glob_total", "fs_move_file_total", "fs_remove_file_total",
+              "fs_remove_directory_total", "fs_create_directory_total", "fs_upload_finish_total",
+              "fs_upload_abort_total", "fs_upload_chunks_total",
+              "fs_upload_abort_duration_us_total"})
+            Check(std::string("fs: ") + key + " present at 0", Value(z, key), 0);
+
+        // Off: nothing is counted.
+        metrics.RecordFsOp(FsOp::kOpen, 10);
+        metrics.RecordFsReadBytes(100);
+        metrics.RecordFsUploadChunk();
+        Check("fs off: open", Value(metrics.Snapshot(), "fs_open_total"), 0);
+        Check("fs off: read bytes", Value(metrics.Snapshot(), "fs_read_bytes"), 0);
+        Check("fs off: chunks", Value(metrics.Snapshot(), "fs_upload_chunks_total"), 0);
+
+        metrics.SetEnabled(true);
+        metrics.RecordFsOp(FsOp::kOpen, 10);
+        metrics.RecordFsOp(FsOp::kOpen, 5);
+        metrics.RecordFsOp(FsOp::kRead, 7);
+        metrics.RecordFsReadBytes(100);
+        metrics.RecordFsReadBytes(23);
+        metrics.RecordFsOp(FsOp::kUploadFinish, 3);
+        metrics.RecordFsOp(FsOp::kUploadAbort, 4);
+        metrics.RecordFsUploadChunk();
+        metrics.RecordFsUploadChunk();
+        metrics.RecordFsUploadChunk();
+        auto m = metrics.Snapshot();
+        Check("fs: open count", Value(m, "fs_open_total"), 2);
+        Check("fs: open duration", Value(m, "fs_open_duration_us_total"), 15);
+        Check("fs: read count", Value(m, "fs_read_total"), 1);
+        Check("fs: read duration", Value(m, "fs_read_duration_us_total"), 7);
+        Check("fs: read bytes", Value(m, "fs_read_bytes"), 123);
+        Check("fs: finish", Value(m, "fs_upload_finish_total"), 1);
+        Check("fs: abort", Value(m, "fs_upload_abort_total"), 1);
+        Check("fs: chunks", Value(m, "fs_upload_chunks_total"), 3);
+        Check("fs: glob untouched", Value(m, "fs_glob_total"), 0);
+        // Bytes delivered to DuckDB are not HTTP bytes.
+        Check("fs: response bytes untouched", Value(m, "response_bytes_received"), 0);
+        // A negative duration (clock trouble) counts the call, adds no time.
+        metrics.RecordFsOp(FsOp::kGlob, -1);
+        Check("fs: glob counted", Value(metrics.Snapshot(), "fs_glob_total"), 1);
+        Check("fs: glob no time", Value(metrics.Snapshot(), "fs_glob_duration_us_total"), 0);
+        CheckTrue("fs: op name",
+                  std::string(FsOpName(FsOp::kCreateDirectory)) == "create_directory");
+
+        metrics.Reset();
+        for (auto& kv : metrics.Snapshot().Flatten())
+            if (kv.first.rfind("fs_", 0) == 0)
+                Check("fs reset: " + kv.first, kv.second, 0);
     }
 
     if (g_failures) {
