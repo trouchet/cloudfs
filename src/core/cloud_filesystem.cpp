@@ -7,6 +7,7 @@
 #include "duckdb/main/config.hpp"
 
 #include "core/cloud_glob.hpp"
+#include "core/provider_error.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -337,7 +338,9 @@ static std::string DescribeReadError(const CloudFileHandle& h, int64_t off,
                " bytes when opened (" + err + ")";
     if (err.find("HTTP 404") != std::string::npos)
         return file + "was removed while being read (" + err + ")";
-    return "cloudfs read: '" + h.path + "': " + err;
+    // A 401 or 403 says what to do about it, as the other requests do (#64).
+    const std::string hint = CredentialHint(h.backend.SecretType(), HttpStatusOf(err), err);
+    return "cloudfs read: '" + h.path + "': " + err + (hint.empty() ? "" : " \xe2\x80\x94 " + hint);
 }
 
 void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc) {
