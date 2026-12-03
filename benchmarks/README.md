@@ -205,16 +205,66 @@ Each sample of a run on paths (result schema 1.1) records:
   and the snapshot is read after it, both outside the timed call;
 - the metrics `duration_ms`, `time_to_first_row_ms` (until `fetchmany(1)`
   returned), `rows`, `rows_per_second`, `bytes_transferred` and
-  `mib_per_second`, plus `bytes_received` and `http_requests` on L2.
-  `mib_per_second` is `bytes_transferred` over the duration, never the size of
-  the SQL result: on L2 the bytes are the snapshot's `response_bytes_received`;
-  on L0, which transfers nothing, they are the size of the files the sample
-  read, from the manifest.
+  `mib_per_second`, plus `bytes_received`, `http_requests` (logical requests)
+  and `http_attempts` (requests sent, retries included) on L2. `mib_per_second`
+  is `bytes_transferred` over the duration, never the size of the SQL result: on
+  L2 the bytes are the snapshot's `response_bytes_received`; on L0, which
+  transfers nothing, they are the size of the files the sample read, from the
+  manifest.
 
 The run is `invalid` when a path read a manifest other than the validated one or
 when the paths disagree on the row count or checksum of any sample. `run.json`
 records `topology` and `paths`, and `environment.json` where the run ran.
 `summarize` aggregates each path on its own, in `by_path`.
+
+### Fault injection
+
+> For tests and benchmarks only. Results under injected faults measure CloudFS's
+> retry policy, not the capacity or quotas of any server.
+
+A `vfs-local` scenario with a `faults` rules file puts a reverse proxy
+(`benchmarks/faultproxy`, standard library `asyncio`) between CloudFS and the
+agent. Per request, the rules forward it, delay it and then forward it, or
+answer 429 or 503 without forwarding, so the agent never sees it, with or
+without `Retry-After` in seconds or as an HTTP-date:
+
+```toml
+seed = 1                      # the same seed gives the same choices
+
+[[rules]]
+endpoint = "read"             # /v1/<op> category, a list of them, or "*"
+action = "respond"            # forward | delay | respond
+status = 429                  # 429 or 503
+retry_after = 1
+retry_after_format = "seconds"  # or "http-date"
+probability = 0.3             # optional; also count = N
+```
+
+```bash
+python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer \
+    --path cloudfs-vfs [--faults my-rules.toml]
+```
+
+The bundled `vfs-local-proxy` scenario uses
+`benchmarks/faultproxy/examples/throttle.toml`; `--faults` replaces the file
+with another one, for any `vfs-local` scenario. The first rule that matches and
+still applies decides; anything else is forwarded. The proxy only forwards to a
+loopback address or to the VFS endpoint it was configured with, never to another
+host, and the RTT is still measured to the agent itself.
+
+The run directory gets:
+
+- `faults.json`: the rules file, its SHA-256, the seed, the rules, the proxy and
+  agent URLs, and the counts of requests, `forwarded`, `injected` and `delayed`;
+- `faults.jsonl`: one line per request received, with its endpoint category, the
+  action (`forwarded` or `injected`), the status returned and the rule that
+  decided;
+- per sample, `faults.requests`, `faults.forwarded`, `faults.injected` and
+  `faults.delayed`. On L2, `faults.requests` equals `http_attempts`: each
+  attempt CloudFS made went through the proxy once. The `faults.` prefix is
+  reserved.
+
+Timeouts, connection resets and lost responses come with BENCH-010B.
 
 ## Summaries
 

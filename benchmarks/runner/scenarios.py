@@ -19,9 +19,17 @@ A scenario's ``topology`` key selects one:
 
 Either way the workload receives an ``Endpoint`` as ``ctx.endpoint``, and the
 network round-trip time to the agent is measured with ``rtt_pings`` pings.
+
+A ``vfs-local`` scenario with a ``faults`` rules file (the bundled
+``vfs-local-proxy``, or ``--faults``) also starts the fault-injection proxy of
+``benchmarks/faultproxy`` in front of the agent: the endpoint is the proxy's
+URL, the RTT is still measured to the agent itself, and the run directory gets
+``faults.json`` (rules, seed, counts) and ``faults.jsonl`` (one line per
+request with the action applied).  Never use it outside tests and benchmarks.
 """
 
 import dataclasses
+import hashlib
 import json
 import os
 import secrets
@@ -35,6 +43,8 @@ import urllib.parse
 import urllib.request
 
 from benchmarks.datasets import manifest
+from benchmarks.faultproxy import proxy as fault_proxy
+from benchmarks.faultproxy import rules as fault_rules
 
 TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
 DEFAULT_TOKEN_ENV = "CLOUDFS_VFS_TOKEN"
@@ -217,8 +227,15 @@ class VfsLocal:
         self.endpoint = None
         self.rtt = None
         self.exit_status = None
+        self.fault_proxy = None
 
     def start(self):
+        ruleset = None
+        if self.cfg.faults is not None:
+            try:
+                ruleset = fault_rules.load(self.cfg.faults)
+            except ValueError as e:
+                raise PreparationError(f"fault rules: {e}") from e
         self.agent_binary = find_agent(self.workdir)
         root = self.cfg.dataset
         if root is None:
@@ -226,13 +243,21 @@ class VfsLocal:
             os.makedirs(root, exist_ok=True)
         self.agent = AgentProcess(self.agent_binary, os.path.abspath(root), self.workdir)
         version = self.agent.wait_ready()
-        self.endpoint = Endpoint(self.name, self.agent.url, self.agent.token, version, root=self.agent.root)
+        url = self.agent.url
+        if ruleset is not None:
+            self.fault_proxy = fault_proxy.FaultProxy(self.agent.url, ruleset).start()
+            url = self.fault_proxy.url
+        self.endpoint = Endpoint(self.name, url, self.agent.token, version, root=self.agent.root)
         self.rtt = measure_rtt(self.agent.url, self.agent.token, self.cfg.rtt_pings)
         return self.endpoint
 
     def stop(self):
-        if self.agent is not None:
-            self.exit_status = self.agent.stop()
+        try:
+            if self.fault_proxy is not None:
+                self.fault_proxy.stop()
+        finally:
+            if self.agent is not None:
+                self.exit_status = self.agent.stop()
 
 
 class VfsRemote:
@@ -262,6 +287,34 @@ class VfsRemote:
 
     def stop(self):
         pass
+
+
+FAULTS_FILE = "faults.json"
+FAULTS_LOG = "faults.jsonl"
+
+
+def write_fault_files(run_dir, topology):
+    """``faults.json`` and ``faults.jsonl`` of a run through the fault proxy; nothing without one."""
+    proxy = getattr(topology, "fault_proxy", None)
+    if proxy is None:
+        return
+    with open(proxy.ruleset.source, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    doc = {
+        "source": proxy.ruleset.source,
+        "sha256": sha,
+        **proxy.ruleset.describe(),
+        "upstream": proxy.upstream,
+        "proxy_url": proxy.url,
+        "counts": proxy.counts(),
+        "log": FAULTS_LOG,
+    }
+    with open(os.path.join(run_dir, FAULTS_FILE), "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2)
+        f.write("\n")
+    with open(os.path.join(run_dir, FAULTS_LOG), "w", encoding="utf-8") as f:
+        for entry in proxy.log:
+            f.write(json.dumps(entry) + "\n")
 
 
 def open_topology(cfg, workdir):

@@ -5,7 +5,9 @@ measured).  A *scenario* says under which conditions (``concurrency``,
 ``threads``, ``cache_state``), through which ``topology`` (``none``,
 ``vfs-local`` or ``vfs-remote``, see ``scenarios.py``), on which ``dataset``
 and with which workload parameters (``[scenarios.<name>.params]``, passed to
-the workload as they are).  A run
+the workload as they are).  A ``vfs-local`` scenario may name a ``faults`` rules
+file (relative to the configuration file), which puts the fault-injection proxy
+of ``benchmarks/faultproxy`` between CloudFS and the agent.  A run
 selects one of each; ``[defaults]`` names the ones used when the command line
 does not.  See ``default.toml`` next to this module.
 
@@ -37,6 +39,7 @@ _SCENARIO_KEYS = {
     "resource_interval_ms",
     "temp_dir",
     "paths",
+    "faults",
 }
 TOPOLOGIES = ("none", "vfs-local", "vfs-remote")
 # Access paths of benchmarks/paths.py; listed here so the configuration can be
@@ -75,6 +78,9 @@ class RunConfig:
     temp_dir: str = None
     # Access path IDs (BENCH-005A), in the order they alternate; () for none.
     paths: tuple = ()
+    # Fault rules file for the proxy in front of a vfs-local agent (BENCH-010A),
+    # absolute; None for no proxy.
+    faults: str = None
 
 
 def _table(value, key):
@@ -159,7 +165,7 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         topology = table.get("topology", "none")
         if topology not in TOPOLOGIES:
             raise ConfigError(f"{prefix}.topology", f"must be one of {', '.join(TOPOLOGIES)}, got {topology!r}")
-        for key in ("dataset", "endpoint", "token_env", "temp_dir"):
+        for key in ("dataset", "endpoint", "token_env", "temp_dir", "faults"):
             if key in table and not (isinstance(table[key], str) and table[key]):
                 raise ConfigError(f"{prefix}.{key}", f"must be a non-empty string, got {table[key]!r}")
         endpoint = table.get("endpoint")
@@ -168,6 +174,8 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
                 raise ConfigError(f"{prefix}.endpoint", f"must start with http:// or https://, got {endpoint!r}")
         elif endpoint is not None:
             raise ConfigError(f"{prefix}.endpoint", f"only applies to topology 'vfs-remote', not {topology!r}")
+        if "faults" in table and topology != "vfs-local":
+            raise ConfigError(f"{prefix}.faults", f"only applies to topology 'vfs-local', not {topology!r}")
         check_paths(table.get("paths", []), f"{prefix}.paths")
         _int(table, "rtt_pings", prefix, 1, default=10)
         _int(table, "resource_interval_ms", prefix, 1, default=50)
@@ -192,7 +200,16 @@ def parse(data, scenario=None, profile=None, source="<memory>"):
         resource_interval_ms=s.get("resource_interval_ms", 50),
         temp_dir=s.get("temp_dir"),
         paths=tuple(s.get("paths", ())),
+        faults=_relative_to(s.get("faults"), source),
     )
+
+
+def _relative_to(path, source):
+    """``path`` made absolute against the directory of the configuration file ``source``."""
+    if path is None:
+        return None
+    base = os.path.dirname(os.path.abspath(source)) if os.path.isfile(source) else os.getcwd()
+    return os.path.normpath(os.path.join(base, path))
 
 
 def load(path=None, scenario=None, profile=None):
