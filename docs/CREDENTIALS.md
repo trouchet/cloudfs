@@ -84,11 +84,15 @@ Notes:
   tenant.
 - **Use your tenant ID, or `organizations`, for work and school accounts.** The
   default `TENANT_ID` is `common`.
-- A refresh token is issued only when the requested scope includes
-  `offline_access`. `onedrive` requests it. `sharepoint` requests
-  `https://graph.microsoft.com/.default` unless you pass `SCOPE`; if you are
-  asked to sign in again after about an hour, pass
-  `SCOPE 'https://graph.microsoft.com/Files.ReadWrite.All offline_access'`.
+- **The requested scope.** `sharepoint` asks for
+  `https://graph.microsoft.com/.default` (the permissions granted to the app)
+  and `onedrive` for `https://graph.microsoft.com/Files.ReadWrite`. To ask for
+  something else, pass `OAUTH_SCOPE`, for example
+  `OAUTH_SCOPE 'https://graph.microsoft.com/Files.Read'`. CloudFS always adds
+  `offline_access`, without which Microsoft issues no refresh token.
+- **`OAUTH_SCOPE`, not `SCOPE`.** `SCOPE` is DuckDB's own option: the path
+  prefix the secret applies to (see [Storing secrets](#storing-secrets)). A
+  Graph URL in `SCOPE` makes the secret match no `spfs://` or `odfs://` path.
 
 ### 2b. Unattended access (`PROVIDER client_credentials`)
 
@@ -137,14 +141,19 @@ Notes:
 
 - `TENANT_ID` must be your tenant's ID or domain name; `common` does not apply
   to this flow.
+- The scope defaults to `https://graph.microsoft.com/.default`, the only form
+  this flow accepts; `OAUTH_SCOPE` changes it.
 - This flow reaches organizational data only. It does not work for personal
   Microsoft accounts (OneDrive personal); use `oauth` or `token` there.
+- There is no signed-in user, so `odfs://me/...` does not apply: name the drive
+  owner, as in `odfs://alice@contoso.com/Documents/`.
 - Microsoft recommends certificates over client secrets for production. CloudFS
   supports client secrets only.
 
 ### 2c. A token you already have (`PROVIDER token`)
 
-Any valid Microsoft Graph access token works. The Azure CLI
+Any valid Microsoft Graph access token works. The secret takes `TOKEN` only. The
+Azure CLI
 [documents](https://learn.microsoft.com/en-us/cli/azure/account?view=azure-cli-latest#az-account-get-access-token)
 this command for Graph:
 
@@ -211,7 +220,8 @@ CloudFS opened for the occasion.
    on the **Clients** page click **Create client** and select the **Desktop
    app** application type. Other client types are rejected with
    `redirect_uri_mismatch`.
-1. Copy the client ID and the client secret.
+1. Copy the client ID and the client secret. `CLIENT_ID` is required;
+   `CREATE SECRET` fails without it.
 
 ```sql
 CREATE PERSISTENT SECRET gd (
@@ -238,6 +248,10 @@ Notes:
   ([Using OAuth 2.0](https://developers.google.com/identity/protocols/oauth2#expiration)).
   Expect to sign in again weekly unless the app is internal to your organization
   or published.
+- **CloudFS asks for full Drive access**
+  (`https://www.googleapis.com/auth/drive`), with this login and with service
+  accounts. The scope is fixed: narrower Drive scopes such as `drive.file` (only
+  files the app created or was given) or `drive.readonly` cannot be requested.
 - Google shows an "unverified app" warning for apps that request Drive access
   and have not completed its verification process.
 - Google's device flow ("enter this code on another device") is not used because
@@ -288,6 +302,9 @@ The **App key** (`APP_KEY`) and **App secret** (`APP_SECRET`) are on the app's
 
 ### Interactive login (`PROVIDER oauth`)
 
+`APP_KEY` and `APP_SECRET` are both required; `CREATE SECRET` fails without
+them.
+
 ```sql
 CREATE SECRET dbx (
     TYPE dropbox,
@@ -301,8 +318,9 @@ On first access CloudFS prints an authorization URL. Open it, approve the app,
 and paste the code Dropbox shows back into the terminal. This is the code flow
 without a redirect URI, with `token_access_type=offline` so that a refresh token
 is returned ([OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth)).
-Because the code is read from standard input, this provider needs an interactive
-terminal.
+It is not the PKCE variant: the code is exchanged with `APP_SECRET`. Because the
+code is read from standard input, this provider needs an interactive terminal;
+see [Clients without a terminal](#clients-without-a-terminal).
 
 ### A token you already have (`PROVIDER token`)
 
@@ -451,6 +469,127 @@ agents. Certificate verification cannot be turned off.
 
 - **CLI history.** `CREATE SECRET` statements typed in the DuckDB shell are
   saved in its history file in plain text.
+
+## Token lifecycle and revocation
+
+This section covers the `oauth` providers, which sign in as a user. The other
+providers have no sign-in to repeat:
+
+- `client_credentials` (SharePoint, OneDrive) and `service_account` (Google
+  Drive) request a new access token from the stored credentials whenever one is
+  needed, without a prompt. They stop working when the client secret expires or
+  is deleted, or when the service account key is deleted.
+- `PROVIDER token` cannot be renewed. When the token expires, queries fail with
+  the provider's 401 error until you replace the secret with a new token.
+
+### How CloudFS renews a token
+
+At the first query that needs it, an `oauth` secret signs in (device code,
+browser redirect or pasted code, as described for each provider above). Sign-in
+returns a short-lived access token and a refresh token. From then on:
+
+- **Within 5 minutes of the access token's expiry**, the next request refreshes
+  it. A refresh is a single HTTPS request to the provider; it never prompts.
+- **If the refresh fails while the access token is still valid**, CloudFS keeps
+  using that token and tries to refresh again on the next request.
+- **If the refresh fails and the access token has expired** (the refresh token
+  was revoked or has expired, or the provider cannot be reached), CloudFS prints
+  the reason on stderr, for example
+  `[cloudfs sharepoint] The access token expired and could not be refreshed: sharepoint refresh: invalid_grant — AADSTS70008: ...`,
+  followed by `You need to sign in again.`, and starts a new interactive sign-in
+  in the middle of the query, as at first use. If that sign-in fails or times
+  out, the query fails with an error that names both causes.
+- **A persistent secret keeps the refresh token** (unless
+  `PERSIST_TOKEN false`), so a new DuckDB process refreshes instead of signing
+  in. When the provider issues a new refresh token, CloudFS writes it back to
+  the secret.
+
+### How long tokens last
+
+| Provider             | Access token                                                                                                                        | Refresh token                                                                                                                                                                                                                                                                             |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SharePoint, OneDrive | 60 to 90 minutes by default ([Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens#token-lifetime))   | 90 days, renewed at each use. Revoked earlier when the user changes a password (for password sign-ins), or the user or an administrator revokes the user's sessions ([Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens)).                              |
+| Google Drive         | About an hour (the `expires_in` of the token response)                                                                              | Until revoked, except: 7 days for apps in "Testing"; ends when unused for six months, when the account holds more than 100 refresh tokens for the same client (the oldest is dropped), or by admin policy ([Google](https://developers.google.com/identity/protocols/oauth2#expiration)). |
+| Dropbox              | A few hours (the `expires_in` of the token response; [Dropbox](https://docs.dropboxapi.com/dropbox-api/docs/oauth) gives no figure) | Long-lived: "a user's approval remains valid until explicitly revoked" ([Dropbox](https://docs.dropboxapi.com/dropbox-api/docs/oauth)).                                                                                                                                                   |
+
+### Switching account, removing a stored token, revoking access
+
+- **Sign in as someone else.** Replace the secret:
+  `CREATE OR REPLACE PERSISTENT SECRET sp (TYPE sharepoint, ...)`. The new
+  secret holds no refresh token, so its first query signs in. In the same DuckDB
+  process, a secret recreated under the same name with exactly the same options
+  keeps the tokens already obtained; change an option, use another name, or
+  start a new process to force a new sign-in.
+
+- **Remove the stored refresh token.** `DROP PERSISTENT SECRET sp` deletes the
+  secret file and the token in it. `CREATE OR REPLACE PERSISTENT SECRET` with
+  the same options writes a new file without the token. To never store it, add
+  `PERSIST_TOKEN false`.
+
+- **Revoke CloudFS's access at the provider.** This invalidates the refresh
+  token wherever it was copied:
+
+  - Microsoft work or school accounts: an administrator reviews and revokes the
+    app's permissions in the
+    [Microsoft Entra admin center](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-application-permissions)
+    (**Entra ID > Enterprise apps > All applications**, the app,
+    **Permissions**), and can revoke the user's refresh tokens. Personal
+    Microsoft accounts:
+    [account.live.com/consent/Manage](https://account.live.com/consent/Manage).
+  - Google: the **Third-party apps & services** page of the Google Account
+    ([View your linked apps](https://myaccount.google.com/linkedapps?filters=3);
+    [instructions](https://support.google.com/accounts/answer/3466521)).
+  - Dropbox: **Settings > Apps**, the arrow beside the app, **Disconnect**
+    ([instructions](https://help.dropbox.com/integrations/third-party-apps)).
+
+  After revocation, the access token CloudFS already holds may keep working
+  until it expires; the next refresh then fails with `invalid_grant` and CloudFS
+  asks you to sign in again, which asks for consent again.
+
+- **Cached metadata.** CloudFS caches file metadata (never contents) per secret.
+  A secret replaced with other options gets a fresh cache; otherwise,
+  `SELECT cloudfs_clear_cache()` empties it. Clearing the cache does not sign
+  you out.
+
+## Clients without a terminal
+
+The interactive sign-ins print their instructions on the **standard error of the
+process running DuckDB**, then wait: up to the device code's lifetime for
+SharePoint and OneDrive (set by Microsoft, typically 15 minutes), 5 minutes for
+the Google redirect. Dropbox reads the pasted code from **standard input**.
+
+That works in the `duckdb` shell and in a script started from a terminal. It
+does not in clients that do not show the process's stderr: in Jupyter the
+message goes to the terminal or log of the kernel, not to the notebook; DBeaver,
+other GUI tools, and services show nothing. The query then seems to hang until
+the sign-in times out. Dropbox fails at once with
+`No authorization code provided` when standard input is closed, and waits
+indefinitely when it is open but nobody types.
+
+For those clients, either:
+
+- **use a provider that never prompts**: `client_credentials` for SharePoint and
+  OneDrive work or school data, `service_account` for Google Drive, or `token`
+  for any provider (short-lived; you replace it yourself); or
+
+- **sign in once from a terminal** with a persistent secret, then use it from
+  the other client:
+
+  ```sql
+  -- In the duckdb shell, in a terminal, as the same OS user:
+  LOAD cloudfs;
+  CREATE PERSISTENT SECRET sp (TYPE sharepoint, PROVIDER oauth,
+      TENANT_ID 'your-tenant-id', CLIENT_ID 'your-client-id');
+  SELECT count(*) FROM ls('spfs://contoso.sharepoint.com/sites/Team/Shared Documents/');
+  -- sign in as prompted; the refresh token is now stored in the secret
+  ```
+
+  Any DuckDB client of the same OS user that uses the same `secret_directory`
+  (default `~/.duckdb/stored_secrets`) and loads CloudFS finds the secret and
+  refreshes silently. Use the same DuckDB version in both. If the refresh token
+  later stops working (see [How long tokens last](#how-long-tokens-last)), the
+  other client would prompt where nobody sees it: run the query in the terminal
+  again.
 
 ## Persistent secrets on disk
 

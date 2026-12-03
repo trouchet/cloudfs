@@ -183,6 +183,88 @@ CREATE SECRET bad (TYPE sharepoint, PROVIDER client_credentials, TENANT_ID 't');
 ----
 CLIENT_ID required
 
+# ── Secret options are checked alike for every provider (#60) ───────────────
+
+# The interactive logins cannot start without their app's credentials.
+statement error
+CREATE SECRET bad (TYPE gdrive, PROVIDER oauth);
+----
+gdrive oauth: CLIENT_ID required
+
+statement error
+CREATE SECRET bad (TYPE dropbox, PROVIDER oauth);
+----
+dropbox oauth: APP_KEY required
+
+statement error
+CREATE SECRET bad (TYPE dropbox, PROVIDER oauth, APP_KEY 'k');
+----
+dropbox oauth: APP_SECRET required
+
+statement ok
+CREATE SECRET ok_gd (TYPE gdrive, PROVIDER oauth, CLIENT_ID 'c');
+
+statement ok
+CREATE SECRET ok_dbx (TYPE dropbox, PROVIDER oauth, APP_KEY 'k', APP_SECRET 's');
+
+statement ok
+DROP SECRET ok_gd;
+
+statement ok
+DROP SECRET ok_dbx;
+
+# A token secret takes nothing but the token: options it would ignore are refused.
+statement error
+CREATE SECRET bad (TYPE sharepoint, PROVIDER token, TOKEN 't', TENANT_ID 'x');
+----
+Unknown parameter 'tenant_id'
+
+statement error
+CREATE SECRET bad (TYPE sharepoint, PROVIDER token, TOKEN 't', CLIENT_ID 'x');
+----
+Unknown parameter 'client_id'
+
+# SCOPE is DuckDB's own option (the path prefix the secret applies to), so the
+# OAuth scope requested from Microsoft is OAUTH_SCOPE, accepted alike by the
+# interactive and the client_credentials providers of SharePoint and OneDrive.
+statement ok
+CREATE SECRET ms1 (TYPE sharepoint, PROVIDER oauth, OAUTH_SCOPE 'https://graph.microsoft.com/Sites.Read.All');
+
+statement ok
+CREATE SECRET ms2 (TYPE onedrive, PROVIDER oauth, OAUTH_SCOPE 'https://graph.microsoft.com/Files.Read');
+
+statement ok
+CREATE SECRET ms3 (TYPE sharepoint, PROVIDER client_credentials, TENANT_ID 't', CLIENT_ID 'c',
+    CLIENT_SECRET 's', OAUTH_SCOPE 'https://graph.microsoft.com/.default');
+
+statement ok
+CREATE SECRET ms4 (TYPE onedrive, PROVIDER client_credentials, TENANT_ID 't', CLIENT_ID 'c',
+    CLIENT_SECRET 's', OAUTH_SCOPE 'https://graph.microsoft.com/.default');
+
+# ... and SCOPE stays the path prefix: a Graph URL there is not an OAuth scope.
+statement ok
+CREATE SECRET ms5 (TYPE onedrive, PROVIDER oauth, SCOPE 'odfs://me/Documents');
+
+query I
+SELECT scope FROM duckdb_secrets() WHERE name = 'ms5';
+----
+['odfs://me/Documents']
+
+statement ok
+DROP SECRET ms1;
+
+statement ok
+DROP SECRET ms2;
+
+statement ok
+DROP SECRET ms3;
+
+statement ok
+DROP SECRET ms4;
+
+statement ok
+DROP SECRET ms5;
+
 # The first registered provider is the default
 statement ok
 CREATE SECRET dflt (TYPE sftp, KEY_PATH '/nonexistent/key');

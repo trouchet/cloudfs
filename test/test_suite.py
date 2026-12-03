@@ -783,6 +783,7 @@ class MockAgent:
       empty       206 with no body
       wrong-start 206 whose Content-Range starts 10 bytes after the request
       416 / 404   that status
+      403         403 with the body "Forbidden", like the agent for a wrong token
     In every mode the requested range is clipped to `data`, and a range that
     starts past its end gets 416, as from a file that shrank after its stat.
     """
@@ -817,6 +818,8 @@ class MockAgent:
                 agent.reads += 1
                 if agent.mode in ("416", "404"):
                     return self.reply(int(agent.mode))
+                if agent.mode == "403":
+                    return self.reply(403, b"Forbidden\n")
                 m = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
                 start, end = int(m.group(1)), min(int(m.group(2)), len(agent.data) - 1)
                 if start >= len(agent.data):
@@ -923,6 +926,12 @@ class ShortReadTest(unittest.TestCase):
     def test_404_means_the_file_was_removed(self):
         self.assertReadFails(self.agent("404"), "/f.csv", "was removed while being read", "404")
 
+    def test_403_on_read_says_what_to_do(self):
+        # #64: the agent's message, and the hint the other requests give.
+        self.assertReadFails(
+            self.agent("403"), "/f.csv", "ReadRange HTTP 403: Forbidden", "--token", "docs/CREDENTIALS.md#vfs-agent"
+        )
+
 
 class ErrorsTest(CloudfsTest):
     @classmethod
@@ -948,6 +957,19 @@ class ErrorsTest(CloudfsTest):
             con.execute("CREATE SECRET wrong (TYPE vfs, TOKEN 'not-the-token')")
             self.assertFails(f"SELECT * FROM read_csv('{self.base}/data/*.csv')", "403", con=con)
             self.assertFails(f"SELECT * FROM ls('{self.base}/data/')", "403", con=con)
+            # #64: the status, the agent's own message, what to do and where to read about it.
+            for sql in (
+                f"SELECT * FROM read_csv('{self.base}/data/a.csv')",
+                f"COPY (SELECT 1 AS n) TO '{self.base}/data/b.csv'",
+            ):
+                with self.subTest(sql=sql):
+                    self.assertFails(
+                        sql,
+                        "vfs stat failed (HTTP 403): Forbidden",
+                        "--token",
+                        "docs/CREDENTIALS.md#vfs-agent",
+                        con=con,
+                    )
         finally:
             con.close()
 

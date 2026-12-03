@@ -1,6 +1,7 @@
 #include "providers/onedrive_backend.hpp"
 
 #include "core/cloud_http.hpp"
+#include "core/provider_error.hpp"
 
 namespace duckdb {
 
@@ -30,7 +31,7 @@ bool OneDriveBackend::ResolveRoot(const std::string& root, const std::string& to
     // Get the drive ID for the user's OneDrive
     auto resp = http_.Get(DriveBaseUrl(root), tok);
     if (!resp.ok()) {
-        err = "get drive failed (" + std::to_string(resp.status) + ")";
+        err = ProviderError("onedrive", "get drive", resp);
         return false;
     }
     out_id = JsonUtil::GetString(resp.body, "id");
@@ -49,7 +50,7 @@ bool OneDriveBackend::Stat(const std::string& root, const std::string& path, con
         return false;
     }
     if (!resp.ok()) {
-        err = "stat failed " + std::to_string(resp.status);
+        err = ProviderError("onedrive", "stat", resp);
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");
@@ -94,7 +95,7 @@ bool OneDriveBackend::ListFolder(const std::string& root, const std::string& fol
                                      : cursor;
     auto resp = http_.Get(url, tok);
     if (!resp.ok()) {
-        err = "onedrive list failed (" + resp.Describe() + ")";
+        err = ProviderError("onedrive", "list", resp);
         return false;
     }
     for (auto& j : JsonUtil::GetArray(resp.body, "value")) {
@@ -119,7 +120,7 @@ bool OneDriveBackend::CreateUploadSession(const std::string& root, const std::st
     auto resp =
         http_.Post(url, tok, "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}");
     if (!resp.ok()) {
-        err = "onedrive createUploadSession failed (" + resp.Describe() + ")";
+        err = ProviderError("onedrive", "createUploadSession", resp);
         return false;
     }
     out.upload_url = JsonUtil::GetString(resp.body, "uploadUrl");
@@ -137,7 +138,7 @@ bool OneDriveBackend::UploadChunk(const CloudUploadSession& s, const char* data,
     auto resp = http_.Put(s.upload_url, data, sz, hdrs);
     if (resp.status == 202 || resp.status == 201 || resp.status == 200)
         return true;
-    err = "uploadChunk " + std::to_string(resp.status);
+    err = ProviderError("onedrive", "upload chunk", resp);
     return false;
 }
 
@@ -146,7 +147,7 @@ bool OneDriveBackend::DeleteItem(const std::string& root, const std::string& id,
     auto resp =
         http_.Delete("https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + id, tok);
     if (resp.status != 204) {
-        err = "delete failed " + std::to_string(resp.status);
+        err = ProviderError("onedrive", "delete", resp);
         return false;
     }
     return true;
@@ -159,7 +160,7 @@ bool OneDriveBackend::CreateFolder(const std::string& root, const std::string& p
         "https://graph.microsoft.com/v1.0/drives/" + root + "/items/" + parent_id + "/children";
     auto resp = http_.Post(url, tok, "{\"name\":" + JsonUtil::Quote(name) + ",\"folder\":{}}");
     if (!resp.ok()) {
-        err = "onedrive createFolder failed (" + resp.Describe() + ")";
+        err = ProviderError("onedrive", "createFolder", resp);
         return false;
     }
     out.id = JsonUtil::GetString(resp.body, "id");
@@ -177,7 +178,7 @@ bool OneDriveBackend::MoveItem(const std::string& root, const CloudItem& src_ite
                        JsonUtil::EscapeJsonString(dst_parent.id) + "\"}}";
     auto resp = http_.Patch(url, tok, body);
     if (!resp.ok()) {
-        err = "move failed (" + std::to_string(resp.status) + ")";
+        err = ProviderError("onedrive", "move", resp);
         return false;
     }
     return true;
@@ -189,7 +190,7 @@ bool OneDriveBackend::AbortUpload(const CloudUploadSession& session, const std::
         return true;
     auto resp = http_.Delete(session.upload_url, tok);
     if (resp.status != 204 && resp.status != 404) {
-        err = "abort upload failed (" + std::to_string(resp.status) + ")";
+        err = ProviderError("onedrive", "abort upload", resp);
         return false;
     }
     return true;

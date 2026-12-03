@@ -52,7 +52,7 @@ docs:
     | spfs://  | SharePoint     | OAuth2 Device Code / token   |
     | odfs://  | OneDrive       | OAuth2 Device Code / token   |
     | gdfs://  | Google Drive   | OAuth2 PKCE / Service Acct   |
-    | dbxfs:// | Dropbox        | OAuth2 PKCE / token          |
+    | dbxfs:// | Dropbox        | OAuth2 code (pasted) / token |
     | sftp://  | Any VPS/server | SSH key / agent / password   |
     | vfs://   | cloudfs-agent  | Bearer token                 |
 
