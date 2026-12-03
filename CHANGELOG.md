@@ -7,6 +7,12 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W2 analytical workloads on Parquet, `w2-full-scan`,
+  `w2-project-1`, `w2-project-4`, `w2-project-all`, `w2-filter-selective` and
+  `w2-filter-empty`, on L0 and L2. Their checksum is an XOR of DuckDB's row
+  hashes, not an MD5 per row, so they measure I/O. L2 samples now record range
+  requests, bytes requested and received, and `transfer_fraction`, the bytes
+  received over the file's physical size (#79).
 - [Credentials guide](docs/CREDENTIALS.md#token-lifecycle-and-revocation): how
   long each provider's tokens last, what happens when a refresh fails, how to
   switch account, remove a stored refresh token or revoke CloudFS's access, and

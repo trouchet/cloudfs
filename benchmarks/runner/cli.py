@@ -26,6 +26,7 @@ import traceback
 from benchmarks import paths
 from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
+from benchmarks.workloads import analytical  # noqa: F401 - registers the W2 workloads
 from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
 
 

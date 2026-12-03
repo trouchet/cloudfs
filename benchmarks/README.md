@@ -205,16 +205,46 @@ Each sample of a run on paths (result schema 1.1) records:
   and the snapshot is read after it, both outside the timed call;
 - the metrics `duration_ms`, `time_to_first_row_ms` (until `fetchmany(1)`
   returned), `rows`, `rows_per_second`, `bytes_transferred` and
-  `mib_per_second`, plus `bytes_received` and `http_requests` on L2.
-  `mib_per_second` is `bytes_transferred` over the duration, never the size of
-  the SQL result: on L2 the bytes are the snapshot's `response_bytes_received`;
-  on L0, which transfers nothing, they are the size of the files the sample
-  read, from the manifest.
+  `mib_per_second`, plus `bytes_received`, `http_requests`, `range_requests`,
+  `range_bytes_requested` and `range_bytes_received` on L2, and
+  `transfer_fraction`, the bytes received over the physical size of the file
+  read, when the workload gives that size. `mib_per_second` is
+  `bytes_transferred` over the duration, never the size of the SQL result: on L2
+  the bytes are the snapshot's `response_bytes_received`; on L0, which transfers
+  nothing, they are the size of the files the sample read, from the manifest.
 
 The run is `invalid` when a path read a manifest other than the validated one or
 when the paths disagree on the row count or checksum of any sample. `run.json`
 records `topology` and `paths`, and `environment.json` where the run ran.
 `summarize` aggregates each path on its own, in `by_path`.
+
+### W2: analytical reads
+
+Six workloads on one Parquet file (`params.file`; default: the largest) measure
+whether projections and filters reduce the bytes transferred:
+
+| Workload              | Query                                                       |
+| --------------------- | ----------------------------------------------------------- |
+| `w2-full-scan`        | every row and column, streamed to the client                |
+| `w2-project-1`        | one column (`params.columns`, default `int64_01`)           |
+| `w2-project-4`        | four columns (default: an integer, a float, two strings)    |
+| `w2-project-all`      | every column, aggregated in DuckDB                          |
+| `w2-filter-selective` | rows whose `id` is in 1% of the file (`params.selectivity`) |
+| `w2-filter-empty`     | `id < 0`: no row                                            |
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke     --workload w2-project-1 --path local,cloudfs-vfs
+```
+
+The logical result is the row count and the XOR of DuckDB's `hash()` of every
+projected row, so `w2-full-scan` and `w2-project-all` agree. It costs one hash
+per row; an MD5 per row would make the run CPU-bound rather than I/O-bound.
+`hash()` may change between DuckDB versions, so the expected value is computed
+when the run starts, over the local dataset; the row count comes from the
+manifest. Each sample records `columns_projected` and `file_row_groups`, and on
+L2 the range reads and `transfer_fraction` above. The filters use `id`, which is
+the row number, so the row groups' statistics can skip what does not match. Use
+`params.file` for files of other sizes and row groups.
 
 ## Summaries
 
