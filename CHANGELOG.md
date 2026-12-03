@@ -13,6 +13,60 @@ All notable changes to CloudFS are recorded here. The format follows
   `results/` as the `bench-smoke-results` artifact. Only an invalid or failed
   run fails it, never a performance number; it is part of *CI result*. `run`
   gains `--dataset <dir>` to replace the scenario's dataset (#91).
+- Benchmarks: `python -m benchmarks report results/<run-id>` writes `report.md`
+  with the ten sections of RFC-BENCH-001 §12 (environment, baselines, latency,
+  throughput, requests and bytes, retries and throttling, resources, integrity,
+  limitations, comparison); a section without data says it was not executed.
+  `--baseline results/<other>` compares two runs as median ± MAD only when their
+  configuration, DuckDB version, dataset, topology and environment match, and
+  otherwise refuses with the reasons. The report is reproducible byte for byte
+  from the result files and never declares a regression from a single run (#90).
+- Benchmarks: W5 open loop, mixed workloads and saturation analysis. With
+  `mode = "open"` (or `--rates 10,20,40`) each level schedules operations at a
+  fixed arrival rate, served by a pool of workers, and measures latency from the
+  scheduled time, so queueing shows; each level records its achieved rate and
+  whether it kept the target within the documented tolerance (10% by default). A
+  `mix` table with `--workload w5-mix` runs several workloads in seeded
+  proportions, reported per operation type. The summary's `load.saturation`
+  gives the highest level within a p95 SLO, the first that was not, and the
+  marginal gain between levels. Summary schema 1.3 (#84).
+- Benchmarks: W5 closed-loop concurrency. A scenario's `load` table (or
+  `--workers 1,2,4,8,16 --duration 10`) runs any workload in levels of
+  concurrent worker processes, each with its own DuckDB, on every access path.
+  Each level records its throughput, failure rate, latency percentiles (only
+  with enough operations) and the resources of every process; every operation
+  goes to `ops.jsonl`. Guardrails on error rate, p95 latency and agent and
+  worker memory, plus level timeouts, stop the load and record why (a `blocked`
+  run). New `w5-write` workload for concurrent writes. Result schema 1.2 and
+  summary schema 1.2 add the load fields (#83).
+- Benchmarks: network faults in the fault proxy. Rules can `reset` a request
+  before it reaches the agent, forward it and `lose_response`, or hold it past
+  the client's timeout (`timeout`, before or after forwarding), always or
+  intermittently from the seed. The log and the per-sample counts tell failures
+  before processing from those after it, and `benchmarks/faultproxy/effects.py`
+  checks the agent's directory for duplicated, corrupted, missing or unexpected
+  files after a retry (#86).
+- Benchmarks: the L1 access paths. `raw-http` reads a file straight from the
+  agent over HTTP (`benchmarks/transport.py`, no DuckDB, no CloudFS) and runs
+  `full-transfer`; `download-then-local` downloads each file through L1 and runs
+  the same SQL on the local copy, recording `download_ms`, `sql_ms` and
+  `total_ms` per sample. Both record their own HTTP counts, are checked against
+  the manifest and the other paths like L0 and L2, and never write the token
+  (#77).
+- Benchmarks: W4 mutation workloads `w4-move`, `w4-delete` and `w4-abort`, on L0
+  and L2, through the `COPY` statements that make DuckDB move, remove or abort a
+  file. After a move the destination must have the origin's SHA-256; after a
+  delete no file may be left; after an abort the destination must be gone and
+  `residual_files` (files left on the agent's root and spool files on the
+  client) must be 0, or the sample fails. L2 samples record moves, removes and
+  their time (#82).
+- Benchmarks: W4 upload workloads `w4-upload` (exactly `params.size_mib` MiB of
+  known content, 0 for an empty file) and `w4-copy-parquet`, with
+  `params.overwrite`, on L0 and L2. Each file is read back from disk and its
+  SHA-256 checked; a wrong or partial file, a leftover file or an upload CloudFS
+  did not finish fails the sample. L2 samples record the bytes sent, the chunk
+  count and mean size, and the finish time. Workloads gain untimed
+  `prepare_sample` and `complete_sample` hooks around each sample (#81).
 - Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
   which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the

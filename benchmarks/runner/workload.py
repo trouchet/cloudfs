@@ -8,6 +8,12 @@ runner in this order::
     correctness = verify(ctx, output)  after each iteration, not timed
     teardown(ctx)                    once, always, even after a failure
 
+Two optional hooks bracket ``run_sample``, untimed: ``prepare_sample(ctx)``
+before it (and before the access path resets its HTTP metrics), and
+``complete_sample(ctx, output, snapshot)`` after it (and after the metrics
+snapshot, which it receives, or None), returning the output to record.  A
+workload that writes (W4) uses them to set up and read back its file.
+
 ``run_sample`` returns whatever ``verify`` needs.  To record numeric metrics
 of the iteration (bytes read, requests, ...), return ``Output(value,
 metrics={...})`` instead; ``verify`` then receives ``value``.  ``verify``
@@ -48,12 +54,16 @@ class QueryResult:
     on every path; ``source_bytes`` is the size of the files the sample read
     (the bytes transferred on a path without HTTP metrics);
     ``time_to_first_row_ns`` is the time until ``fetchmany(1)`` returned.
+    ``written_bytes`` is set by a sample that writes (W4): the size of what it
+    wrote, the bytes transferred on a path without HTTP metrics; with HTTP
+    metrics the bytes sent are, and the upload counters are recorded.
     """
 
     rows: int
     checksum: str
     source_bytes: int = None
     time_to_first_row_ns: int = None
+    written_bytes: int = None
 
 
 @dataclasses.dataclass
@@ -76,6 +86,10 @@ class Context:
     # The paths.AccessPath of the current iteration, for workloads that use
     # access paths; None otherwise.
     path: object = None
+    # In a W5 load run (BENCH-009A): this worker's number (0-based) and the
+    # number of workers of its level; None otherwise.
+    worker: int = None
+    workers: int = None
 
 
 class Workload:
@@ -88,12 +102,22 @@ class Workload:
     # True when the workload runs on access paths (ctx.path) and returns a
     # QueryResult; such a workload needs at least one path, others accept none.
     uses_access_paths = False
+    # True when run_sample also runs on a path without SQL (raw-http, L1): it
+    # then reads the file with ctx.path.transfer(rel) instead of ctx.path.con.
+    supports_raw_http = False
 
     def setup(self, ctx):
         pass
 
+    def prepare_sample(self, ctx):
+        """Before each iteration (warm-up included), untimed, before the path's metrics reset."""
+
     def run_sample(self, ctx):
         raise NotImplementedError
+
+    def complete_sample(self, ctx, output, snapshot):
+        """After each iteration, untimed, after the metrics snapshot: the output to record (default: as is)."""
+        return output
 
     def verify(self, ctx, output):
         # No default: a workload that does not check its result cannot be trusted.
