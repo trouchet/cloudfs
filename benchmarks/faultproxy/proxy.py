@@ -3,8 +3,12 @@
 For tests and benchmarks only, never in production.  It listens on a loopback
 port and serves one request per connection: the ``RuleSet`` decides, per
 request, to forward it to the agent (after an optional delay) or to answer 429
-or 503 itself without forwarding.  Every request is logged with the action
-applied, so the attempts a client made can be checked against the log.
+or 503 itself without forwarding, or a network fault (BENCH-010B): reset the
+connection before forwarding, forward and then lose the answer, or hold the
+connection past the client's timeout.  Every request is logged with the action
+applied, the fault and its phase (``pre_processing``: the agent never saw it;
+``post_processing``: the agent applied it), so the attempts a client made can
+be checked against the log and against ``http_attempts_total``.
 
 The upstream must be on loopback, or be exactly the VFS endpoint the caller
 configured (``allowed_upstream``): the proxy never forwards anywhere else, and
@@ -15,6 +19,8 @@ and ``stop`` are synchronous.
 import asyncio
 import email.utils
 import ipaddress
+import socket
+import struct
 import threading
 import time
 import urllib.parse
@@ -85,6 +91,11 @@ class FaultProxy:
                 return
             ready.set()
             self._loop.run_forever()
+            # End held connections (timeout faults) instead of waiting for them.
+            pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             self._server.close()
             self._loop.run_until_complete(self._server.wait_closed())
             self._loop.close()
@@ -125,6 +136,11 @@ class FaultProxy:
             "forwarded": sum(e["action"] == "forwarded" for e in entries),
             "injected": sum(e["action"] == "injected" for e in entries),
             "delayed": sum(e["delay_ms"] > 0 for e in entries),
+            "pre_processing": sum(e["phase"] == "pre_processing" for e in entries),
+            "post_processing": sum(e["phase"] == "post_processing" for e in entries),
+            "resets": sum(e["fault"] == "reset" for e in entries),
+            "lost_responses": sum(e["fault"] == "lose_response" for e in entries),
+            "timeouts": sum(e["fault"] == "timeout" for e in entries),
         }
 
     def _record(self, method, target, decision):
@@ -134,10 +150,13 @@ class FaultProxy:
                 "t_ms": round((time.monotonic() - self._t0) * 1000, 3),
                 "method": method,
                 "endpoint": endpoint_category(target),
-                "action": "injected" if decision.action == "respond" else "forwarded",
+                "action": "forwarded" if decision.phase in (None, "post_processing") else "injected",
                 "status": None,
                 "rule": decision.rule,
                 "delay_ms": decision.delay_ms,
+                # None when the request was forwarded and answered normally.
+                "fault": None if decision.action == "forward" else decision.action,
+                "phase": decision.phase,
             }
             self.log.append(entry)
         return entry
@@ -151,6 +170,14 @@ class FaultProxy:
         head += ["Content-Type: text/plain", f"Content-Length: {len(body)}", "Connection: close"]
         return ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
 
+    @staticmethod
+    def _reset(writer):
+        """Close the client's connection with a TCP reset (RST) rather than a FIN."""
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.transport.abort()
+
     async def _handle(self, reader, writer):
         try:
             await self._serve_one(reader, writer)
@@ -160,7 +187,7 @@ class FaultProxy:
             writer.close()
             try:
                 await writer.wait_closed()
-            except ConnectionError:
+            except (ConnectionError, asyncio.CancelledError):
                 pass
 
     async def _serve_one(self, reader, writer):
@@ -191,6 +218,15 @@ class FaultProxy:
             writer.write(self._response(501, body=b"faultproxy: chunked request bodies are not supported\n"))
             return
 
+        if decision.action == "reset":
+            # Before the agent sees anything: it must not have applied the request.
+            self._reset(writer)
+            return
+
+        if decision.action == "timeout" and decision.phase == "pre_processing":
+            await asyncio.sleep(decision.hold_ms / 1000)
+            return  # closed without an answer
+
         if decision.action == "respond":
             # Answer before the agent sees anything.  Drain a body the client
             # is already sending, so closing does not reset the connection.
@@ -215,6 +251,9 @@ class FaultProxy:
             writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
             await writer.drain()
         body = await reader.readexactly(length) if length else b""
+        # lose_response and a post-processing timeout let the agent apply the
+        # request and read its whole answer, which the client never gets.
+        withhold = decision.action in ("lose_response", "timeout")
 
         try:
             up_reader, up_writer = await asyncio.open_connection(self.upstream_host, self.upstream_port)
@@ -240,7 +279,12 @@ class FaultProxy:
                     except (IndexError, ValueError):
                         pass
                     first = False
-                writer.write(chunk)
-                await writer.drain()
+                if not withhold:
+                    writer.write(chunk)
+                    await writer.drain()
         finally:
             up_writer.close()
+        if decision.action == "lose_response":
+            self._reset(writer)
+        elif decision.action == "timeout":
+            await asyncio.sleep(decision.hold_ms / 1000)

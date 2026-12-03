@@ -7,6 +7,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: network faults in the fault proxy. Rules can `reset` a request
+  before it reaches the agent, forward it and `lose_response`, or hold it past
+  the client's timeout (`timeout`, before or after forwarding), always or
+  intermittently from the seed. The log and the per-sample counts tell failures
+  before processing from those after it, and `benchmarks/faultproxy/effects.py`
+  checks the agent's directory for duplicated, corrupted, missing or unexpected
+  files after a retry (#86).
 - Benchmarks: the L1 access paths. `raw-http` reads a file straight from the
   agent over HTTP (`benchmarks/transport.py`, no DuckDB, no CloudFS) and runs
   `full-transfer`; `download-then-local` downloads each file through L1 and runs
