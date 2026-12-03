@@ -1,0 +1,29 @@
+# name: test/sql/metrics_json.test
+# description: cloudfs_metrics_snapshot() is valid JSON with the BENCH-001A keys (#68)
+# group: [sql]
+
+require cloudfs
+
+require json
+
+query II
+SELECT json_valid(cloudfs_metrics_snapshot()), json_keys(cloudfs_metrics_snapshot());
+----
+true	[schema_version, metrics]
+
+query I
+SELECT cloudfs_metrics_snapshot()->>'schema_version';
+----
+1.0
+
+# The aggregate keys are always there, each a number.
+query II
+SELECT count(*), bool_and(json_type(cloudfs_metrics_snapshot(), '$.metrics.' || k) = 'UBIGINT')
+FROM (SELECT unnest(json_keys(cloudfs_metrics_snapshot(), '$.metrics')) AS k)
+WHERE k IN ('http_requests_total', 'http_attempts_total', 'http_status_total', 'http_429_total',
+            'http_503_total', 'http_5xx_total', 'http_transport_errors_total', 'http_retries_total',
+            'request_bytes_sent', 'response_bytes_received', 'range_requests_total',
+            'range_bytes_requested', 'range_bytes_received', 'new_connections_total',
+            'connection_time_us_total', 'time_to_first_byte_us_total', 'request_duration_us_total');
+----
+17	true

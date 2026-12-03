@@ -125,6 +125,16 @@ struct HttpMetricsSnapshot {
     std::vector<std::pair<std::string, int64_t>> Flatten() const;
 };
 
+// The version of the JSON that MetricsSnapshotJson() writes.  A new key does
+// not change it; renaming or removing a key, or changing what one counts, does.
+constexpr const char* kMetricsSchemaVersion = "1.0";
+
+// The snapshot as one line of JSON, what SQL's cloudfs_metrics_snapshot()
+// returns (#68):
+//   {"schema_version":"1.0","metrics":{"http_requests_total":0,...}}
+// `metrics` holds Flatten()'s keys in its order, every value an integer.
+std::string MetricsSnapshotJson(const HttpMetricsSnapshot& s);
+
 class HttpMetrics {
   public:
     HttpMetrics();
