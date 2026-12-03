@@ -240,6 +240,12 @@ All notable changes to CloudFS are recorded here. The format follows
   now completed with further requests, and if the bytes still fall short the
   query fails with "the file changed while being read". This covers SFTP end of
   file as well.
+- A failed read is retried according to its status (#58). A 401 renews the
+  access token (an OAuth token is refreshed even if it has not expired by the
+  local clock) and reads again with the new one. A 403 or 410 from an expired
+  pre-authenticated download URL gets a new URL. A 404 (the file was removed), a
+  403 through the API (a missing permission) and a 401 with a fixed `TOKEN` are
+  no longer sent a second time.
 - A `206 Partial Content` response whose `Content-Range` does not start at the
   requested offset is rejected instead of copied into the buffer.
 - HTTP 416 and 404 while reading an open file now say that the file changed or

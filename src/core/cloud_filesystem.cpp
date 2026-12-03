@@ -10,7 +10,9 @@
 #include "core/provider_error.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -232,8 +234,10 @@ bool CloudFileSystem::EnsureDownloadUrl(ICloudBackend& backend, const std::strin
         item.download_url.clear(); // no secret: nothing may come from the cache
         return false;
     }
-    // Check cache first
-    if (cache_.GetDownloadUrl(backend.Scheme(), identity, item.id, item.download_url))
+    // Check cache first.  An empty entry is a URL evicted after it failed
+    // (PrepareReadRetry): a miss, so that a new one is asked for.
+    if (cache_.GetDownloadUrl(backend.Scheme(), identity, item.id, item.download_url) &&
+        !item.download_url.empty())
         return true;
     // Use pre-fetched URL from Stat() if fresh
     if (!item.download_url.empty()) {
@@ -343,6 +347,69 @@ static std::string DescribeReadError(const CloudFileHandle& h, int64_t off,
     return "cloudfs read: '" + h.path + "': " + err + (hint.empty() ? "" : " \xe2\x80\x94 " + hint);
 }
 
+// The status in a message that says "HTTP <status>", as CloudHttpClient's
+// ReadRange() writes them; 0 when there is none (a transport error, or a
+// backend that does not speak HTTP).
+static long HttpStatusIn(const std::string& message) {
+    static const std::string kMark = "HTTP ";
+    for (size_t at = message.find(kMark); at != std::string::npos;
+         at = message.find(kMark, at + 1)) {
+        const size_t start = at + kMark.size();
+        size_t end = start;
+        while (end < message.size() && std::isdigit((unsigned char)message[end]))
+            ++end;
+        if (end - start == 3)
+            return std::strtol(message.c_str() + start, nullptr, 10);
+    }
+    return 0;
+}
+
+// What a failed read is worth another attempt for (#58).  The HTTP client
+// has already retried 429, 5xx and transport errors; what is left here is
+// what only this layer can fix:
+//   401           the access token was rejected: renew it (and the download
+//                 URL, when reading through one); try again if either changed
+//   403 / 410     from a pre-authenticated download URL: it expired; get a
+//                 new one and try again.  From the API, 403 is a permission
+//                 problem that asking again does not fix
+//   no status     a failure without an HTTP answer (connection, a short
+//                 Content-Range, a backend that is not HTTP): once more, with
+//                 a fresh download URL, as before
+//   anything else no: 404 (the file is gone), 416 (it changed), other 4xx,
+//                 and 5xx the client already retried
+bool CloudFileSystem::PrepareReadRetry(CloudFileHandle& h, std::string& tok,
+                                       const std::string& err) {
+    const long status = HttpStatusIn(err);
+    const bool via_url = !h.item.download_url.empty();
+    bool again = false;
+    if (status == 401) {
+        // Another thread may have renewed the token already: use that one.
+        std::string current, ignored;
+        if (GetToken(h.path, current, ignored) && current != tok) {
+            tok = current;
+            again = true;
+        } else if (secrets_.RenewAccessToken(h.path, h.backend.SecretType(), current, ignored) &&
+                   current != tok) {
+            tok = current;
+            again = true;
+        }
+        again = again || via_url;
+    } else if (status == 403 || status == 410) {
+        again = via_url;
+    } else if (status == 0) {
+        again = true;
+    }
+    if (again && (via_url || status == 0)) {
+        // Evict the URL and ask for a new one.
+        std::string identity, ignored;
+        if (CacheIdentity(h.backend, h.path, identity, ignored))
+            cache_.PutDownloadUrl(h.backend.Scheme(), identity, h.item.id, "");
+        h.item.download_url.clear();
+        EnsureDownloadUrl(h.backend, h.path, h.root_id, h.item, tok, ignored);
+    }
+    return again;
+}
+
 void CloudFileSystem::Read(FileHandle& handle, void* buf, int64_t nr, idx_t loc) {
     FsOpScope op(http_, FsOp::kRead);
     ReadAt(dynamic_cast<CloudFileHandle&>(handle), buf, nr, (int64_t)loc);
@@ -382,18 +449,10 @@ void CloudFileSystem::ReadAt(CloudFileHandle& h, void* buf, int64_t nr, int64_t 
     int64_t got = 0;
     while (got < nr) {
         int64_t n = try_read(off + got, nr - got, out + got);
-        if (n < 0) {
-            // Evict stale URL and retry once
-            std::string identity;
-            if (CacheIdentity(h.backend, h.path, identity, err))
-                cache_.PutDownloadUrl(h.backend.Scheme(), identity, h.item.id, "");
-            h.item.download_url.clear();
-            if (GetToken(h.path, tok, err))
-                EnsureDownloadUrl(h.backend, h.path, h.root_id, h.item, tok, err);
+        if (n < 0 && PrepareReadRetry(h, tok, err))
             n = try_read(off + got, nr - got, out + got);
-            if (n < 0)
-                Throw(DescribeReadError(h, off + got, err));
-        }
+        if (n < 0)
+            Throw(DescribeReadError(h, off + got, err));
         if (n == 0)
             break;
         got += std::min(n, nr - got);
