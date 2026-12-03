@@ -40,6 +40,11 @@ complete generator configurations:
 | standard | 1000        | 256 MiB | ~256 MiB | manual |
 | stress   | 10000       | 1 GiB   | ~1 GiB   | manual |
 
+The small files of each profile include `small/deep`, a chain of six folders
+with one file in each, and `small/empty`, a folder with nothing in it
+(`empty_dirs`). The largest flat folder holds 73 files in Smoke, 993 in Standard
+and 4993 in Stress, which is five pages of the agent's listing.
+
 The Parquet files are written by DuckDB itself
 (`COPY ... (FORMAT PARQUET, ROW_GROUP_SIZE n, COMPRESSION c)`, on one thread)
 from 36 columns of varied types computed from the row number and the seed, so
@@ -196,6 +201,37 @@ from the manifest (`params.file` chooses another file):
 - `parquet-full-scan`: every row and column of the largest Parquet file; its
   result is the row count and the manifest's `logical_checksum`.
 
+### W1: namespace
+
+Six workloads measure metadata operations on one folder, `params.dir` (default:
+`small` for the recursive ones, otherwise the folder with the most files
+directly in it):
+
+| Workload            | L2 (`cloudfs-vfs`)           | L0 (`local`)      |
+| ------------------- | ---------------------------- | ----------------- |
+| `w1-stat`           | `stat()` of each file in it  | `os.stat`         |
+| `w1-ls`             | `ls(dir)`                    | `os.scandir`      |
+| `w1-ls-recursive`   | `ls(dir, recursive := true)` | `os.walk`         |
+| `w1-du`             | `du(dir)`                    | `os.walk`, summed |
+| `w1-glob`           | `glob('<dir>/*')`            | the same SQL      |
+| `w1-glob-recursive` | `glob('<dir>/**')`           | the same SQL      |
+
+```bash
+python -m benchmarks run --config my.toml --scenario vfs-local --profile smoke \
+    --workload w1-ls-recursive --path local,cloudfs-vfs
+```
+
+Every listing is compared with the manifest's files and folders, empty folders
+included. A duplicate, a missing entry or an extra one fails the sample, and the
+two paths must agree on the entry count and checksum. Each sample records
+`entries`, `files`, `files_per_second` and `depth` (the most path segments below
+the folder); on L2 also `http_requests_per_row`, the requests per entry
+discovered. With `cache_state = "cold"`, each `ls()` of a folder of N entries
+makes ceil(N / 1000) listing requests. Run one folder per run to separate the
+results by depth and size. Only the glob patterns the code supports today are
+used (a last-segment `*` and `**`); see #49. Concurrent listings come with
+BENCH-009A.
+
 Each sample of a run on paths (result schema 1.1) records:
 
 - `path`, `dataset_manifest_sha256` (the dataset's `manifest.json` read through
@@ -205,7 +241,8 @@ Each sample of a run on paths (result schema 1.1) records:
   and the snapshot is read after it, both outside the timed call;
 - the metrics `duration_ms`, `time_to_first_row_ms` (until `fetchmany(1)`
   returned), `rows`, `rows_per_second`, `bytes_transferred` and
-  `mib_per_second`, plus `bytes_received`, `http_requests`, `range_requests`,
+  `mib_per_second`, plus `bytes_received`, `http_requests` (logical requests),
+  `http_attempts` (requests sent, retries included), `range_requests`,
   `range_bytes_requested` and `range_bytes_received` on L2, and
   `transfer_fraction`, the bytes received over the physical size of the file
   read, when the workload gives that size. `mib_per_second` is
@@ -245,6 +282,55 @@ manifest. Each sample records `columns_projected` and `file_row_groups`, and on
 L2 the range reads and `transfer_fraction` above. The filters use `id`, which is
 the row number, so the row groups' statistics can skip what does not match. Use
 `params.file` for files of other sizes and row groups.
+
+### Fault injection
+
+> For tests and benchmarks only. Results under injected faults measure CloudFS's
+> retry policy, not the capacity or quotas of any server.
+
+A `vfs-local` scenario with a `faults` rules file puts a reverse proxy
+(`benchmarks/faultproxy`, standard library `asyncio`) between CloudFS and the
+agent. Per request, the rules forward it, delay it and then forward it, or
+answer 429 or 503 without forwarding, so the agent never sees it, with or
+without `Retry-After` in seconds or as an HTTP-date:
+
+```toml
+seed = 1                      # the same seed gives the same choices
+
+[[rules]]
+endpoint = "read"             # /v1/<op> category, a list of them, or "*"
+action = "respond"            # forward | delay | respond
+status = 429                  # 429 or 503
+retry_after = 1
+retry_after_format = "seconds"  # or "http-date"
+probability = 0.3             # optional; also count = N
+```
+
+```bash
+python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer \
+    --path cloudfs-vfs [--faults my-rules.toml]
+```
+
+The bundled `vfs-local-proxy` scenario uses
+`benchmarks/faultproxy/examples/throttle.toml`; `--faults` replaces the file
+with another one, for any `vfs-local` scenario. The first rule that matches and
+still applies decides; anything else is forwarded. The proxy only forwards to a
+loopback address or to the VFS endpoint it was configured with, never to another
+host, and the RTT is still measured to the agent itself.
+
+The run directory gets:
+
+- `faults.json`: the rules file, its SHA-256, the seed, the rules, the proxy and
+  agent URLs, and the counts of requests, `forwarded`, `injected` and `delayed`;
+- `faults.jsonl`: one line per request received, with its endpoint category, the
+  action (`forwarded` or `injected`), the status returned and the rule that
+  decided;
+- per sample, `faults.requests`, `faults.forwarded`, `faults.injected` and
+  `faults.delayed`. On L2, `faults.requests` equals `http_attempts`: each
+  attempt CloudFS made went through the proxy once. The `faults.` prefix is
+  reserved.
+
+Timeouts, connection resets and lost responses come with BENCH-010B.
 
 ## Summaries
 
