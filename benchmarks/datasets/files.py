@@ -167,6 +167,9 @@ def generate(out, seed, config=None):
     entries = []
     for spec in config.get("small_tree", []):
         entries.extend(write_small_tree(out, seed, spec))
+    # Folders with nothing in them; the manifest records every folder.
+    for rel in config.get("empty_dirs", []):
+        os.makedirs(_abs(out, rel + "/x").rsplit(os.sep, 1)[0], exist_ok=True)
     for spec in config.get("csv", []):
         entries.append(write_csv(out, spec["path"], seed, spec["rows"]))
     for spec in config.get("json", []):

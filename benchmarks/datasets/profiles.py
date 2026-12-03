@@ -17,7 +17,7 @@ from benchmarks.datasets import files
 
 PROFILES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles.toml")
 
-_GENERATOR_KEYS = {"id", "small_tree", "csv", "json", "binary", "parquet"}
+_GENERATOR_KEYS = {"id", "small_tree", "empty_dirs", "csv", "json", "binary", "parquet"}
 
 
 class ProfileError(Exception):
