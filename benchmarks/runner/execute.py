@@ -21,17 +21,20 @@ from benchmarks.runner.workload import Context, Correctness, Output, QueryResult
 def _iterate(wl, ctx, path=None):
     """One iteration: ``(duration_ns, metrics, correctness, fields)``.
 
-    With an access path, its ``begin_sample`` and ``end_sample`` bracket the
-    timed call (untimed), the workload must return a ``QueryResult``, and
+    The workload's ``prepare_sample`` and ``complete_sample`` hooks run
+    outside them, untimed.  With an access path, its ``begin_sample`` and
+    ``end_sample`` bracket the timed call (untimed), the workload must return a ``QueryResult``, and
     ``fields`` holds what the sample records about the path.
     """
     ctx.path = path
+    wl.prepare_sample(ctx)
     if path is not None:
         path.begin_sample()
     start = time.perf_counter_ns()
     output = wl.run_sample(ctx)
     duration = time.perf_counter_ns() - start
     snapshot = path.end_sample() if path is not None else None
+    output = wl.complete_sample(ctx, output, snapshot)
 
     if isinstance(output, Output):
         value, metrics = output.value, dict(output.metrics)
@@ -52,6 +55,7 @@ def _iterate(wl, ctx, path=None):
                 f"{type(wl).__name__}.run_sample must return a QueryResult on an access path, got {value!r}"
             )
         derived = paths.sample_metrics(duration, value, snapshot)
+        derived.update(path.path_metrics())
         clash = sorted(set(derived) & set(metrics))
         if clash:
             raise TypeError(
@@ -156,6 +160,12 @@ def check_paths(cfg, wl):
         raise ValueError(f"workload {wl.id!r} runs on access paths: choose them with --path (e.g. local,cloudfs-vfs)")
     if cfg.paths and not wl.uses_access_paths:
         raise ValueError(f"workload {wl.id!r} does not use access paths; drop --path")
+    for path_id in cfg.paths:
+        if not paths.get(path_id).runs_sql and not wl.supports_raw_http:
+            raise ValueError(
+                f"access path {path_id!r} has no SQL engine and workload {wl.id!r} runs SQL; "
+                "it takes only full-transfer"
+            )
 
 
 def run(cfg, wl, results_dir, provenance=None, path_factory=None):
