@@ -1,11 +1,16 @@
 #pragma once
-// The session pool of the SFTP backend, apart from libssh2 so that
-// test/cpp/test_sftp_pool.cpp can test it with fake sessions.
+// The session pool of the SFTP backend and its retry rule, apart from libssh2
+// so that test/cpp/test_sftp_pool.cpp can test them with fake sessions.
 //
 // A libssh2 session must not be used by two threads at once, and DuckDB reads
 // the row groups of a file, and the files of a list, from several threads
 // (#94).  Each server therefore has a few sessions, and an operation borrows
 // one for its whole duration.
+//
+// A session can also die between two uses: the server restarted, or a NAT
+// forgot the connection (#101).  An operation that finds its session broken
+// runs once more on a newly opened one, when that is safe; see
+// SFTPShouldRetry.
 
 #include <condition_variable>
 #include <cstdint>
@@ -19,6 +24,21 @@
 
 namespace duckdb {
 
+// Whether an operation that failed is run once more, on a new session.
+//   attempt:   0 for the first run.  There is never a third: a server that
+//              keeps failing gets one error, not a loop.
+//   broken:    the session itself failed (the connection was lost), as
+//              opposed to the server answering with a status such as
+//              "no such file", which a new session would only repeat.
+//   timed_out: the server stopped answering for cloudfs_sftp_timeout.  That
+//              is reported as it is: a retry would make the query wait twice
+//              as long as the user allowed.
+//   committed: the operation had already sent a request that must not be sent
+//              twice (a rename): whether the first one took effect is unknown.
+inline bool SFTPShouldRetry(int attempt, bool broken, bool timed_out, bool committed) {
+    return attempt == 0 && broken && !timed_out && !committed;
+}
+
 // The sessions of each server ("user@host:port"), at most max_per_server of
 // them open at once; a thread that finds them all borrowed waits for one.
 //
@@ -28,8 +48,10 @@ namespace duckdb {
 // closed when they are given back, so a session authenticated with one
 // secret never serves another.
 //
-// Conn is closed by its destructor.  Sessions are always closed outside the
-// pool's lock: closing waits for the server.
+// Conn is closed by its destructor and has a `bool broken` member, which the
+// pool sets on the sessions it closes because another one of the server broke.
+// Sessions are always closed outside the pool's lock: closing waits for the
+// server.
 template <class Conn> class SFTPSessionPool {
   public:
     using Ptr = std::unique_ptr<Conn>;
@@ -46,9 +68,10 @@ template <class Conn> class SFTPSessionPool {
     };
 
     // Borrows a session of `server` opened with `credential`: an idle one, or
-    // else a new one from `connect`, called without the lock held.  An empty
-    // lease, with err set by `connect`, when the session cannot be opened.
-    Lease Acquire(const std::string& server, const std::string& credential,
+    // else a new one from `connect`, called without the lock held.  `fresh`
+    // skips the idle ones.  An empty lease, with err set by `connect`, when
+    // the session cannot be opened.
+    Lease Acquire(const std::string& server, const std::string& credential, bool fresh,
                   const Connector& connect, std::string& err) {
         Lease lease;
         lease.server = server;
@@ -63,7 +86,7 @@ template <class Conn> class SFTPSessionPool {
                     to_close = TakeIdle(s);
                     cv_.notify_all();
                 }
-                if (!s.idle.empty()) {
+                if (!fresh && !s.idle.empty()) {
                     lease.conn = std::move(s.idle.back());
                     s.idle.pop_back();
                     lease.generation = s.generation;
@@ -72,6 +95,14 @@ template <class Conn> class SFTPSessionPool {
                 }
                 if (s.open < max_) {
                     s.open++; // taken now, so that waiting threads count it
+                    lease.generation = s.generation;
+                    break;
+                }
+                if (fresh && !s.idle.empty()) {
+                    // Every slot is taken and some are idle: close one to
+                    // make room instead of waiting for a borrowed one.
+                    to_close.push_back(std::move(s.idle.back()));
+                    s.idle.pop_back();
                     lease.generation = s.generation;
                     break;
                 }
@@ -91,7 +122,10 @@ template <class Conn> class SFTPSessionPool {
         return lease;
     }
 
-    // Gives a borrowed session back.  A broken one is closed.
+    // Gives a borrowed session back.  A broken one is closed, and so are the
+    // idle sessions of its server: whatever broke it (a restart, a network
+    // that went away) has most likely broken them too, and finding that out
+    // one by one would cost every later operation a failed attempt.
     void Release(Lease& lease, bool broken) {
         if (!lease.conn)
             return;
@@ -102,6 +136,13 @@ template <class Conn> class SFTPSessionPool {
             if (broken || lease.generation != s.generation) {
                 s.open--;
                 to_close.push_back(std::move(lease.conn));
+                if (broken) {
+                    for (auto& idle : s.idle)
+                        idle->broken = true;
+                    auto idle = TakeIdle(s);
+                    for (auto& c : idle)
+                        to_close.push_back(std::move(c));
+                }
             } else {
                 s.idle.push_back(std::move(lease.conn));
             }
@@ -143,26 +184,37 @@ template <class Conn> class SFTPSessionPool {
     std::unordered_map<std::string, Server> servers_;
 };
 
-// Runs `op` on a session borrowed from `pool`.  `op` sets the session's
-// `broken` when the session failed, so that it is closed instead of going back
-// to the pool; `prepare` runs on the session before `op` (the backend applies
-// the current timeout).
+// Runs `op` on a session borrowed from `pool`, and once more on a new session
+// when SFTPShouldRetry says so.  Conn has the members `broken`, `timed_out` and
+// `committed`, which `op` sets (see SFTPShouldRetry); `prepare` runs on each
+// borrowed session before `op` (the backend applies the current timeout).
 template <class Conn>
 bool SFTPRunPooled(SFTPSessionPool<Conn>& pool, const std::string& server,
                    const std::string& credential,
                    const typename SFTPSessionPool<Conn>::Connector& connect,
                    const std::function<void(Conn&)>& prepare,
                    const std::function<bool(Conn&, std::string&)>& op, std::string& err) {
-    auto lease = pool.Acquire(server, credential, connect, err);
-    if (!lease)
-        return false;
-    Conn& c = *lease.conn;
-    if (prepare)
-        prepare(c);
-    err.clear();
-    const bool ok = op(c, err);
-    pool.Release(lease, c.broken);
-    return ok;
+    std::string lost;
+    for (int attempt = 0;; attempt++) {
+        auto lease = pool.Acquire(server, credential, attempt > 0, connect, err);
+        if (!lease) {
+            if (!lost.empty())
+                err = lost + "; reconnecting failed: " + err;
+            return false;
+        }
+        Conn& c = *lease.conn;
+        c.timed_out = false;
+        c.committed = false;
+        if (prepare)
+            prepare(c);
+        err.clear();
+        const bool ok = op(c, err);
+        const bool retry = !ok && SFTPShouldRetry(attempt, c.broken, c.timed_out, c.committed);
+        pool.Release(lease, c.broken);
+        if (!retry)
+            return ok;
+        lost = err;
+    }
 }
 
 } // namespace duckdb

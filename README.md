@@ -261,9 +261,10 @@ connection (the TCP connect, the SSH handshake and authentication, and every
 SFTP request: a stat, a read, a write, a listing) fails when the server has not
 completed it within that many seconds, with an error that says
 `timed out: no answer from the server for 30 s (cloudfs_sftp_timeout)`. The
-session that timed out is closed, and the next query opens a new one. A single
-request that keeps receiving data but takes longer than the timeout also fails,
-so raise the setting for very slow links.
+session that timed out is closed, and the next query opens a new one; a timeout
+is not retried within the query. A single request that keeps receiving data but
+takes longer than the timeout also fails, so raise the setting for very slow
+links.
 
 ```sql
 SET cloudfs_sftp_timeout = 10;  -- seconds; default 30, for the whole database
@@ -279,6 +280,17 @@ row groups of a Parquet file, or the files of a list, in parallel; with more
 threads than sessions, the others wait for a free one. Sessions belong to the
 secret that opened them: a replaced or different secret for the same server gets
 new ones.
+
+A session the server dropped (it restarted, or a firewall or NAT forgot the
+connection) is closed and the operation runs once more on a new session. That
+retry happens only when running the operation twice is harmless: reads,
+listings, stats, removes, folder creation and upload chunks (the same bytes at
+the same offset). A rename is retried only if the connection was found lost
+before the rename was sent; if it is lost afterwards, the error says that
+whether the file was replaced is unknown. When the server cannot be reached
+again, the error names both failures, for example
+`sftp stat failed: /data/t.csv (connection lost: ...); reconnecting failed: TCP connect failed to files.example.com:22`;
+the next query tries again from scratch, without any retry loop in between.
 
 ### Metrics (experimental)
 

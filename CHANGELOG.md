@@ -80,6 +80,14 @@ All notable changes to CloudFS are recorded here. The format follows
   sessions and every operation borrows one for its duration; sessions opened
   with one secret never serve another (#94). See
   [SFTP connections](README.md#sftp-connections).
+- `sftp://`: after the server restarted or dropped the connection, every later
+  query of the DuckDB session failed (`sftp open failed`, `sftp status 0`), even
+  after `cloudfs_clear_cache()`, until the process was restarted. A lost
+  connection is now detected, the session closed, and the operation run once
+  more on a new session when that is safe (not a rename that was already sent,
+  not a timeout); a server that stays down fails with one clear error, such as
+  `reconnecting failed: TCP connect failed to host:22`, without a retry loop
+  (#101).
 - `sftp://` had no timeout: a server that accepted the TCP connection and never
   spoke SSH, a host that dropped packets, or a server that stopped answering
   mid-session froze the query indefinitely. Connecting, the SSH handshake and

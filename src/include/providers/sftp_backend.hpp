@@ -37,6 +37,13 @@ namespace duckdb {
 //   and DuckDB reads from many threads (#94).  Each server has a pool of up to
 //   kMaxConnectionsPerServer sessions (see providers/sftp_pool.hpp); every
 //   operation borrows one for its whole duration.
+//
+// Reconnecting: a session whose connection was lost (the server restarted, a
+//   NAT dropped it) is closed, and the operation runs once more on a new
+//   session when running it twice is harmless (#101).  Reads, listings, stats
+//   and upload chunks (the same bytes written at the same offset) are; a
+//   rename is not, and is retried only when the connection was found lost
+//   before the rename was sent.  A timeout is never retried.
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct SSHConnection {
@@ -44,9 +51,12 @@ struct SSHConnection {
     LIBSSH2_SESSION* session = nullptr;
     LIBSSH2_SFTP* sftp = nullptr;
     int64_t timeout_s = 30; // cloudfs_sftp_timeout when last used
-    // The server stopped answering: the session is closed instead of going
-    // back to the pool.
+    // The session failed (the connection was lost or the server stopped
+    // answering) and is closed instead of going back to the pool.
     bool broken = false;
+    // Set by the operation that ran on the session; see SFTPShouldRetry.
+    bool timed_out = false;
+    bool committed = false;
 
     SSHConnection() = default;
     SSHConnection(const SSHConnection&) = delete;
@@ -131,7 +141,9 @@ class SFTPBackend : public ICloudBackend {
   private:
     // Runs `op` on a session for a root ("[user@]host[:port]") and a
     // credential (an SFTPCredential joined into a string), borrowed from the
-    // pool or opened for it.
+    // pool or opened for it; and once more on a new session when the first
+    // one broke and SFTPShouldRetry allows it.  `op` sets the session's
+    // `committed` before sending a request that must not be sent twice.
     bool WithConnection(const std::string& root, const std::string& token, std::string& err,
                         const std::function<bool(SSHConnection&, std::string&)>& op);
 
