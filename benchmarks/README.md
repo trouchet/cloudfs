@@ -22,7 +22,34 @@ The default configuration (`DEFAULT_CONFIG` in `datasets/files.py`) produces
 small-file trees (including a folder with 1200 entries, to exercise listing
 pagination), CSV, NDJSON and JSON-array files with a fixed schema, and binary
 files of exact sizes. Pass `--config file.json` with the same shape to change
-it. Parquet and the Smoke/Standard/Stress profiles come with BENCH-003B (#72).
+it.
+
+### Profiles and Parquet
+
+```bash
+# Generate a whole profile (smoke, standard or stress) with its manifest
+python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke [--seed 1]
+```
+
+`benchmarks/datasets/profiles.toml` holds the three profiles of the RFC as
+complete generator configurations:
+
+| Profile  | Small files | Binary  | Parquet  | Use    |
+| -------- | ----------- | ------- | -------- | ------ |
+| smoke    | 100         | 16 MiB  | ~32 MiB  | CI     |
+| standard | 1000        | 256 MiB | ~256 MiB | manual |
+| stress   | 10000       | 1 GiB   | ~1 GiB   | manual |
+
+The Parquet files are written by DuckDB itself
+(`COPY ... (FORMAT PARQUET, ROW_GROUP_SIZE n, COMPRESSION c)`, on one thread)
+from 36 columns of varied types computed from the row number and the seed, so
+they need the `duckdb` package but no other dependency. The manifest records,
+for each Parquet file, its schema, rows, columns, measured size, row groups and
+codecs read back from `parquet_metadata()`, and a `logical_checksum` (MD5 of the
+rows in `id` order). The file's SHA-256 is stable for one DuckDB version but may
+change when DuckDB changes its Parquet writer; the manifest records the DuckDB
+version that wrote it, and `logical_checksum` is the value to compare across
+versions.
 
 `manifest.json` holds the dataset ID, seed, generator version, the
 configuration, the Python and DuckDB versions, the folder structure, and for
@@ -165,4 +192,6 @@ python -m unittest discover -s benchmarks/tests -t .
 The tests that start a real agent need `$CLOUDFS_AGENT` or Go on the `PATH` and
 are skipped otherwise.
 
-They need only the Python standard library and run in CI (`bench-unit`).
+They need only the Python standard library, except the Parquet and Smoke profile
+tests, which need the `duckdb` package and are skipped without it. CI
+(`bench-unit`) installs `duckdb==1.5.4` and runs them all.

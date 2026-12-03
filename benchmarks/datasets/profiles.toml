@@ -1,0 +1,57 @@
+# Dataset profiles of RFC-BENCH-001 §6 (BENCH-003B).
+#
+# Each profile is a complete generator configuration (see DEFAULT_CONFIG in
+# files.py), so a profile always produces the same files for the same seed:
+#
+#   python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke
+#
+# Parquet row counts are set to reach the size the RFC asks for with zstd and
+# DuckDB 1.5.4; the size actually written is measured and recorded in the
+# manifest, so it is the manifest, not this file, that states it.
+
+[defaults]
+seed = 1
+
+# small_tree puts `files` files in `dir` and in each folder of a tree of
+# `depth` levels and `fanout` folders per level, so small/nested below holds
+# files x (1 + fanout + ... + fanout^depth) files.
+
+# Smoke: 100 small files, a 16 MiB binary, a ~32 MiB Parquet. Runs in CI.
+[profiles.smoke]
+id = "smoke"
+small_tree = [
+  { dir = "small/flat", files = 80, min_size = 0, max_size = 4096 },
+  { dir = "small/nested", files = 4, depth = 1, fanout = 4, min_size = 1, max_size = 1024 },
+]
+csv = [{ path = "csv/rows-10k.csv", rows = 10_000 }]
+json = [{ path = "json/rows-5k.ndjson", rows = 5_000, layout = "ndjson" }]
+binary = [{ path = "binary/16MiB.bin", size = 16_777_216 }]
+parquet = [{ path = "parquet/wide-32MiB.parquet", rows = 348_000, row_group_size = 122_880, compression = "zstd" }]
+
+# Standard: 1000 small files in one folder (a full page of the agent's
+# listing), a 256 MiB binary and a Parquet of about the same size.
+[profiles.standard]
+id = "standard"
+small_tree = [
+  { dir = "small/wide", files = 1_000, min_size = 1, max_size = 256 },
+]
+csv = [{ path = "csv/rows-100k.csv", rows = 100_000 }]
+json = [
+  { path = "json/rows-50k.ndjson", rows = 50_000, layout = "ndjson" },
+  { path = "json/rows-10k.json", rows = 10_000, layout = "array" },
+]
+binary = [{ path = "binary/256MiB.bin", size = 268_435_456 }]
+parquet = [{ path = "parquet/wide-256MiB.parquet", rows = 2_780_000, row_group_size = 122_880, compression = "zstd" }]
+
+# Stress: 10000 small files, a 1 GiB binary and a ~1 GiB Parquet. Manual runs
+# only; copy this profile into your own file to change the Parquet size.
+[profiles.stress]
+id = "stress"
+small_tree = [
+  { dir = "small/wide", files = 5_000, min_size = 1, max_size = 256 },
+  { dir = "small/nested", files = 1_000, depth = 1, fanout = 4, min_size = 1, max_size = 1024 },
+]
+csv = [{ path = "csv/rows-1m.csv", rows = 1_000_000 }]
+json = [{ path = "json/rows-200k.ndjson", rows = 200_000, layout = "ndjson" }]
+binary = [{ path = "binary/1GiB.bin", size = 1_073_741_824 }]
+parquet = [{ path = "parquet/wide-1GiB.parquet", rows = 11_120_000, row_group_size = 122_880, compression = "zstd" }]
