@@ -10,12 +10,16 @@ Usage::
     python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer --path cloudfs-vfs \\
         [--faults rules.toml]
     python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
+    python -m benchmarks report results/<run-id> [--baseline results/<other-run-id>] [--output report.md]
 
 Exit status of ``run``: 0 for a valid run, 1 for an invalid run (integrity
 failure or workload error), 2 for a usage or configuration error, 130 when
 interrupted.  ``summarize`` writes ``summary.json`` in each run directory and
 exits 0 when every run is valid, 1 when any is not (its summary is still
-written, without statistics), 2 when a directory does not exist.
+written, without statistics), 2 when a directory does not exist.  ``report``
+writes ``report.md`` in the run directory (or ``--output``) and exits 0, or 1
+when the run is not valid or the comparison with ``--baseline`` is refused
+(the report is still written), 2 when a directory does not exist.
 """
 
 import argparse
@@ -27,7 +31,7 @@ import traceback
 
 from benchmarks import paths
 from benchmarks.faultproxy import rules as fault_rules
-from benchmarks.report import aggregate
+from benchmarks.report import aggregate, compare, markdown
 from benchmarks.runner import config, execute, results, workload
 from benchmarks.workloads import analytical  # noqa: F401 - registers the W2 workloads
 from benchmarks.workloads import baseline  # noqa: F401 - registers the baseline workloads
@@ -55,6 +59,10 @@ def _parser(registry):
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
     summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
     summarize.add_argument("run_dirs", nargs="+", metavar="RUN_DIR", help="results/<run-id> directory")
+    report = commands.add_parser("report", help="write the Markdown report of a run")
+    report.add_argument("run_dir", metavar="RUN_DIR", help="results/<run-id> directory")
+    report.add_argument("--baseline", metavar="RUN_DIR", help="an earlier run to compare with (equivalent runs only)")
+    report.add_argument("--output", help=f"where to write the report (default: RUN_DIR/{markdown.REPORT_FILE})")
     return parser
 
 
@@ -78,11 +86,35 @@ def _summarize(run_dirs):
     return status
 
 
+def _report(run_dir, baseline_dir, output):
+    missing = [d for d in (run_dir, baseline_dir) if d is not None and not os.path.isdir(d)]
+    if missing:
+        for d in missing:
+            print(f"error: {d}: not a directory", file=sys.stderr)
+        return 2
+    print(markdown.write_report(run_dir, baseline_dir, output))
+    status = 0
+    current = compare.load(run_dir)
+    if current.classification != "valid":
+        status = 1
+        print(f"{run_dir} is {current.classification}; the report has no statistics", file=sys.stderr)
+    if baseline_dir is not None:
+        problems = compare.equivalence(current, compare.load(baseline_dir))
+        if problems:
+            status = 1
+            print(f"comparison with {baseline_dir} refused:", file=sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file=sys.stderr)
+    return status
+
+
 def main(argv=None, registry=None):
     registry = registry or workload.REGISTRY
     args = _parser(registry).parse_args(argv)
     if args.command == "summarize":
         return _summarize(args.run_dirs)
+    if args.command == "report":
+        return _report(args.run_dir, args.baseline, args.output)
 
     try:
         cfg = config.load(args.config, scenario=args.scenario, profile=args.profile)

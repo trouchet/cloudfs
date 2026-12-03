@@ -7,6 +7,14 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: `python -m benchmarks report results/<run-id>` writes `report.md`
+  with the ten sections of RFC-BENCH-001 §12 (environment, baselines, latency,
+  throughput, requests and bytes, retries and throttling, resources, integrity,
+  limitations, comparison); a section without data says it was not executed.
+  `--baseline results/<other>` compares two runs as median ± MAD only when their
+  configuration, DuckDB version, dataset, topology and environment match, and
+  otherwise refuses with the reasons. The report is reproducible byte for byte
+  from the result files and never declares a regression from a single run (#90).
 - Benchmarks: W3 sequential-read workloads `w3-csv`, `w3-json` and `w3-blob`,
   which read a whole file of about 1, 16 or 256 MiB (`params.size_mib`) on L0
   and L2 with a cheap checksum. L2 samples record `open_latency_ms` from the
