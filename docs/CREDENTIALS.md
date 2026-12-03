@@ -318,26 +318,27 @@ access token**. The token works for your own account only and is short-lived
 | `agent`    | none                                | Uses the running `ssh-agent`         |
 | `password` | `PASSWORD`                          | Prefer a key where the server allows |
 
+Every provider also accepts:
+
+| Option | Meaning                                                                                                                 |
+| ------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `USER` | The user for URLs that name none: `sftp://host/path`. A user in the URL (`sftp://me@host/path`) takes precedence.       |
+| `HOST` | The only host the secret is sent to. A URL naming another host fails instead of offering this secret's key or password. |
+
 Generate a key pair with [`ssh-keygen`](https://man.openbsd.org/ssh-keygen) (it
 creates an Ed25519 key by default) and install the public key on the server. For
 `agent`, start [`ssh-agent`](https://man.openbsd.org/ssh-agent) and add the key
 with `ssh-add`; CloudFS finds the agent through `SSH_AUTH_SOCK`.
 
 ```sql
-CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '/home/me/.ssh/id_ed25519');
-SELECT * FROM 'sftp://me@server.example.com/data/file.parquet';
+CREATE SECRET s (TYPE sftp, PROVIDER keyfile, KEY_PATH '/home/me/.ssh/id_ed25519',
+                 USER 'me', HOST 'server.example.com');
+SELECT * FROM 'sftp://server.example.com/data/file.parquet';
 ```
 
-Two constraints worth knowing before you debug a failure:
-
-- **`KEY_PATH` needs its `.pub` beside it.** libssh2 reads the public key from
-  `<KEY_PATH>.pub`, so `/home/me/.ssh/id_ed25519` must have
-  `/home/me/.ssh/id_ed25519.pub` next to it. `ssh-keygen` writes both; if you
-  copied only the private key, regenerate the public one with
-  `ssh-keygen -y -f <key> > <key>.pub`.
-- **The user goes in the URL, not the secret.** `sftp://user@host[:port]/path`.
-  The `USER` and `HOST` options on the secret are accepted but not yet read
-  ([#103](https://github.com/trouchet/cloudfs/issues/103)).
+`KEY_PATH` may contain any character, `:` included
+(`C:\Users\me\.ssh\id_ed25519`). The public key is derived from the private one,
+so `<KEY_PATH>.pub` does not have to exist; when it does, it is used.
 
 ## VFS agent
 
@@ -388,8 +389,9 @@ agents. Certificate verification cannot be turned off.
   ```
 
 - **Persistent secrets.** `CREATE PERSISTENT SECRET` saves the secret under
-  `~/.duckdb/stored_secrets`. DuckDB stores it **unencrypted**, readable only by
-  your user.
+  `~/.duckdb/stored_secrets` **unencrypted**; see
+  [Persistent secrets on disk](#persistent-secrets-on-disk) for what that
+  exposes and how to limit it.
 
 - **OAuth refresh tokens.** For a persistent `oauth` secret, CloudFS also saves
   the refresh token it receives at login, so later sessions do not ask you to
@@ -398,3 +400,64 @@ agents. Certificate verification cannot be turned off.
 
 - **CLI history.** `CREATE SECRET` statements typed in the DuckDB shell are
   saved in its history file in plain text.
+
+## Persistent secrets on disk
+
+A persistent secret is written by DuckDB, not by CloudFS, to
+`<secret_directory>/<name>.duckdb_secret`. The directory defaults to
+`~/.duckdb/stored_secrets` and can be changed with `SET secret_directory`.
+
+- **No encryption.** The file holds every option in the clear.
+  `duckdb_secrets()` shows `redacted` for the sensitive ones, but that applies
+  only to what it prints, not to the file.
+- **Permissions.** DuckDB creates the file with mode `0600` (owner read/write).
+  The directories above it get your umask, typically `0755`.
+- **Who can read it.** Your user and root can read it. So can anything that
+  copies your home directory: backups, file sync, a container image or volume
+  that includes it, a support bundle.
+
+### What each secret stores
+
+| Secret                                        | Stored in the clear                                                      | How long it is useful to whoever reads it                           |
+| --------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| `vfs`                                         | `TOKEN`                                                                  | Until the agent is restarted with another `--token`                 |
+| `sftp`, `PROVIDER password`                   | `PASSWORD`                                                               | Until the account password changes                                  |
+| `sftp`, `PROVIDER keyfile`                    | `KEY_PATH` (a path, not the key) and `PASSPHRASE` if given               | With the key file, until the key is removed from the server         |
+| `sftp`, `PROVIDER agent`                      | Nothing secret                                                           | —                                                                   |
+| `gdrive`, `PROVIDER service_account`          | `KEY_JSON`: the whole key file, private key included                     | Until the key is deleted in Google Cloud                            |
+| `sharepoint`/`onedrive`, `client_credentials` | `CLIENT_SECRET`                                                          | Until the client secret expires or is deleted                       |
+| `oauth` (any provider)                        | `CLIENT_SECRET`/`APP_SECRET` if given, and the refresh token (see below) | The refresh token: until revoked or unused for the provider's limit |
+| `PROVIDER token` (any provider)               | `TOKEN`                                                                  | Until the token expires (usually within hours)                      |
+
+For a persistent `oauth` secret, CloudFS rewrites the secret after each sign-in
+to add the refresh token, unless the secret has `PERSIST_TOKEN false`. Treat a
+leaked refresh token like a leaked password: revoke the app's access in the
+account's security settings at the provider, which invalidates the token.
+
+### Reducing the exposure
+
+- **Prefer temporary secrets.** A plain `CREATE SECRET` lives only for the
+  session and is never written to disk. Put the statement in a script that reads
+  the value from the environment or a secret manager, instead of persisting it.
+- **Disable persistence where it is not needed.** With
+  `SET allow_persistent_secrets = false` (for example in a shared or server
+  deployment), `CREATE PERSISTENT SECRET` fails with "Persistent secrets are
+  disabled"; turning it back on takes a restart.
+- **OAuth.** Keep `PERSIST_TOKEN false` on machines you do not control. You then
+  sign in once per session.
+- **SFTP.** Use `PROVIDER agent` or `keyfile` rather than `password`. With
+  `keyfile`, the key stays in its own file (keep it `0600`); avoid putting its
+  `PASSPHRASE` in a persistent secret, and prefer `agent` for a key that has
+  one. Restrict the key on the server: a dedicated account, and `from=` or
+  `command=` options in `authorized_keys`.
+- **VFS.** Generate a long random `--token` per agent, and change it, along with
+  the secret, when a machine that held it is retired or shared.
+- **Google service accounts.** Grant the account only the folders it reads.
+  Rotate its key, and delete old keys in Google Cloud.
+- **The files themselves.** Keep `~/.duckdb` out of backups and images that
+  leave the machine, or give it `chmod 700`. Delete secrets you no longer use
+  with `DROP PERSISTENT SECRET`, which also removes the file.
+
+Storing secrets in an OS keyring or a secret manager is not supported yet. The
+requirements for it are in
+[secret-storage-proposal.md](secret-storage-proposal.md).

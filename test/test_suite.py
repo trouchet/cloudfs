@@ -82,9 +82,9 @@ def free_port():
 class Agent:
     """A cloudfs-agent process serving `root` on a free local port."""
 
-    def __init__(self, binary, root, token=TOKEN, extra_args=()):
+    def __init__(self, binary, root, token=TOKEN, extra_args=(), port=None):
         self.root = root
-        self.port = free_port()
+        self.port = port or free_port()
         self.base = f"vfs://127.0.0.1:{self.port}"
         self.proc = subprocess.Popen(
             [binary, "--token", token, "--port", str(self.port), "--root", root, *extra_args],
@@ -521,6 +521,85 @@ class ExternalChangeTest(CloudfsTest):
         self.assertEqual(self.q(f"SELECT count(*) FROM '{self.base}/p.parquet'"), [(1000,)])
 
 
+class MetricsTest(CloudfsTest):
+    """cloudfs_metrics, cloudfs_metrics_reset() and cloudfs_metrics_snapshot() (#68)."""
+
+    @classmethod
+    def populate(cls, root):
+        local = duckdb.connect()
+        local.execute(
+            f"COPY (SELECT i FROM range(5000) t(i)) TO '{os.path.join(root, 'rows.parquet')}' (FORMAT parquet)"
+        )
+        local.close()
+
+    def setUp(self):
+        self.con.execute("SET cloudfs_metrics = false")
+        self.q("SELECT cloudfs_metrics_reset()")
+        self.q("SELECT cloudfs_clear_cache()")
+
+    def snapshot(self):
+        doc = json.loads(self.q("SELECT cloudfs_metrics_snapshot()")[0][0])
+        self.assertEqual(doc["schema_version"], "1.0")
+        self.assertEqual(sorted(doc), ["metrics", "schema_version"])
+        for key, value in doc["metrics"].items():
+            self.assertIs(type(value), int, key)
+        return doc["metrics"]
+
+    def read(self):
+        self.assertEqual(self.q(f"SELECT sum(i) FROM '{self.base}/rows.parquet'"), [(12497500,)])
+
+    def test_a_query_shows_its_requests(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.read()
+        m = self.snapshot()
+        self.assertGreater(m["http_requests_total"], 0)
+        self.assertGreaterEqual(m["http_attempts_total"], m["http_requests_total"])
+        self.assertEqual(m["http_status_total"], m["http_attempts_total"])
+        self.assertEqual(m["http_transport_errors_total"], 0)
+        self.assertGreater(m["endpoint_stat_requests_total"], 0)
+        self.assertGreater(m["endpoint_read_requests_total"], 0)
+        self.assertGreater(m["range_requests_total"], 0)
+        self.assertGreater(m["range_bytes_received"], 0)
+        self.assertEqual(m["range_bytes_received"], m["range_bytes_requested"])
+        self.assertGreater(m["response_bytes_received"], 0)
+        self.assertGreater(m["request_duration_us_total"], 0)
+        self.assertEqual(
+            m["http_requests_total"],
+            sum(v for k, v in m.items() if k.startswith("endpoint_") and k.endswith("_requests_total")),
+        )
+        self.assertNotIn(str(self.agent.port), json.dumps(m))
+        self.assertNotIn(TOKEN, json.dumps(m))
+
+    def test_reset_zeroes_every_counter(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.read()
+        self.assertGreater(self.snapshot()["http_requests_total"], 0)
+        self.assertEqual(self.q("SELECT cloudfs_metrics_reset()"), [("OK: metrics reset",)])
+        m = self.snapshot()
+        self.assertTrue(all(v == 0 for v in m.values()), m)
+        self.assertFalse(any(k.startswith(("endpoint_", "http_status_2")) for k in m), m)
+
+    def test_off_counts_nothing(self):
+        self.read()
+        m = self.snapshot()
+        self.assertTrue(all(v == 0 for v in m.values()), m)
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.read()
+        counted = self.snapshot()
+        self.con.execute("SET cloudfs_metrics = false")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.read()
+        self.assertEqual(self.snapshot(), counted)
+
+    def test_one_collector_for_every_connection(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        other = self.con.cursor()
+        other.execute(f"SELECT count(*) FROM '{self.base}/rows.parquet'").fetchall()
+        self.assertGreater(self.snapshot()["http_requests_total"], 0)
+        other.close()
+
+
 class MockAgent:
     """A stand-in for cloudfs-agent that misbehaves on /v1/read in a scripted way.
 
@@ -704,6 +783,103 @@ class ErrorsTest(CloudfsTest):
         dead = f"vfs://127.0.0.1:{free_port()}"
         message = self.assertFails(f"SELECT * FROM read_csv('{dead}/data/*.csv')", "cannot expand")
         self.assertNotIn("No files found", message)
+
+
+class TableFunctionsTest(CloudfsTest):
+    """ls(), stat() and du(): pattern semantics, argument checks, error types (#62)."""
+
+    @classmethod
+    def populate(cls, root):
+        write_file(root, "t/a.csv", "n\n1\n")
+        write_file(root, "t/b.txt", "hi")
+        write_file(root, "t/sub/c.csv", "n\n2\n")
+        os.makedirs(os.path.join(root, "t", "sub", "deep"))
+
+    def rel(self, rows):
+        return sorted(tuple([r[0].replace(self.base, ""), *r[1:]]) for r in rows)
+
+    def test_pattern_applies_to_folders(self):
+        rows = self.q(f"SELECT name, type FROM ls('{self.base}/t/', pattern := '*.csv')")
+        self.assertEqual(rows, [("a.csv", "file")])
+        rows = self.q(f"SELECT name, type FROM ls('{self.base}/t/', pattern := 's*')")
+        self.assertEqual(rows, [("sub", "directory")])
+
+    def test_recursive_pattern_descends_into_non_matching_folders(self):
+        rows = self.q(f"SELECT url, type FROM ls('{self.base}/t/', recursive := true, pattern := '*.csv')")
+        self.assertEqual(self.rel(rows), [("/t/a.csv", "file"), ("/t/sub/c.csv", "file")])
+
+    def test_du_on_a_file_is_rejected(self):
+        with self.assertRaises(duckdb.InvalidInputException) as ctx:
+            self.q(f"SELECT * FROM du('{self.base}/t/a.csv')")
+        self.assertIn("is a file, not a directory", str(ctx.exception))
+
+    def test_null_url_is_rejected(self):
+        for fn in ["ls", "stat", "du"]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(duckdb.InvalidInputException) as ctx:
+                    self.q(f"SELECT * FROM {fn}(NULL)")
+                self.assertIn(f"{fn}: URL must not be NULL", str(ctx.exception))
+
+    def test_unknown_scheme_is_invalid_input(self):
+        with self.assertRaises(duckdb.InvalidInputException) as ctx:
+            self.q("SELECT * FROM stat('nope://x/y')")
+        self.assertIn("No backend registered", str(ctx.exception))
+
+    def test_missing_path_is_an_io_error(self):
+        for fn in ["ls", "stat", "du"]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(duckdb.IOException) as ctx:
+                    self.q(f"SELECT * FROM {fn}('{self.base}/t/nope')")
+                message = str(ctx.exception)
+                self.assertIn(f"cloudfs: cannot access '{self.base}/t/nope'", message)
+                self.assertIn("not found", message)
+
+    def test_unreachable_agent_is_an_io_error(self):
+        dead = f"vfs://127.0.0.1:{free_port()}"
+        for fn in ["ls", "stat", "du"]:
+            with self.subTest(fn=fn):
+                with self.assertRaises(duckdb.IOException) as ctx:
+                    self.q(f"SELECT * FROM {fn}('{dead}/t/')")
+                self.assertIn("cloudfs: cannot access", str(ctx.exception))
+
+    def test_clear_cache_validates_the_scheme(self):
+        self.assertEqual(self.q("SELECT cloudfs_clear_cache('vfs')"), [("OK: cache cleared for 'vfs'",)])
+        self.assertEqual(self.q("SELECT cloudfs_clear_cache('all')"), [("OK: all caches cleared",)])
+        with self.assertRaises(duckdb.InvalidInputException) as ctx:
+            self.q("SELECT cloudfs_clear_cache('xyz')")
+        self.assertIn("unknown scheme 'xyz'", str(ctx.exception))
+        self.assertIn("vfs", str(ctx.exception))
+        with self.assertRaises(duckdb.InvalidInputException):
+            self.q("SELECT cloudfs_clear_cache(NULL)")
+
+
+class TokenRotationTest(unittest.TestCase):
+    """ls() and du() fetch the token when they run, not when they are bound (#62)."""
+
+    def test_prepared_listing_uses_the_current_token(self):
+        root = tempfile.mkdtemp(dir=WORKDIR)
+        write_file(root, "r/a.csv", "n\n1\n")
+        write_file(root, "r/sub/b.csv", "n\n22\n")
+        agent = Agent(AGENT_BIN, root, token="first-token")
+        con = connect()
+        try:
+            con.execute("CREATE SECRET rot (TYPE vfs, TOKEN 'first-token')")
+            con.execute(f"PREPARE ls_all AS SELECT count(*) FROM ls('{agent.base}/r/', recursive := true)")
+            con.execute(f"PREPARE du_all AS SELECT sum(file_count) FROM du('{agent.base}/r/')")
+            self.assertEqual(con.execute("EXECUTE ls_all").fetchall(), [(3,)])
+            self.assertEqual(con.execute("EXECUTE du_all").fetchall(), [(3,)])
+
+            # Rotate the token: same address, new credential on both sides.
+            agent.stop()
+            agent = Agent(AGENT_BIN, root, token="second-token", port=agent.port)
+            con.execute("DROP SECRET rot")
+            con.execute("CREATE SECRET rot (TYPE vfs, TOKEN 'second-token')")
+
+            self.assertEqual(con.execute("EXECUTE ls_all").fetchall(), [(3,)])
+            self.assertEqual(con.execute("EXECUTE du_all").fetchall(), [(3,)])
+        finally:
+            con.close()
+            agent.stop()
 
 
 class RootProtectionTest(CloudfsTest):
@@ -987,6 +1163,30 @@ class SecretLifecycleTest(unittest.TestCase):
             with self.assertRaises(duckdb.Error) as ctx:
                 self.read(con, a)
             self.assertIn("no secret matches", str(ctx.exception))
+        finally:
+            con.close()
+
+    def test_cached_metadata_does_not_outlive_its_secret(self):
+        # glob() without a wildcard is an existence check answered by the
+        # metadata cache; it must not answer for a secret that is gone or for
+        # other credentials (issue #59).
+        a, _ = self.agents
+        con = connect()
+        url = f"{a.base}/data/v.csv"
+        exists = f"SELECT count(*) FROM glob('{url}')"
+        try:
+            con.execute("CREATE SECRET s (TYPE vfs, TOKEN 'token-a')")
+            self.assertEqual(self.read(con, a), [(1,)])
+            self.assertEqual(con.execute(exists).fetchall(), [(1,)])
+            con.execute("DROP SECRET s")
+            for sql in (exists, f"SELECT n FROM read_csv('{url}')"):
+                with self.assertRaises(duckdb.Error) as ctx:
+                    con.execute(sql).fetchall()
+                self.assertIn("no secret matches", str(ctx.exception))
+            con.execute("CREATE SECRET s (TYPE vfs, TOKEN 'wrong')")
+            with self.assertRaises(duckdb.Error) as ctx:
+                con.execute(exists).fetchall()
+            self.assertIn("403", str(ctx.exception))
         finally:
             con.close()
 

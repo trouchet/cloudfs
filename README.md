@@ -111,6 +111,46 @@ SELECT * FROM glob('vfs://host:8765/logs/**/2024-*/[a-m]*.csv');
 
 A file whose name itself contains `[` or `?` is still found by its exact name.
 
+### Table Functions
+
+| Function                                      | Returns                                                     |
+| --------------------------------------------- | ----------------------------------------------------------- |
+| `ls(url, recursive := false, pattern := '*')` | the entries of a folder, or one row for a file              |
+| `stat(url)`                                   | one row describing a file or folder                         |
+| `du(url)`                                     | one row per folder under `url`, totals including subfolders |
+
+`ls()` and `stat()` return `url`, `name`, `type` (`file` or `directory`), `size`
+and `size_pretty` (`NULL` for folders), `modified` and `etag`. `du()` returns
+`directory`, `file_count`, `total_size` and `size_pretty`; its argument must be
+a folder.
+
+`pattern` is matched against each entry's name, folders included, with the
+single-segment rules of [Glob Patterns](#glob-patterns) (`*`, `?` and character
+classes). With `recursive := true` the walk still descends into folders whose
+name does not match, like `find -name`:
+
+```sql
+-- every CSV below Projects, at any depth; no folder rows
+SELECT url, size FROM ls('odfs://me/Projects/', recursive := true, pattern := '*.csv');
+```
+
+`etag` is whatever the provider uses to tell versions apart, so compare values
+only within one provider:
+
+| Scheme         | `etag` holds                                              |
+| -------------- | --------------------------------------------------------- |
+| `spfs`, `odfs` | Microsoft Graph `eTag`                                    |
+| `gdfs`         | `md5Checksum`; empty for folders and Google-native files  |
+| `dbxfs`        | Dropbox `content_hash`; empty for folders                 |
+| `vfs`          | `<size>-<modification time in ns>`, computed by the agent |
+| `sftp`         | always empty                                              |
+
+A `NULL` URL or one no backend handles is an invalid argument
+(`Invalid Input Error`); a path that does not exist, a refused credential or an
+unreachable server is an `IO Error`, as when reading the same URL. Credentials
+are looked up while the function runs, page by page, so a long recursive listing
+survives a token refresh and a prepared statement uses the current secret.
+
 ### Supported Protocols
 
 | Protocol     | Provider        | Example URL                                                 |
@@ -189,6 +229,9 @@ SELECT cloudfs_clear_cache();       -- drop all cached metadata
 SELECT cloudfs_clear_cache('spfs'); -- drop cached metadata for one scheme
 ```
 
+`cloudfs_clear_cache(scheme)` accepts a scheme listed by `cloudfs_providers()`,
+or `'all'` / `'*'` for everything; any other value is an error.
+
 ### Timeouts
 
 An HTTP request (`vfs://`, `spfs://`, `odfs://`, `gdfs://`, `dbxfs://`) fails
@@ -208,6 +251,62 @@ RESET cloudfs_http_timeout;
 Each request, its retries and the waits between them included, also ends after 2
 minutes. The setting does not apply to `sftp://`.
 
+### Metrics (experimental)
+
+> **Experimental.** `cloudfs_metrics`, `cloudfs_metrics_reset()` and
+> `cloudfs_metrics_snapshot()` exist for the [benchmarks](benchmarks/README.md).
+> Their names and output may change in any release, without notice.
+
+CloudFS can count the HTTP requests it makes (`vfs://`, `spfs://`, `odfs://`,
+`gdfs://`, `dbxfs://`; not `sftp://`): requests, attempts, statuses, transport
+errors, retries and their waits, bytes, range reads, new connections and
+durations. Counting is off by default and applies to the whole database.
+
+```sql
+SET cloudfs_metrics = true;          -- start counting (default false)
+SELECT cloudfs_metrics_reset();      -- zero every counter: "OK: metrics reset"
+SELECT count(*) FROM 'vfs://host:8765/data/*.parquet';
+SELECT cloudfs_metrics_snapshot();   -- the counters, as JSON
+SET cloudfs_metrics = false;         -- stop counting; the values stay readable
+```
+
+`cloudfs_metrics_snapshot()` returns one line of JSON:
+
+```json
+{"schema_version":"1.0","metrics":{"http_requests_total":3,"http_attempts_total":3,...}}
+```
+
+- `schema_version` changes when a key is renamed or removed or changes meaning,
+  not when one is added.
+- `metrics` maps each counter to an integer. These keys are always present:
+  `http_requests_total` (logical requests), `http_attempts_total`,
+  `http_status_total`, `http_429_total`, `http_503_total`, `http_5xx_total`,
+  `http_transport_errors_total`, `http_retries_total`,
+  `http_retries_after_status_total`, `http_retries_after_transport_total`,
+  `retry_after_received_total`, `retry_after_wait_ms_total`,
+  `backoff_wait_ms_total`, `retry_stopped_wait_too_long_total`,
+  `retry_stopped_elapsed_total`, `request_bytes_sent`,
+  `response_bytes_received`, `range_requests_total`, `range_bytes_requested`,
+  `range_bytes_received`, `new_connections_total`, `connection_time_us_total`,
+  `time_to_first_byte_us_total` and `request_duration_us_total`.
+- These appear only when non-zero (absent means 0): `http_status_<code>_total`,
+  `http_transport_errors_curl_<CURLcode>_total`, and per endpoint of the VFS
+  agent (`stat`, `read`, `list`, `upload_start`, `upload_chunk`,
+  `upload_finish`, `upload_abort`, `delete`, `mkdir`, `move`, `ping`, or `other`
+  for every other URL) `endpoint_<name>_requests_total`, `_attempts_total`,
+  `_duration_us_sum`, `_duration_count` and the duration histogram
+  `_duration_us_lt_<upper bound in µs>` (`_lt_inf` for the last bucket).
+
+No URL, path, query string, header or token is ever recorded. Counters are exact
+under concurrency; a snapshot taken while requests are running is not a single
+point in time, and `cloudfs_metrics_reset()` is meant for when no query is
+running.
+
+Recording one request and its attempt costs 3–5 ns with counting off and 120–190
+ns with it on, against the milliseconds of an HTTP request (`make -C test/cpp`
+prints it; Intel Core i7-11390H, WSL2, GCC 13 `-O2`, one thread). Each request
+also reads the `cloudfs_metrics` setting once, on or off.
+
 ### What Is Cached
 
 CloudFS caches metadata only, never file contents:
@@ -223,6 +322,24 @@ file rewritten by another process is read in full by the next query. Existence
 checks and listings can lag behind an outside change for up to 15 minutes;
 `cloudfs_clear_cache()` drops everything immediately.
 
+Every entry belongs to the secret that produced it (its storage, name and
+options), and is used only while that secret is the one whose `SCOPE` matches
+the URL:
+
+- After `DROP SECRET`, the next access fails with `no secret matches`, cache or
+  not. A file handle that is already open (a query still running) keeps its size
+  and location, but each read asks for a token again, so it fails as well.
+- `CREATE OR REPLACE SECRET` with different options starts with an empty cache;
+  replacing a secret with identical options keeps its entries.
+- Secrets with different scopes never share entries, even on the same site or
+  drive.
+- An interactive `oauth` secret re-authorized as another user keeps its options,
+  and therefore its cache. Run `cloudfs_clear_cache()` after switching accounts
+  this way.
+
+Entries of a dropped secret are not used again unless a secret with the same
+name and options is created; otherwise they expire with their lifetime.
+
 ## ⚠️ Known Limitations
 
 - **Google service accounts can only write into shared drives.** They can read
@@ -234,7 +351,9 @@ checks and listings can lag behind an outside change for up to 15 minutes;
   visible when it is closed; random-access writes are rejected.
 - **Persistent secrets are stored unencrypted** by DuckDB, including the OAuth
   refresh token CloudFS keeps for persistent `oauth` secrets (opt out with
-  `PERSIST_TOKEN false`).
+  `PERSIST_TOKEN false`). See
+  [Persistent secrets on disk](docs/CREDENTIALS.md#persistent-secrets-on-disk)
+  for what each secret type exposes and how to limit it.
 
 ## 📁 Project Structure
 
@@ -345,9 +464,10 @@ python3 test/test_suite.py
 # sshd on a loopback port with throwaway keys)
 python3 test/test_sftp_suite.py
 
-# Unit tests: request/response helpers, then upload and OAuth persistence
+# Unit tests: request/response helpers, then upload, OAuth persistence and
+# per-secret caching
 make -C test/cpp
-make -C test/cpp upload oauth
+make -C test/cpp upload oauth cache
 
 # Agent tests
 (cd agent && go test ./...)

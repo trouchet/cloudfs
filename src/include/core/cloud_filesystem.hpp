@@ -10,6 +10,7 @@
 
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 // Windows SDK defines CreateDirectory/RemoveDirectory/MoveFile as macros
 // that expand to CreateDirectoryA/W etc., breaking the override declarations.
@@ -44,6 +45,9 @@ class CloudFileSystem : public FileSystem {
     // The database setting with the seconds an HTTP request may go without
     // data (CloudHttpClient::SetStallTimeout).  Registered by the extension.
     static constexpr const char* kHttpTimeoutSetting = "cloudfs_http_timeout";
+    // The database setting that turns the HTTP metrics on
+    // (CloudHttpClient::SetMetricsSwitch).  Registered by the extension.
+    static constexpr const char* kMetricsSetting = "cloudfs_metrics";
 
     explicit CloudFileSystem(DatabaseInstance& db);
     ~CloudFileSystem() override;
@@ -70,14 +74,9 @@ class CloudFileSystem : public FileSystem {
     // Also returns the access token of the secret matching `url`.
     bool GetRootIdPublic(ICloudBackend* b, const std::string& url, const std::string& raw_root,
                          std::string& out_token, std::string& out_root_id, std::string& out_err) {
-        if (!GetToken(url, out_token, out_err))
-            return false;
-        if (cache_.GetRootId(b->Scheme(), raw_root, out_root_id))
-            return true;
-        if (!b->ResolveRoot(raw_root, out_token, out_root_id, out_err))
-            return false;
-        cache_.PutRootId(b->Scheme(), raw_root, out_root_id);
-        return true;
+        std::string identity;
+        return GetToken(url, out_token, out_err) && CacheIdentity(*b, url, identity, out_err) &&
+               RootIdFor(*b, url, identity, raw_root, out_root_id, out_err);
     }
     bool GetTokenPublic(const std::string& url, std::string& out_token, std::string& err) {
         return GetToken(url, out_token, err);
@@ -107,7 +106,12 @@ class CloudFileSystem : public FileSystem {
                    FileOpener* opener = nullptr) override;
     void MoveFile(const string& src, const string& dst,
                   optional_ptr<FileOpener> opener = nullptr) override;
+    // Removing a file that a handle of this file system is still writing
+    // abandons that write first, as on a local disk: DuckDB removes the
+    // target of a failed COPY before it destroys the handle, which would
+    // otherwise complete the upload and bring the file back (#102).
     void RemoveFile(const string& f, optional_ptr<FileOpener> opener = nullptr) override;
+    bool TryRemoveFile(const string& f, optional_ptr<FileOpener> opener = nullptr) override;
     bool FileExists(const string& f, optional_ptr<FileOpener> opener = nullptr) override;
 
     vector<OpenFileInfo> Glob(const string& path, FileOpener* opener = nullptr) override;
@@ -128,14 +132,26 @@ class CloudFileSystem : public FileSystem {
     // Get an access token for a URL, using the secret whose scope matches it
     bool GetToken(const std::string& url, std::string& out_token, std::string& err);
 
+    // The namespace of `url`'s cache entries: the identity of the secret that
+    // serves it (CloudSecretRegistry::ResolveIdentity).  Fails, like GetToken,
+    // when no secret matches, so a cached answer is never given without one.
+    bool CacheIdentity(ICloudBackend& backend, const std::string& url, std::string& out_identity,
+                       std::string& err);
+
+    // The internal ID of `raw_root` as the secret `identity` sees it (OneDrive's
+    // "me" is a different drive for every account), cached per identity.
+    bool RootIdFor(ICloudBackend& backend, const std::string& url, const std::string& identity,
+                   const std::string& raw_root, std::string& out_root_id, std::string& err);
+
     // Resolve path → CloudItem.  The item cache answers unless `revalidate`
     // is set, in which case the server is asked and the cache refreshed.
     bool ResolvePath(ICloudBackend& backend, const std::string& url, CloudItem& out_item,
                      std::string& out_root_id, std::string& err, bool revalidate = false);
 
-    // Ensure download URL is fresh for a CloudItem
-    bool EnsureDownloadUrl(ICloudBackend& backend, const std::string& root_id, CloudItem& item,
-                           const std::string& token, std::string& err);
+    // Ensure download URL is fresh for a CloudItem of `url`
+    bool EnsureDownloadUrl(ICloudBackend& backend, const std::string& url,
+                           const std::string& root_id, CloudItem& item, const std::string& token,
+                           std::string& err);
 
   public:
     // Complete the upload of a handle opened for writing.  Called from
@@ -161,11 +177,20 @@ class CloudFileSystem : public FileSystem {
                       const std::string& name_pattern, vector<OpenFileInfo>& results,
                       const std::string& token);
 
+    // Handles with an upload in progress, by URL: registered when opened for
+    // writing, removed when the upload is finished or aborted.
+    void TrackUpload(CloudFileHandle& h);
+    void UntrackUpload(CloudFileHandle& h);
+    // Abort every upload in progress to `url`.  True when there was one.
+    bool AbortUploadsTo(const std::string& url) noexcept;
+
     std::unordered_map<std::string, unique_ptr<ICloudBackend>> backends_;
     CloudSecretRegistry secrets_;
     CloudCache cache_;
     CloudHttpClient http_; // shared HTTP client (all backends may use it)
     mutable std::mutex mu_;
+    std::mutex uploads_mu_;
+    std::unordered_multimap<std::string, CloudFileHandle*> uploads_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

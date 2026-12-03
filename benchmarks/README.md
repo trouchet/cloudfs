@@ -1,7 +1,8 @@
 # CloudFS benchmarks
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
-this directory currently holds the dataset generators and the runner.
+this directory currently holds the dataset generators, the runner and the
+aggregator.
 
 ## Datasets
 
@@ -86,23 +87,110 @@ Each run writes `results/<run-id>/`:
   checkout had uncommitted changes), Python, DuckDB and CloudFS versions,
   scenario, profile, workload, concurrency, threads, cache state, iteration
   counts, start and end times, and `status`.
-- `samples.jsonl`: one line per measured iteration, with its duration in
-  nanoseconds, its integrity check and the workload's metrics. Warm-up
-  iterations are not written.
 
-Both follow `benchmarks/schema/result-1.0.json`. `status` is `running` until the
-run ends, so a killed run is never taken for a finished one. A run is `invalid`
-when any iteration fails its integrity check, the run is interrupted or the
-workload raises. Exit status: 0 valid, 1 invalid, 2 configuration or usage
-error, 130 interrupted. Anything that aggregates results must read runs through
-`benchmarks.runner.results.load_for_aggregation`, which refuses every run that
-is not `valid` and complete.
+- `samples.jsonl`: one line per measured iteration, with its duration in
+  nanoseconds, its integrity check and the workload's metrics, plus the resource
+  metrics below. Warm-up iterations are not written.
+
+- `resources.json`: how resources were sampled (interval, number of readings,
+  mean cost of a reading, watched PIDs and temporary directory), what could not
+  be read and why, and the agent's exit status.
+
+- `environment.json`: where the run ran (RFC §7.1): topology, OS, kernel,
+  architecture, CPU, memory, the data directory and its filesystem, the network
+  round-trip time to the agent (`network_rtt_ms`: median and samples of
+  `rtt_pings` pings), the agent version, and the Python, DuckDB, extension and
+  agent binary versions or SHA-256. A value this platform cannot provide is
+  `null` and `unavailable` says why. The agent token is never written.
+
+`run.json` and `samples.jsonl` follow `benchmarks/schema/result-1.0.json`.
+`status` is `running` until the run ends, so a killed run is never taken for a
+finished one. A run is `invalid` when any iteration fails its integrity check,
+the run is interrupted or the workload raises. Exit status: 0 valid, 1 invalid,
+2 configuration or usage error, 130 interrupted. Anything that aggregates
+results must read runs through `benchmarks.runner.results.load_for_aggregation`,
+which refuses every run that is not `valid` and complete.
+
+### Resources
+
+During every measured iteration a background thread reads `/proc/<pid>/` of the
+client (the runner's Python and DuckDB process) and, for `vfs-local`, of the
+agent, every `resource_interval_ms` (scenario key, default 50). Each sample
+gets, per process, `resources.<client|agent>.rss_peak_bytes`, `rss_hwm_bytes`,
+`cpu_user_s`, `cpu_system_s`, `io_read_bytes`, `io_write_bytes`, `open_fds_peak`
+and `tcp_connections_peak`, plus `resources.temp_dir_peak_bytes`, the peak size
+of `ctx.temp_dir` (the scenario's `temp_dir`, or a folder of the run's working
+directory). CPU and I/O cover the iteration only; peaks are the highest values
+read during it. Being numeric metrics, they are aggregated like any other.
+
+Where a value cannot be read (no `/proc` outside Linux, an agent on another
+host), it is left out and `resources.json` says why; the run does not fail. One
+reading of a process costs about 1.2 ms on WSL2, almost all of it the TCP
+tables, which are read only for processes that hold sockets; that is about 5% of
+one core at 50 ms. `resources.json` records the cost measured in each run. The
+`resources.` metric prefix is reserved.
+
+### Topologies
+
+A scenario's `topology` says how the workload reaches CloudFS:
+
+- `none` (default): no agent.
+- `vfs-local`: the runner starts a `cloudfs-agent` on a free loopback port
+  (`$CLOUDFS_AGENT`, or built from `agent/` with `go build`), serving the
+  scenario's `dataset` directory or an empty folder, checks it with `/v1/ping`,
+  and stops it when the run ends, including after an error or Ctrl-C.
+- `vfs-remote`: an agent you run elsewhere; the endpoint comes from the
+  scenario's `endpoint` or `$CLOUDFS_VFS_ENDPOINT`, the token from
+  `$CLOUDFS_VFS_TOKEN` (or the variable named by `token_env`).
+
+```bash
+python -m benchmarks run --scenario vfs-local --workload noop
+CLOUDFS_VFS_ENDPOINT=https://vps:8765 CLOUDFS_VFS_TOKEN=... \
+    python -m benchmarks run --scenario vfs-remote --workload noop
+```
+
+A scenario with `dataset = "<dir>"` has that directory checked against its
+`manifest.json` before anything starts; a mismatch makes the run invalid without
+a single iteration. The workload gets the agent as `ctx.endpoint` (`url`,
+`token`, `vfs_base`, `agent_version`) and the dataset as `ctx.dataset`. A
+workload that sets `needs_extension = True` refuses to start unless
+`$CLOUDFS_EXTENSION` or a build of the checkout exists.
+
+## Summaries
+
+```bash
+python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
+```
+
+writes `results/<run-id>/summary.json` (schema
+`benchmarks/schema/summary-1.0.json`). Every run gets a summary with a
+`classification`:
+
+- `valid`: the run passes `load_for_aggregation`, and only then is it
+  aggregated;
+- `invalid`: an integrity check failed, or the result files are unreadable or do
+  not validate (this wins over the other two);
+- `failed`: the workload raised, the run was interrupted, or it never finished;
+- `blocked`: a guardrail stopped it (a reason starting with `blocked:`).
+
+For a valid run, `duration_ns` and each workload metric get `n`, `median`, `mad`
+(median absolute deviation, unscaled), `mean`, `min`, `max` and `p50`; `p95`
+needs at least 30 values and `p99` at least 100, otherwise they are `null` and
+`omitted` says why. Percentiles interpolate linearly between the closest ranks.
+`throughput` divides the iteration count and each metric's total by the summed
+sample durations; `samples` counts planned, recorded, passed and failed samples
+and the error rate. Exit status: 0 when every run is valid, 1 when any is not
+(its summary is still written, without statistics), 2 when a directory does not
+exist.
 
 ## Tests
 
 ```bash
 python -m unittest discover -s benchmarks/tests -t .
 ```
+
+The tests that start a real agent need `$CLOUDFS_AGENT` or Go on the `PATH` and
+are skipped otherwise.
 
 They need only the Python standard library, except the Parquet and Smoke profile
 tests, which need the `duckdb` package and are skipped without it. CI

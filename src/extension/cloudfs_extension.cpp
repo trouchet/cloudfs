@@ -14,12 +14,37 @@
 #include "providers/gdrive_backend.hpp"
 #include "providers/onedrive_backend.hpp"
 #include "providers/sftp_backend.hpp"
+#include "providers/sftp_util.hpp"
 #include "providers/sharepoint_backend.hpp"
 #include "providers/vfs_backend.hpp"
 
+#include <algorithm>
 #include <fstream>
 
 namespace duckdb {
+
+// cloudfs_clear_cache(scheme): a registered scheme, or "all" / "*" for every
+// cache.  Anything else is a mistake that would otherwise clear nothing.
+static std::string ClearCacheFor(CloudFileSystem& cfs, const Value& arg) {
+    if (arg.IsNull())
+        throw InvalidInputException("cloudfs_clear_cache: scheme must not be NULL");
+    auto scheme = arg.ToString();
+    if (scheme == "*" || scheme == "all") {
+        cfs.GetCache().ClearAll();
+        return "OK: all caches cleared";
+    }
+    auto schemes = cfs.RegisteredSchemes();
+    if (std::find(schemes.begin(), schemes.end(), scheme) == schemes.end()) {
+        std::string valid;
+        for (auto& known : schemes)
+            valid += (valid.empty() ? "" : ", ") + known;
+        throw InvalidInputException(
+            "cloudfs_clear_cache: unknown scheme '%s' (expected one of: %s, or 'all')", scheme,
+            valid);
+    }
+    cfs.GetCache().ClearScheme(scheme);
+    return "OK: cache cleared for '" + scheme + "'";
+}
 
 // Reject a missing required option with a uniform message.
 static std::string Require(const SecretParams& p, const char* key, const char* what) {
@@ -44,6 +69,15 @@ static std::shared_ptr<ICloudAuthProvider> MakeVFSAuth(const SecretParams& p) {
             throw InvalidInputException("vfs: CA_CERT '%s' cannot be read", cred.ca_cert);
     }
     return std::make_shared<VFSAuth>(std::move(cred));
+}
+
+// The options every sftp provider accepts.
+static SFTPCredential SFTPCommonCredential(const SecretParams& p, const char* method) {
+    SFTPCredential cred;
+    cred.Set(SFTPCredential::kMethod, method);
+    cred.Set(SFTPCredential::kUser, p.Get("user"));
+    cred.Set(SFTPCredential::kHost, p.Get("host"));
+    return cred;
 }
 
 // Fallback client for the Microsoft device-code login when CLIENT_ID is not
@@ -155,22 +189,26 @@ static void RegisterSecretProviders(ExtensionLoader& loader, CloudSecretRegistry
     });
 
     // ── SFTP ──────────────────────────────────────────────────────────────────
-    // The SFTP backend receives its credentials through the "token" string:
-    //   "keyfile:/home/user/.ssh/id_rsa[:passphrase]", "agent:", "password:secret"
+    // The SFTP backend receives the secret's options joined into one string;
+    // see SFTPCredential.  USER is the user for URLs that name none, and HOST,
+    // when set, is the only host the secret's credentials are sent to.
     secrets.Register(loader, "sftp", "keyfile", {"host", "user", "key_path", "passphrase"},
                      [](const SecretParams& p) -> AuthPtr {
-                         std::string tok = "keyfile:" + Require(p, "key_path", "sftp keyfile");
-                         if (!p.Get("passphrase").empty())
-                             tok += ":" + p.Get("passphrase");
-                         return std::make_shared<SFTPAuth>(tok);
+                         auto cred = SFTPCommonCredential(p, "keyfile");
+                         cred.Set(SFTPCredential::kKeyPath, Require(p, "key_path", "sftp keyfile"));
+                         cred.Set(SFTPCredential::kPassphrase, p.Get("passphrase"));
+                         return std::make_shared<SFTPAuth>(cred.Join());
                      });
-    secrets.Register(loader, "sftp", "agent", {"host", "user"}, [](const SecretParams&) -> AuthPtr {
-        return std::make_shared<SFTPAuth>("agent:");
-    });
+    secrets.Register(loader, "sftp", "agent", {"host", "user"},
+                     [](const SecretParams& p) -> AuthPtr {
+                         return std::make_shared<SFTPAuth>(SFTPCommonCredential(p, "agent").Join());
+                     });
     secrets.Register(loader, "sftp", "password", {"host", "user", "password"},
                      [](const SecretParams& p) -> AuthPtr {
-                         return std::make_shared<SFTPAuth>("password:" +
-                                                           Require(p, "password", "sftp password"));
+                         auto cred = SFTPCommonCredential(p, "password");
+                         cred.Set(SFTPCredential::kPassword,
+                                  Require(p, "password", "sftp password"));
+                         return std::make_shared<SFTPAuth>(cred.Join());
                      });
 
     // ── VFS (cloudfs-agent) ───────────────────────────────────────────────────
@@ -189,6 +227,15 @@ static void SetHttpTimeout(ClientContext& context, SetScope scope, Value& parame
         throw InvalidInputException("%s must be at least 1 (seconds)",
                                     CloudFileSystem::kHttpTimeoutSetting);
     DBConfig::GetConfig(context).SetOption(CloudFileSystem::kHttpTimeoutSetting, parameter);
+}
+
+// SET cloudfs_metrics.  Like cloudfs_http_timeout: the HTTP client, and so its
+// counters, are shared by every session of the database.
+static void SetMetrics(ClientContext& context, SetScope scope, Value& parameter) {
+    if (scope == SetScope::SESSION || scope == SetScope::LOCAL)
+        throw InvalidInputException("%s applies to the whole database: use SET or SET GLOBAL",
+                                    CloudFileSystem::kMetricsSetting);
+    DBConfig::GetConfig(context).SetOption(CloudFileSystem::kMetricsSetting, parameter);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -223,6 +270,11 @@ static void LoadInternal(ExtensionLoader& loader) {
         "receiving data, connecting included, before it fails with a timeout",
         LogicalType::BIGINT, Value::BIGINT(CloudHttpClient::kDefaultStallTimeoutS), SetHttpTimeout,
         SetScope::GLOBAL);
+    DBConfig::GetConfig(db).AddExtensionOption(
+        CloudFileSystem::kMetricsSetting,
+        "Count the HTTP requests of every scheme (experimental, for benchmarks): read them with "
+        "cloudfs_metrics_snapshot(), zero them with cloudfs_metrics_reset()",
+        LogicalType::BOOLEAN, Value::BOOLEAN(false), SetMetrics, SetScope::GLOBAL);
 
     // ── 3. Register secret types for each provider ────────────────────────────
     RegisterSecretProviders(loader, cfs->GetSecrets());
@@ -256,16 +308,34 @@ static void LoadInternal(ExtensionLoader& loader) {
                                          cfs->GetCache().ClearAll();
                                          r.SetValue(0, Value("OK: all caches cleared"));
                                      }));
-        s.AddFunction(ScalarFunction({LogicalType::VARCHAR}, LogicalType::VARCHAR,
-                                     [cfs](DataChunk& args, ExpressionState&, Vector& r) {
-                                         auto sc = args.data[0].GetValue(0).ToString();
-                                         if (sc == "*" || sc == "all")
-                                             cfs->GetCache().ClearAll();
-                                         else
-                                             cfs->GetCache().ClearScheme(sc);
-                                         r.SetValue(0, Value("OK: cache cleared for '" + sc + "'"));
-                                     }));
+        ScalarFunction one({LogicalType::VARCHAR}, LogicalType::VARCHAR,
+                           [cfs](DataChunk& args, ExpressionState&, Vector& r) {
+                               r.SetValue(0, Value(ClearCacheFor(*cfs, args.data[0].GetValue(0))));
+                           });
+        // NULL reaches the function, which rejects it, instead of yielding NULL.
+        one.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+        s.AddFunction(one);
         loader.RegisterFunction(s);
+    }
+
+    // Experimental, for the benchmarks (#68); see README "Metrics".  Volatile,
+    // so that a query never reuses a value computed before its reads.  One
+    // value per chunk: a constant vector.
+    {
+        ScalarFunction snapshot(
+            "cloudfs_metrics_snapshot", {}, LogicalType::VARCHAR,
+            [cfs](DataChunk&, ExpressionState&, Vector& r) {
+                r.Reference(Value(MetricsSnapshotJson(cfs->GetHttpClient().Metrics().Snapshot())));
+            });
+        snapshot.SetVolatile();
+        loader.RegisterFunction(snapshot);
+        ScalarFunction reset("cloudfs_metrics_reset", {}, LogicalType::VARCHAR,
+                             [cfs](DataChunk&, ExpressionState&, Vector& r) {
+                                 cfs->GetHttpClient().Metrics().Reset();
+                                 r.Reference(Value("OK: metrics reset"));
+                             });
+        reset.SetVolatile();
+        loader.RegisterFunction(reset);
     }
 
     // Table functions: ls(), stat(), du()

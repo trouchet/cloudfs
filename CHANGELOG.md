@@ -5,8 +5,66 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
+  evidence level per cell.
+- Experimental HTTP metrics for the benchmarks: `SET cloudfs_metrics = true`
+  counts the requests, attempts, statuses, retries, bytes and durations of every
+  HTTP scheme; `cloudfs_metrics_snapshot()` returns them as versioned JSON
+  (`schema_version` "1.0") and `cloudfs_metrics_reset()` zeroes them. Off by
+  default; the names and output may change without notice (#68).
+
+### Changed
+
+- `ls(url, pattern := ...)` filters folders too: a folder row appears only when
+  its name matches. With `recursive := true` the walk still descends into every
+  folder, so `ls(url, recursive := true, pattern := '*.csv')` returns every CSV
+  at any depth and no folder rows (#62).
+- `ls()`, `stat()` and `du()` report a missing path, a refused credential or an
+  unreachable server as an `IO Error` ("cloudfs: cannot access '<url>': ...")
+  instead of an `Invalid Input Error`, the same as reading that URL. A `NULL`
+  URL or a URL no backend handles stays an `Invalid Input Error` (#62).
+- `cloudfs_clear_cache('all')` and `cloudfs_clear_cache('*')` answer "OK: all
+  caches cleared" (#62).
+
 ### Fixed
 
+- `sftp://`: `COPY ... TO` over an existing file failed with
+  `sftp rename failed` against OpenSSH, whose SFTP rename refuses an existing
+  destination. The rename now uses `posix-rename@openssh.com` when libssh2 and
+  the server offer it, and otherwise moves the old file aside, renames the new
+  one into place and removes the old one, moving it back if the second step
+  fails. In that fallback the file is briefly absent between the two renames;
+  see [Capabilities](docs/CAPABILITIES.md) (#100).
+- `sftp://`: a `COPY ... TO` that failed with `USE_TMP_FILE false` left a file
+  of the full size, its first ~100 MB all NUL bytes, in place of the target.
+  DuckDB removes the target of a failed `COPY` and only then closes the file,
+  which completed the upload and recreated it. Removing a file that is being
+  written now abandons the write first, as on a local disk, so nothing is left;
+  an SFTP chunk whose file is gone fails instead of recreating it, and a partial
+  file that cannot be removed is reported (#102).
+- `sftp://`: the secret's `USER` is used when the URL names no user
+  (`sftp://host/path`), and its `HOST`, when set, restricts the secret to that
+  host: a URL naming another host fails instead of being sent the key or
+  password. Both options used to be accepted and ignored (#103).
+- `sftp://`: a `KEY_PATH` containing `:` (a Windows path such as
+  `C:\Users\me\id_ed25519`) was split into a wrong path and passphrase, and a
+  key without `<KEY_PATH>.pub` beside it failed with "Unable to open public key
+  file". The public key is now derived from the private one when the file is
+  missing (#103).
+- `sftp://`: an SSH authentication failure names the user it tried, and an IPv6
+  literal in brackets (`sftp://me@[::1]:2222/x`) connects instead of failing
+  name resolution (#103).
+- `ls()` and `du()` fetch the access token for every page instead of reusing the
+  one captured when the query was bound, so a long recursive listing survives a
+  token refresh and a prepared statement uses the current secret (#62).
+- `du()` on a file fails with "du: '<url>' is a file, not a directory" instead
+  of a provider-specific listing error (#62).
+- `ls(NULL)`, `stat(NULL)` and `du(NULL)` fail with "<fn>: URL must not be NULL"
+  instead of "No backend registered for URL: NULL" (#62).
+- `cloudfs_clear_cache()` rejects `NULL` and schemes that are not registered
+  instead of answering "OK" (#62).
 - An HTTP request to a server that accepted the connection and then sent nothing
   hung for 2 minutes, and a query that made several such requests for much
   longer (#104). A request now fails after 30 s without data, with an error that
@@ -15,6 +73,22 @@ All notable changes to CloudFS are recorded here. The format follows
   (`SET cloudfs_http_timeout = 10`). The 2-minute limit per request now covers
   its last attempt too, instead of only the waits between attempts. SFTP is not
   covered yet.
+- Cached metadata is kept per secret. Two secrets scoped to different paths of
+  the same root (`odfs://me/a` and `odfs://me/b` for two OneDrive accounts) no
+  longer share one drive ID for 24 hours, and an existence check (`glob()`
+  without wildcards) no longer answers from the cache after `DROP SECRET` or for
+  a secret replaced with other credentials.
+- A read that gets fewer bytes than it asked for is an error, never data
+  ([#58](https://github.com/trouchet/cloudfs/issues/58)). A file that changed on
+  the server while DuckDB was reading it used to come back with the wrong
+  content, or hang `read_csv` in a loop of empty requests. A partial response is
+  now completed with further requests, and if the bytes still fall short the
+  query fails with "the file changed while being read". This covers SFTP end of
+  file as well.
+- A `206 Partial Content` response whose `Content-Range` does not start at the
+  requested offset is rejected instead of copied into the buffer.
+- HTTP 416 and 404 while reading an open file now say that the file changed or
+  was removed while being read, with the file's URL.
 
 ### Removed
 
@@ -27,25 +101,6 @@ All notable changes to CloudFS are recorded here. The format follows
 - The `ListFolderRecursive` overrides for SharePoint, OneDrive, Google Drive and
   SFTP. All four declare `supports_recursive_list = false`, which is the only
   thing that routes to the method, so none of them ran.
-
-### Added
-
-- [Capability matrix](docs/CAPABILITIES.md): what each backend does, with the
-  evidence level per cell.
-
-### Fixed
-
-- A read that gets fewer bytes than it asked for is an error, never data
-  ([#58](https://github.com/trouchet/cloudfs/issues/58)). A file that changed on
-  the server while DuckDB was reading it used to come back with the wrong
-  content, or hang `read_csv` in a loop of empty requests. A partial response is
-  now completed with further requests, and if the bytes still fall short the
-  query fails with "the file changed while being read". This covers SFTP end of
-  file as well.
-- A `206 Partial Content` response whose `Content-Range` does not start at the
-  requested offset is rejected instead of copied into the buffer.
-- HTTP 416 and 404 while reading an open file now say that the file changed or
-  was removed while being read, with the file's URL.
 
 ### Note on v0.2.0
 

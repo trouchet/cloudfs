@@ -42,12 +42,23 @@ class Context:
     params: dict
     workdir: str
     state: dict = dataclasses.field(default_factory=dict)
+    # scenarios.Endpoint of the agent for vfs-* topologies, None otherwise.
+    endpoint: object = None
+    # The scenario's dataset directory (validated against its manifest), or None.
+    dataset: str = None
+    # Where the workload should put temporary files (e.g. DuckDB's
+    # temp_directory): its peak size is sampled.  The scenario's temp_dir, or a
+    # folder of workdir.
+    temp_dir: str = None
 
 
 class Workload:
     """Base class of workloads.  Subclasses set ``id`` and implement ``run_sample`` and ``verify``."""
 
     id = None
+    # True when the workload loads the CloudFS extension: the run then refuses
+    # to start without one ($CLOUDFS_EXTENSION or a build of the checkout).
+    needs_extension = False
 
     def setup(self, ctx):
         pass

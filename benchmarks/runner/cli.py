@@ -5,15 +5,22 @@ Usage::
     python -m benchmarks run --workload noop
     python -m benchmarks run --scenario default --profile standard --workload noop \\
         [--config my.toml] [--results-dir results]
+    python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 
-Exit status: 0 for a valid run, 1 for an invalid run (integrity failure or
-workload error), 2 for a usage or configuration error, 130 when interrupted.
+Exit status of ``run``: 0 for a valid run, 1 for an invalid run (integrity
+failure or workload error), 2 for a usage or configuration error, 130 when
+interrupted.  ``summarize`` writes ``summary.json`` in each run directory and
+exits 0 when every run is valid, 1 when any is not (its summary is still
+written, without statistics), 2 when a directory does not exist.
 """
 
 import argparse
+import json
+import os
 import sys
 import traceback
 
+from benchmarks.report import aggregate
 from benchmarks.runner import config, execute, results, workload
 
 
@@ -26,12 +33,36 @@ def _parser(registry):
     run.add_argument("--profile", help="profile of the config (default: its [defaults].profile)")
     run.add_argument("--config", help=f"TOML configuration (default: {config.DEFAULT_CONFIG_PATH})")
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
+    summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
+    summarize.add_argument("run_dirs", nargs="+", metavar="RUN_DIR", help="results/<run-id> directory")
     return parser
+
+
+def _summarize(run_dirs):
+    missing = [d for d in run_dirs if not os.path.isdir(d)]
+    if missing:
+        for d in missing:
+            print(f"error: {d}: not a directory", file=sys.stderr)
+        return 2
+    status = 0
+    for run_dir in run_dirs:
+        path = aggregate.write_summary(run_dir)
+        print(path)
+        with open(path, encoding="utf-8") as f:
+            summary = json.load(f)
+        if summary["classification"] != "valid":
+            status = 1
+            print(f"{run_dir} is {summary['classification']}, not aggregated:", file=sys.stderr)
+            for reason in summary["reasons"]:
+                print(f"  - {reason}", file=sys.stderr)
+    return status
 
 
 def main(argv=None, registry=None):
     registry = registry or workload.REGISTRY
     args = _parser(registry).parse_args(argv)
+    if args.command == "summarize":
+        return _summarize(args.run_dirs)
 
     try:
         cfg = config.load(args.config, scenario=args.scenario, profile=args.profile)

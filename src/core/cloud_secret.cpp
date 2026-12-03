@@ -160,60 +160,86 @@ bool CloudSecretRegistry::GetAccessToken(const std::string& url, const std::stri
     return true;
 }
 
+bool CloudSecretRegistry::LookupSecret(const std::string& url, const std::string& secret_type,
+                                       Lookup& out, std::string& err) {
+    auto& manager = SecretManager::Get(db_);
+    auto transaction = CatalogTransaction::GetSystemTransaction(db_);
+    auto match = manager.LookupSecret(transaction, url, secret_type);
+    if (!match.HasMatch()) {
+        err = "cloudfs: no secret matches '" + url + "'. Run: CREATE SECRET (TYPE " + secret_type +
+              ", ...)";
+        return false;
+    }
+
+    auto* kv = dynamic_cast<const KeyValueSecret*>(match.secret_entry->secret.get());
+    if (!kv) {
+        err = "cloudfs: secret '" + match.GetSecret().GetName() + "' has an unexpected format";
+        return false;
+    }
+
+    // The fingerprint covers everything the factory reads, so a secret
+    // replaced under the same name gets a fresh auth provider.
+    std::string material = kv->GetProvider();
+    for (auto& option : kv->secret_map) { // ordered map: stable iteration
+        auto key = StringUtil::Lower(option.first);
+        auto value = option.second.ToString();
+        if (key == kRefreshTokenKey) {
+            out.stored_refresh_token = std::move(value);
+            continue;
+        }
+        material += '\x1f' + key + '\x1e' + value;
+        out.params.values[key] = std::move(value);
+    }
+    out.fingerprint = std::hash<std::string>()(material);
+    out.ref.cache_key = CacheKey(*match.secret_entry);
+    out.ref.name = kv->GetName();
+    out.ref.storage = match.secret_entry->storage_mode;
+    out.type = kv->GetType();
+    out.provider = kv->GetProvider();
+    return true;
+}
+
+bool CloudSecretRegistry::ResolveIdentity(const std::string& url, const std::string& secret_type,
+                                          std::string& out_identity, std::string& err) {
+    try {
+        Lookup found;
+        if (!LookupSecret(url, secret_type, found, err))
+            return false;
+        out_identity = found.ref.cache_key + "#" + std::to_string(found.fingerprint);
+        return true;
+    } catch (std::exception& ex) {
+        ErrorData error(ex);
+        err = "cloudfs: cannot use secret for '" + url + "': " + error.RawMessage();
+        return false;
+    }
+}
+
 bool CloudSecretRegistry::Resolve(const std::string& url, const std::string& secret_type,
                                   std::shared_ptr<ICloudAuthProvider>& out, SecretRef& ref,
                                   std::string& err) {
     try {
-        auto& manager = SecretManager::Get(db_);
-        auto transaction = CatalogTransaction::GetSystemTransaction(db_);
-        auto match = manager.LookupSecret(transaction, url, secret_type);
-        if (!match.HasMatch()) {
-            err = "cloudfs: no secret matches '" + url + "'. Run: CREATE SECRET (TYPE " +
-                  secret_type + ", ...)";
+        Lookup found;
+        if (!LookupSecret(url, secret_type, found, err))
             return false;
-        }
-
-        auto* kv = dynamic_cast<const KeyValueSecret*>(match.secret_entry->secret.get());
-        if (!kv) {
-            err = "cloudfs: secret '" + match.GetSecret().GetName() + "' has an unexpected format";
-            return false;
-        }
-
-        // The fingerprint covers everything the factory reads, so a secret
-        // replaced under the same name gets a fresh auth provider.
-        SecretParams params;
-        std::string stored_refresh_token;
-        std::string material = kv->GetProvider();
-        for (auto& option : kv->secret_map) { // ordered map: stable iteration
-            auto key = StringUtil::Lower(option.first);
-            auto value = option.second.ToString();
-            if (key == kRefreshTokenKey) {
-                stored_refresh_token = std::move(value);
-                continue;
-            }
-            material += '\x1f' + key + '\x1e' + value;
-            params.values[key] = std::move(value);
-        }
-        const size_t fingerprint = std::hash<std::string>()(material);
-        ref.cache_key = CacheKey(*match.secret_entry);
-        ref.name = kv->GetName();
-        ref.storage = match.secret_entry->storage_mode;
+        ref = found.ref;
 
         std::lock_guard<std::mutex> lk(mu_);
         auto cached = auth_cache_.find(ref.cache_key);
-        if (cached != auth_cache_.end() && cached->second.fingerprint == fingerprint) {
+        if (cached != auth_cache_.end() && cached->second.fingerprint == found.fingerprint) {
             out = cached->second.auth;
             return true;
         }
 
-        auto auth = Build(kv->GetType(), kv->GetProvider(), params);
+        auto auth = Build(found.type, found.provider, found.params);
         // A refresh token saved by an earlier process lets this one obtain an
         // access token without interactive authorization.
-        if (!stored_refresh_token.empty())
-            auth->DeserializeState({{kRefreshTokenKey, stored_refresh_token}});
+        if (!found.stored_refresh_token.empty())
+            auth->DeserializeState({{kRefreshTokenKey, found.stored_refresh_token}});
 
         // A cache miss is rare (first use or changed secret), so it is a cheap
         // moment to forget the tokens of secrets that no longer exist.
+        auto& manager = SecretManager::Get(db_);
+        auto transaction = CatalogTransaction::GetSystemTransaction(db_);
         std::unordered_set<std::string> live;
         for (auto& entry : manager.AllSecrets(transaction))
             live.insert(CacheKey(entry));
@@ -224,7 +250,8 @@ bool CloudSecretRegistry::Resolve(const std::string& url, const std::string& sec
                 it = auth_cache_.erase(it);
         }
 
-        auth_cache_[ref.cache_key] = CachedAuth{fingerprint, auth, stored_refresh_token};
+        auth_cache_[ref.cache_key] =
+            CachedAuth{found.fingerprint, auth, found.stored_refresh_token};
         out = std::move(auth);
         return true;
     } catch (std::exception& ex) {

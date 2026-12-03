@@ -13,6 +13,7 @@
 
 #include "scripted_server.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -429,6 +430,107 @@ int main() {
         for (auto v : m.status)
             statuses += v;
         Check("off: no status", statuses, 0);
+    }
+
+    // ── Switch: a setting read at the start of every call (#68) ──────────────
+    {
+        ScriptedServer s({Response(200, "", "ok"), Response(200, "", "ok"), Response(206, "", "ab"),
+                          Response(200, "", "ok")});
+        CloudHttpClient client;
+        bool on = true;
+        client.SetMetricsSwitch([&on]() { return on; });
+        std::vector<int> waits;
+        Get(client, s.Url("/v1/stat?path=a"), Recording(waits));
+        Check("switch on: counted", client.Metrics().Snapshot().requests, 1);
+        CheckTrue("switch on: collector enabled", client.Metrics().Enabled());
+        on = false;
+        Get(client, s.Url("/v1/stat?path=a"), Recording(waits));
+        std::vector<char> buf(2);
+        std::string err;
+        client.ReadRange(s.Url("/v1/read?path=a"), "", 0, 2, buf.data(), err, Recording(waits));
+        Check("switch off: not counted", client.Metrics().Snapshot().requests, 1);
+        Check("switch off: range not counted", client.Metrics().Snapshot().range_requests, 0);
+        CheckTrue("switch off: collector disabled", !client.Metrics().Enabled());
+        on = true;
+        client.Metrics().Reset();
+        Get(client, s.Url("/v1/stat?path=a"), Recording(waits));
+        Check("switch on again after reset", client.Metrics().Snapshot().requests, 1);
+    }
+
+    // ── JSON export (#68): versioned, every value a number ───────────────────
+    {
+        HttpMetrics metrics;
+        CheckTrue("json: version", std::string(duckdb::kMetricsSchemaVersion) == "1.0");
+        const std::string empty = duckdb::MetricsSnapshotJson(metrics.Snapshot());
+        CheckTrue("json: starts with the version",
+                  empty.rfind("{\"schema_version\":\"1.0\",\"metrics\":{", 0) == 0, empty);
+        CheckTrue("json: ends the object",
+                  empty.size() > 2 && empty.substr(empty.size() - 2) == "}}", empty);
+        for (auto& kv : metrics.Snapshot().Flatten())
+            CheckTrue("json: zero " + kv.first,
+                      empty.find("\"" + kv.first + "\":0") != std::string::npos, empty);
+
+        metrics.SetEnabled(true);
+        HttpAttemptSample sample;
+        sample.endpoint = HttpEndpoint::kRead;
+        sample.status = 206;
+        sample.bytes_received = 1234;
+        sample.total_us = 100;
+        metrics.RecordRequest(HttpEndpoint::kRead);
+        metrics.RecordAttempt(sample);
+        const std::string json = duckdb::MetricsSnapshotJson(metrics.Snapshot());
+        size_t keys = 0;
+        for (auto& kv : metrics.Snapshot().Flatten()) {
+            ++keys;
+            const std::string pair = "\"" + kv.first + "\":" + std::to_string(kv.second);
+            CheckTrue("json: has " + pair, json.find(pair) != std::string::npos, json);
+        }
+        CheckTrue("json: dynamic keys",
+                  json.find("\"http_status_206_total\":1") != std::string::npos, json);
+        CheckTrue("json: endpoint keys",
+                  json.find("\"endpoint_read_requests_total\":1") != std::string::npos, json);
+        size_t colons = 0;
+        for (char c : json)
+            colons += c == ':';
+        Check("json: one pair per key, plus version and metrics", (long long)colons,
+              (long long)keys + 2);
+    }
+
+    // ── Overhead of the collector (#68) ──────────────────────────────────────
+    // What one instrumented call adds (a request and an attempt), with
+    // collection on and off.  Printed, never asserted: timing is not a pass
+    // criterion.
+    {
+        const int n = 2000000;
+        HttpMetrics metrics;
+        HttpAttemptSample sample;
+        sample.endpoint = HttpEndpoint::kRead;
+        sample.status = 206;
+        sample.bytes_received = 4096;
+        sample.total_us = 900;
+        sample.connect_us = 50;
+        sample.time_to_first_byte_us = 300;
+        auto run = [&](bool on) {
+            metrics.SetEnabled(on);
+            metrics.Reset();
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < n; ++i) {
+                metrics.RecordRequest(sample.endpoint);
+                metrics.RecordAttempt(sample);
+            }
+            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+            return (double)ns / n;
+        };
+        run(true); // warm-up
+        const double off = run(false);
+        Check("overhead: off counted nothing", metrics.Snapshot().requests, 0);
+        const double on = run(true);
+        Check("overhead: on counted every call", metrics.Snapshot().requests, n);
+        std::printf("collector overhead per instrumented call (request + attempt), %d calls: "
+                    "off %.1f ns, on %.1f ns\n",
+                    n, off, on);
     }
 
     if (g_failures) {

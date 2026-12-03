@@ -11,7 +11,14 @@ namespace duckdb {
 // ─────────────────────────────────────────────────────────────────────────────
 // CloudCache
 // Provider-agnostic LRU-TTL cache shared by all backends.
-// Keys are namespaced by scheme so multiple providers can coexist.
+//
+// Keys are namespaced by scheme so multiple providers can coexist, and by the
+// identity of the secret that produced the entry (see
+// CloudSecretRegistry::ResolveIdentity), so two secrets that reach the same
+// URL never share an answer: "odfs://me" is a different drive for each
+// account, and a secret replaced with other credentials starts afresh.
+// Entries of a secret that no longer exists are never looked up again and age
+// out with their TTL.
 // ─────────────────────────────────────────────────────────────────────────────
 class CloudCache {
   public:
@@ -22,19 +29,27 @@ class CloudCache {
     static constexpr size_t kMaxItems = 512;
 
     // ── Item (path → CloudItem) ───────────────────────────────────────────────
-    bool GetItem(const std::string& scheme, const std::string& full_path, CloudItem& out);
-    void PutItem(const std::string& scheme, const std::string& full_path, const CloudItem& item);
+    bool GetItem(const std::string& scheme, const std::string& identity,
+                 const std::string& full_path, CloudItem& out);
+    void PutItem(const std::string& scheme, const std::string& identity,
+                 const std::string& full_path, const CloudItem& item);
+    // A write changes the server for every secret, so these drop the path
+    // under every identity.
     void InvalidateItem(const std::string& scheme, const std::string& full_path);
     void InvalidatePrefix(const std::string& scheme, const std::string& prefix);
 
     // ── Pre-authenticated download URL ────────────────────────────────────────
-    bool GetDownloadUrl(const std::string& scheme, const std::string& item_id, std::string& out);
-    void PutDownloadUrl(const std::string& scheme, const std::string& item_id,
-                        const std::string& url, int ttl = kDownloadUrlTtl);
+    bool GetDownloadUrl(const std::string& scheme, const std::string& identity,
+                        const std::string& item_id, std::string& out);
+    void PutDownloadUrl(const std::string& scheme, const std::string& identity,
+                        const std::string& item_id, const std::string& url,
+                        int ttl = kDownloadUrlTtl);
 
     // ── Root ID (bucket/site → drive_id / team_drive_id) ──────────────────────
-    bool GetRootId(const std::string& scheme, const std::string& root_key, std::string& out);
-    void PutRootId(const std::string& scheme, const std::string& root_key, const std::string& id);
+    bool GetRootId(const std::string& scheme, const std::string& identity,
+                   const std::string& root_key, std::string& out);
+    void PutRootId(const std::string& scheme, const std::string& identity,
+                   const std::string& root_key, const std::string& id);
 
     // ── Bulk operations ───────────────────────────────────────────────────────
     void ClearScheme(const std::string& scheme); // evict everything for one provider
@@ -54,8 +69,11 @@ class CloudCache {
         std::chrono::system_clock::time_point expires_at;
     };
 
-    std::string MakeKey(const std::string& scheme, const std::string& sub) const {
-        return scheme + ":" + sub;
+    // "scheme:<length of identity>:<identity><sub>".  The length prefix lets
+    // InvalidateItem/InvalidatePrefix find `sub` whatever the identity holds.
+    static std::string MakeKey(const std::string& scheme, const std::string& identity,
+                               const std::string& sub) {
+        return scheme + ":" + std::to_string(identity.size()) + ":" + identity + sub;
     }
 
     template <typename Map> void EvictExpired(Map& map);

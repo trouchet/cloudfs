@@ -6,13 +6,15 @@ OUT := $(ROOT)/build/unit
 
 BUILD := $(ROOT)/build/release
 
-.PHONY: test upload oauth clean
-test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob
+.PHONY: test upload oauth cache clean
+test: $(OUT)/test_http_util $(OUT)/test_loopback $(OUT)/test_retry $(OUT)/test_metrics $(OUT)/test_glob \
+		$(OUT)/test_sftp_util
 	$(OUT)/test_http_util
 	$(OUT)/test_loopback
 	$(OUT)/test_retry
 	$(OUT)/test_metrics
 	$(OUT)/test_glob
+	$(OUT)/test_sftp_util
 
 # cloud_http.cpp parses JSON with the yyjson copy vendored by DuckDB, which
 # includes a few header-only DuckDB helpers.
@@ -40,9 +42,11 @@ $(OUT)/test_retry: test_retry.cpp scripted_server.hpp $(HTTP_DEPS)
 		-I$(ROOT)/duckdb/src/include $< \
 		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
 
+# -O2: the test prints the collector overhead per call, which only means
+# something for optimised code, as in the release build.
 $(OUT)/test_metrics: test_metrics.cpp scripted_server.hpp $(HTTP_DEPS)
 	@mkdir -p $(OUT)
-	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -I$(ROOT)/src/include -I$(YYJSON)/include \
 		-I$(ROOT)/duckdb/src/include $< \
 		$(HTTP_SRC) $(YYJSON)/yyjson.cpp -lcurl -pthread -o $@
 
@@ -50,6 +54,10 @@ $(OUT)/test_glob: test_glob.cpp $(ROOT)/src/core/cloud_glob.cpp $(ROOT)/src/incl
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< \
 		$(ROOT)/src/core/cloud_glob.cpp -o $@
+
+$(OUT)/test_sftp_util: test_sftp_util.cpp $(ROOT)/src/include/providers/sftp_util.hpp
+	@mkdir -p $(OUT)
+	$(CXX) -std=c++17 -Wall -Wextra -I$(ROOT)/src/include $< -o $@
 
 # The tests below need a finished release build: they link the static
 # extension and libduckdb.
@@ -59,6 +67,9 @@ EXT_INCLUDES := -I$(ROOT)/duckdb/src/include -I$(ROOT)/src/include
 
 upload: $(OUT)/test_upload
 	$(OUT)/test_upload
+
+cache: $(OUT)/test_cache_identity
+	$(OUT)/test_cache_identity
 
 oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth
 	$(OUT)/test_oauth_persistence

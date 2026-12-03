@@ -31,3 +31,16 @@ cache_state = "cold"
 concurrency = 1
 threads = 1
 cache_state = "warm"
+
+# BENCH-004B. vfs-local starts a cloudfs-agent on loopback ($CLOUDFS_AGENT, or
+# built from agent/ with Go) and stops it when the run ends. Add
+# `dataset = "<dir>"` to serve a generated dataset; it is checked against its
+# manifest before the run starts.
+[scenarios.vfs-local]
+topology = "vfs-local"
+
+# An agent you run elsewhere: the endpoint comes from $CLOUDFS_VFS_ENDPOINT
+# (or an `endpoint = "https://host:port"` key) and the token from
+# $CLOUDFS_VFS_TOKEN. Results record the topology, never the token.
+[scenarios.vfs-remote]
+topology = "vfs-remote"
