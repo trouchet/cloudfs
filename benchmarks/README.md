@@ -77,10 +77,11 @@ python -m benchmarks run --scenario default --profile standard --workload noop \
 The configuration is TOML (`benchmarks/runner/default.toml`, read with the
 standard `tomllib`, so Python 3.11 or later). A profile sets `warmup` (run and
 discarded) and `samples` (measured, each one recorded); a scenario sets
-`concurrency` (only 1 until BENCH-009A), `threads`, `cache_state` (`cold` or
-`warm`) and a `params` table passed to the workload. `[defaults]` names the
-scenario and profile used when the command line does not. Every configuration
-error names the invalid key, e.g. `profiles.smoke.samples: must be >= 1`.
+`concurrency` (always 1; concurrent workers are the `load` table of W5),
+`threads`, `cache_state` (`cold` or `warm`) and a `params` table passed to the
+workload. `[defaults]` names the scenario and profile used when the command line
+does not. Every configuration error names the invalid key, e.g.
+`profiles.smoke.samples: must be >= 1`.
 
 A workload subclasses `benchmarks.runner.workload.Workload`, sets a unique `id`,
 implements `setup`, `run_sample` (the only timed call), `verify` (returns a
@@ -92,7 +93,8 @@ Each run writes `results/<run-id>/`:
 - `run.json`: run ID, benchmark version, CloudFS commit SHA (and whether the
   checkout had uncommitted changes), Python, DuckDB and CloudFS versions,
   scenario, profile, workload, concurrency, threads, cache state, iteration
-  counts, start and end times, and `status`.
+  counts, start and end times, `status`, and `load` (the levels and settings of
+  a W5 run, null otherwise).
 
 - `samples.jsonl`: one line per measured iteration, with its duration in
   nanoseconds, its integrity check and the workload's metrics, plus the resource
@@ -109,12 +111,13 @@ Each run writes `results/<run-id>/`:
   agent binary versions or SHA-256. A value this platform cannot provide is
   `null` and `unavailable` says why. The agent token is never written.
 
-`run.json` and `samples.jsonl` follow `benchmarks/schema/result-1.1.json` (runs
-written with 1.0 are still read). `status` is `running` until the run ends, so a
-killed run is never taken for a finished one. A run is `invalid` when any
-iteration fails its integrity check, the run is interrupted or the workload
-raises. Exit status: 0 valid, 1 invalid, 2 configuration or usage error, 130
-interrupted. Anything that aggregates results must read runs through
+`run.json` and `samples.jsonl` (and `ops.jsonl` of a W5 run) follow
+`benchmarks/schema/result-1.2.json` (runs written with 1.0 and 1.1 are still
+read). `status` is `running` until the run ends, so a killed run is never taken
+for a finished one. A run is `invalid` when any iteration fails its integrity
+check, the run is interrupted or the workload raises. Exit status: 0 valid, 1
+invalid, 2 configuration or usage error, 130 interrupted. Anything that
+aggregates results must read runs through
 `benchmarks.runner.results.load_for_aggregation`, which refuses every run that
 is not `valid` and complete.
 
@@ -250,10 +253,11 @@ the folder); on L2 also `http_requests_per_row`, the requests per entry
 discovered. With `cache_state = "cold"`, each `ls()` of a folder of N entries
 makes ceil(N / 1000) listing requests. Run one folder per run to separate the
 results by depth and size. Only the glob patterns the code supports today are
-used (a last-segment `*` and `**`); see #49. Concurrent listings come with
-BENCH-009A.
+used (a last-segment `*` and `**`); see #49. For concurrent listings, run them
+under a W5 `load` table, with `worker_params` to give each worker its own
+folder.
 
-Each sample of a run on paths (result schema 1.1) records:
+Each sample of a run on paths (result schema 1.1 and later) records:
 
 - `path`, `dataset_manifest_sha256` (the dataset's `manifest.json` read through
   that path, `vfs://` included) and `result` (`rows`, `checksum`);
@@ -476,6 +480,151 @@ On L2 the samples record `moves`, `move_ms`, `removes` and `remove_ms` from the
 metrics snapshot, next to the request counts and, for `w4-abort`,
 `upload_aborts` and `upload_chunks`.
 
+### W5: concurrency (closed loop)
+
+A scenario with a `load` table runs its workload as levels of concurrent workers
+(BENCH-009A, RFC §5 W5). Each worker is a separate process with its own access
+path, so its own DuckDB database, CloudFS caches and HTTP metrics, and repeats
+the workload in a closed loop: its next operation starts when the last one ends.
+Any workload works: reads (`full-transfer`, `w2-*`, `w3-*`), listings (`w1-*`)
+and `w5-write`, below.
+
+```toml
+[scenarios.w5]
+topology = "vfs-local"
+dataset = "/tmp/smoke"
+
+[scenarios.w5.load]
+workers = [1, 2, 4, 8, 16]    # one level each; at most max_workers (default 16, ceiling 64)
+duration_s = 10               # per level; or ops_per_worker = N, or both
+worker_params = [{ dir = "small/flat" }, { dir = "small/deep" }]  # optional, cycled over workers
+
+[scenarios.w5.load.guardrails]
+max_error_rate = 0.05         # once min_ops (default 30) operations are done
+max_p95_ms = 5000             # once 30 operations are done
+max_agent_rss_mib = 1024
+max_worker_rss_mib = 2048
+```
+
+```bash
+python -m benchmarks run --config my.toml --scenario w5 --profile smoke \
+    --workload w2-project-1 --path local,cloudfs-vfs [--workers 1,2,4] [--duration 5]
+python -m benchmarks summarize results/<run-id>
+```
+
+`benchmarks/runner/default.toml` has a `w5-closed` scenario to start from. Each
+level runs once per access path, and each (level, path) is one measurement
+window:
+
+- the workers start, connect, set up and run the profile's `warmup` operations;
+  with `cache_state = "cold"` their CloudFS caches are cleared once, then their
+  metrics are reset, and the window starts for all of them at once;
+- each operation is timed alone and checked (`verify` counts against the
+  window's throughput, not against the operation's latency) and goes to
+  `ops.jsonl` with its worker, its start offset in the window and its outcome:
+  `ok`, `error` (it raised: counted in the failure rate, the run stays valid) or
+  `integrity` (a wrong result: the run is invalid);
+- the window ends with its last operation. `samples.jsonl` gets one sample per
+  level and path: `duration_ns` is the window, `load` says how many workers,
+  operations and failures it had and why it ended (`duration`, `ops`,
+  `guardrail`, `timeout`), `http_metrics` is the sum of the workers' snapshots
+  over the whole window (not one query), and the metrics are `ops_per_second`,
+  `error_rate`, `latency_ms_p50` (`p95` only with 30 operations, `p99` with
+  100), the bytes and requests of the window, and the resources of every
+  process: `resources.runner.*`, `resources.agent.*`, `resources.worker-N.*` and
+  their sum, `resources.workers.*`.
+
+Guardrails are checked every `guard_interval_ms` (default 250) during a level
+and once at its end. One that trips stops the workers at once, no level above it
+runs, and the run is recorded with a reason such as
+`blocked: level 3 (8 workers) on cloudfs-vfs: p95 latency 812.0 ms > max_p95_ms 500 after 412 operations`;
+`summarize` classifies it `blocked`. A level that does not end within
+`timeout_s` (default `duration_s` + 60) is stopped the same way, and workers
+that do not leave within `stop_grace_s` are terminated, then killed, so a run
+always ends. A worker that cannot start (within `start_timeout_s`) fails the
+run. With only `duration_s`, a worker stops after 100000 operations anyway.
+
+`summary.json` has a `load` section, for a valid run and for a blocked one (the
+levels it ran, so the curve up to the guardrail stays visible): per level and
+path, `ops_per_s`, `speedup` over the first level, the
+`marginal_ops_per_s_per_worker` gained since the previous level, `error_rate`,
+the latency statistics, `by_op` and the resources per process. `summarize`
+prints the same as a table, followed by the fixed limitation text that comes
+with every W5 result: what a level observes is a limit of the environment and
+topology recorded with the run, never a quota of CloudFS, the agent or a cloud
+provider.
+
+`w5-write` writes one CSV of `params.rows` rows (default 1000) per operation
+with `COPY ... TO` through the path, under `.bench-w5/<run-id>/` of the dataset
+root, in a folder per worker (`params.layout = "per-worker"`, default) or all in
+one (`"shared"`), reads it back and compares its SHA-256 with the same `COPY`
+written locally. The files are removed when the run ends, except on a
+`vfs-remote` agent; a killed run can leave `.bench-w5/` behind, which the
+dataset check then reports as an extra folder.
+
+### W5: arrival rate, mixed workloads and saturation (open loop)
+
+A closed loop hides queues: a slow system just receives fewer requests, and the
+wait a real client would have had never shows (*coordinated omission*). With
+`mode = "open"` (BENCH-009B) the operations arrive on a fixed schedule instead,
+whatever the system does:
+
+```toml
+[scenarios.w5-open.load]
+mode = "open"
+rates = [10, 20, 40, 80]   # operations per second, one level each
+pool = 8                   # worker processes that serve them (default 8)
+duration_s = 10            # each level schedules round(rate * duration_s) operations
+rate_tolerance = 0.1       # default
+slo_p95_ms = 250           # for the saturation analysis (default: guardrails.max_p95_ms)
+```
+
+Operation k of a level is scheduled `k / rate` seconds after the start of the
+window (uniform arrivals, the same on every run). The workers of the pool take
+them in order from one shared queue; a worker that takes one early waits for its
+time, one that takes it late starts at once. Each operation's latency is
+measured from its **scheduled** time:
+`latency_ns = offset_ns - scheduled_offset_ns + duration_ns` in `ops.jsonl`, so
+above capacity the queue shows in the latency. A level ends when its whole
+schedule is served (or a guardrail or `timeout_s` stops it, as in the closed
+loop; far above capacity, the p95 guardrail stops a level long before its queue
+drains). Its sample records `target_rate`, `achieved_rate` (operations completed
+over `max(duration_s, window)`), `rate_respected` (1 when the achieved rate is
+within `rate_tolerance` of the target, the documented tolerance), and
+`start_lag_ms_*`, how late operations started.
+
+A `mix` table, in either mode, runs several workloads in one level with the
+workload `w5-mix`; each operation's type is drawn from the weights with a seeded
+generator (`seed`, default 1), so two runs draw the same sequence:
+
+```toml
+[scenarios.w5-open.load.mix]
+w2-project-1 = 0.7
+w1-ls = 0.2
+w5-write = 0.1
+```
+
+```bash
+python -m benchmarks run --config my.toml --scenario w5-open --workload w5-mix \
+    --path local,cloudfs-vfs [--rates 10,20,40] [--duration 5]
+```
+
+Every operation records its type (`op` in `ops.jsonl`); a mixed level's sample
+has `op.<type>.ops`, `op.<type>.error_rate` and `op.<type>.latency_ms_*`, and
+the summary's `by_op` the same per level, so the effect of one operation type on
+the others shows as the load grows. Each type must return the same logical
+result on every path and level.
+
+The summary's `load.saturation` analyses the levels of each path: `sustainable`
+is the highest level that met the p95 SLO, the `max_error_rate` guardrail and,
+in an open loop, its rate within the tolerance; `saturated_at` is the first that
+did not, with why; `marginal` is the throughput gained between consecutive
+levels, per operation per second offered (1.0 while the system keeps up) or, in
+a closed loop, per worker added. A level with fewer than 30 operations has no
+p95: it is listed in `not_judged`, neither sustainable nor saturated.
+`summarize` prints it under the table. Like every W5 result, it describes the
+environment and topology recorded with the run, not a quota.
+
 ## Summaries
 
 ```bash
@@ -483,7 +632,7 @@ python -m benchmarks summarize results/<run-id> [results/<run-id> ...]
 ```
 
 writes `results/<run-id>/summary.json` (schema
-`benchmarks/schema/summary-1.1.json`). Every run gets a summary with a
+`benchmarks/schema/summary-1.3.json`). Every run gets a summary with a
 `classification`:
 
 - `valid`: the run passes `load_for_aggregation`, and only then is it

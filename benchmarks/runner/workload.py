@@ -86,6 +86,10 @@ class Context:
     # The paths.AccessPath of the current iteration, for workloads that use
     # access paths; None otherwise.
     path: object = None
+    # In a W5 load run (BENCH-009A): this worker's number (0-based) and the
+    # number of workers of its level; None otherwise.
+    worker: int = None
+    workers: int = None
 
 
 class Workload:

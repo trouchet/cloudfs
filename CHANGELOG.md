@@ -7,6 +7,24 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks: W5 open loop, mixed workloads and saturation analysis. With
+  `mode = "open"` (or `--rates 10,20,40`) each level schedules operations at a
+  fixed arrival rate, served by a pool of workers, and measures latency from the
+  scheduled time, so queueing shows; each level records its achieved rate and
+  whether it kept the target within the documented tolerance (10% by default). A
+  `mix` table with `--workload w5-mix` runs several workloads in seeded
+  proportions, reported per operation type. The summary's `load.saturation`
+  gives the highest level within a p95 SLO, the first that was not, and the
+  marginal gain between levels. Summary schema 1.3 (#84).
+- Benchmarks: W5 closed-loop concurrency. A scenario's `load` table (or
+  `--workers 1,2,4,8,16 --duration 10`) runs any workload in levels of
+  concurrent worker processes, each with its own DuckDB, on every access path.
+  Each level records its throughput, failure rate, latency percentiles (only
+  with enough operations) and the resources of every process; every operation
+  goes to `ops.jsonl`. Guardrails on error rate, p95 latency and agent and
+  worker memory, plus level timeouts, stop the load and record why (a `blocked`
+  run). New `w5-write` workload for concurrent writes. Result schema 1.2 and
+  summary schema 1.2 add the load fields (#83).
 - Benchmarks: network faults in the fault proxy. Rules can `reset` a request
   before it reaches the agent, forward it and `lose_response`, or hold it past
   the client's timeout (`timeout`, before or after forwarding), always or

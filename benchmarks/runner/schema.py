@@ -28,8 +28,8 @@ try:  # Optional: only used by the tests, as a cross-check.
 except ImportError:
     HAVE_JSONSCHEMA = False
 
-SCHEMA_VERSION = "1.1"
-SUPPORTED_VERSIONS = ("1.0", "1.1")
+SCHEMA_VERSION = "1.2"
+SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2")
 SCHEMA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schema")
 
 
@@ -173,7 +173,7 @@ def errors(instance, schema, root=None):
 
 
 def result_errors(document, kind):
-    """Errors of a ``run.json`` (``kind="run"``) or ``samples.jsonl`` line (``kind="sample"``).
+    """Errors of a ``run.json`` (``kind="run"``), ``samples.jsonl`` line (``kind="sample"``) or ``ops.jsonl`` line (``kind="op"``, 1.2).
 
     The document is checked against the schema of its own ``schema_version``
     when that version is supported, otherwise against the current one.
