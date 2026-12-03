@@ -347,6 +347,9 @@ The token is whatever you start `cloudfs-agent` with:
 ./cloudfs-agent --token 'choose-a-long-random-string' --port 8765 --root /data
 ```
 
+It listens on `127.0.0.1` unless given `--bind`; an agent on another machine
+needs `--bind` and `--tls` (below), or an SSH tunnel to its loopback port.
+
 ```sql
 CREATE SECRET v (TYPE vfs, TOKEN 'choose-a-long-random-string');
 ```
@@ -364,7 +367,8 @@ CREATE SECRET v (TYPE vfs, TOKEN 'choose-a-long-random-string');
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 365 -subj /CN=my-agent -addext subjectAltName=DNS:my-agent.example \
   -keyout agent.key -out agent.pem
-./cloudfs-agent --token '...' --tls --cert agent.pem --key agent.key --port 8766 --root /data
+./cloudfs-agent --token '...' --tls --cert agent.pem --key agent.key \
+  --bind 0.0.0.0 --port 8766 --root /data
 ```
 
 ```sql

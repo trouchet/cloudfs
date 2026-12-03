@@ -69,3 +69,5 @@ docs:
     cloudfs-agent is an ~8 MB static Go binary that turns any Linux server
     into a vfs:// endpoint with HTTP range reads and bearer-token auth.
     Deploy with: ./cloudfs-agent --token $(openssl rand -hex 32) --root /data
+    (listens on 127.0.0.1; add --bind 0.0.0.0 --tls --cert --key to serve
+    other machines).
