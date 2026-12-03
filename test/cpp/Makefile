@@ -94,9 +94,15 @@ upload: $(OUT)/test_upload
 cache: $(OUT)/test_cache_identity
 	$(OUT)/test_cache_identity
 
-oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth
+oauth: $(OUT)/test_oauth_persistence $(OUT)/test_gdrive_oauth $(OUT)/test_oauth_forms \
+		$(OUT)/test_oauth_refresh
 	$(OUT)/test_oauth_persistence
 	$(OUT)/test_gdrive_oauth
+	$(OUT)/test_oauth_forms
+	$(OUT)/test_oauth_refresh
+
+# Stand-in token endpoint shared by the OAuth request tests.
+$(OUT)/test_oauth_forms $(OUT)/test_oauth_refresh: oauth_spy.hpp
 
 $(OUT)/test_%: test_%.cpp $(BUILD)/extension/cloudfs/libcloudfs_extension.a
 	@mkdir -p $(OUT)
