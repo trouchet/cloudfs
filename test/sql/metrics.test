@@ -1,0 +1,123 @@
+# name: test/sql/metrics.test
+# description: cloudfs_metrics, cloudfs_metrics_reset() and cloudfs_metrics_snapshot() (#68)
+# group: [sql]
+
+require cloudfs
+
+# Off by default.
+query I
+SELECT current_setting('cloudfs_metrics');
+----
+false
+
+# The snapshot: a version, then every counter as a number.
+query I
+SELECT cloudfs_metrics_snapshot() LIKE '{"schema_version":"1.0","metrics":{"http_requests_total":0,%}}';
+----
+true
+
+# Port 1 refuses connections: each read is one HTTP request that fails.
+statement ok
+CREATE OR REPLACE SECRET v (TYPE vfs, PROVIDER token, TOKEN 'tok');
+
+statement error
+SELECT * FROM read_csv('vfs://127.0.0.1:1/data/f.csv');
+----
+IO Error
+
+# Off: nothing was counted.
+query IIII
+SELECT s LIKE '%"http_requests_total":0,%', s LIKE '%"http_attempts_total":0,%',
+       s LIKE '%"http_transport_errors_total":0,%', s LIKE '%"endpoint_%'
+FROM (SELECT cloudfs_metrics_snapshot() AS s);
+----
+true	true	true	false
+
+statement ok
+SET cloudfs_metrics = true;
+
+query I
+SELECT current_setting('cloudfs_metrics');
+----
+true
+
+statement error
+SELECT * FROM read_csv('vfs://127.0.0.1:1/data/f.csv');
+----
+IO Error
+
+# On: the failed request and its attempt are counted, by endpoint too.
+query IIIII
+SELECT s LIKE '%"http_requests_total":0,%', s LIKE '%"http_attempts_total":0,%',
+       s LIKE '%"http_transport_errors_total":0,%', s LIKE '%"http_status_total":0,%',
+       s LIKE '%"endpoint_stat_requests_total":%'
+FROM (SELECT cloudfs_metrics_snapshot() AS s);
+----
+false	false	false	true	true
+
+# Reset zeroes every counter and keeps collection on.
+query I
+SELECT cloudfs_metrics_reset();
+----
+OK: metrics reset
+
+query IIII
+SELECT s LIKE '{"schema_version":"1.0","metrics":{"http_requests_total":0,%}}',
+       s LIKE '%"http_attempts_total":0,%', s LIKE '%"http_transport_errors_total":0,%',
+       s LIKE '%"endpoint_%'
+FROM (SELECT cloudfs_metrics_snapshot() AS s);
+----
+true	true	true	false
+
+query I
+SELECT current_setting('cloudfs_metrics');
+----
+true
+
+# Off again: the counters keep their values and stop changing.
+statement error
+SELECT * FROM read_csv('vfs://127.0.0.1:1/data/f.csv');
+----
+IO Error
+
+statement ok
+SET cloudfs_metrics = false;
+
+statement ok
+CREATE TABLE before AS SELECT cloudfs_metrics_snapshot() AS s;
+
+query I
+SELECT s LIKE '%"http_requests_total":0,%' FROM before;
+----
+false
+
+statement error
+SELECT * FROM read_csv('vfs://127.0.0.1:1/data/f.csv');
+----
+IO Error
+
+query I
+SELECT cloudfs_metrics_snapshot() = s FROM before;
+----
+true
+
+# RESET goes back to the default, off.
+statement ok
+SET cloudfs_metrics = true;
+
+statement ok
+RESET cloudfs_metrics;
+
+query I
+SELECT current_setting('cloudfs_metrics');
+----
+false
+
+# One collector for the whole database: a session-only value is refused.
+statement error
+SET SESSION cloudfs_metrics = true;
+----
+SET GLOBAL
+
+statement ok
+DROP SECRET v;
