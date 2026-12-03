@@ -7,7 +7,7 @@ namespace duckdb {
 // ─────────────────────────────────────────────────────────────────────────────
 // DropboxBackend
 // Scheme: dbxfs://
-// Auth:   OAuth2 PKCE (App Key / App Secret) or static long-lived token
+// Auth:   OAuth2 code flow (App Key / App Secret, code pasted on stdin) or a token
 // API:    Dropbox API v2
 //
 // URL format:
@@ -102,7 +102,9 @@ class DropboxBackend : public ICloudBackend {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DropboxOAuthProvider
-// PKCE-based OAuth2 for Dropbox (short-lived tokens + refresh tokens).
+// OAuth2 code flow for Dropbox, without PKCE: the user pastes the code on
+// stdin and it is exchanged with the app secret (short-lived access tokens,
+// long-lived refresh token).
 // ─────────────────────────────────────────────────────────────────────────────
 class DropboxOAuthProvider : public OAuth2AuthBase {
   public:

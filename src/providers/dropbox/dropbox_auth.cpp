@@ -9,10 +9,9 @@
 namespace duckdb {
 
 bool DropboxOAuthProvider::AcquireToken(std::string& err) {
-    // Dropbox uses PKCE but also supports the offline token flow.
-    // For CLI/server use, Dropbox recommends the offline token approach:
-    // Users authorize via https://www.dropbox.com/oauth2/authorize?... in their browser
-    // then paste the code.  We simulate a device-code-like UX.
+    // The code flow without a redirect URI: the user authorizes in a browser
+    // and pastes the code shown by Dropbox.  token_access_type=offline asks for
+    // a refresh token.  Not PKCE: the code is exchanged with the app secret.
     std::cerr << "\n[cloudfs Dropbox] To authenticate:\n"
               << "1. Visit: https://www.dropbox.com/oauth2/authorize?"
               << UrlUtil::BuildQuery({{"client_id", app_key_},
