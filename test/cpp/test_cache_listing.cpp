@@ -199,7 +199,8 @@ template <typename F> static std::string Raised(F f) {
     try {
         f();
     } catch (std::exception& e) {
-        return e.what();
+        std::string msg = e.what();
+        return msg;
     }
     return "";
 }
