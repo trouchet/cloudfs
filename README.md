@@ -410,10 +410,18 @@ CloudFS caches metadata only, never file contents:
 | pre-authenticated download URL           | 50 min   | reads on providers that issue them       |
 | site, drive or server → internal root ID | 24 h     | every request                            |
 
-Opening a file for reading always asks the server for its current size, so a
-file rewritten by another process is read in full by the next query. Existence
-checks and listings can lag behind an outside change for up to 15 minutes;
-`cloudfs_clear_cache()` drops everything immediately.
+On the VFS agent, a listing (`ls()`, `du()`, a glob, or one DuckDB makes itself,
+such as a partitioned `COPY ... OVERWRITE`) also fills the path → item entries
+of what it returned, so `stat()` or an existence check of a listed file asks the
+server nothing. The cache holds 4096 of these entries, a few pages of the
+agent's listing.
+
+Writes, deletes and moves through CloudFS drop the entries they change, so the
+same DuckDB process always sees its own changes. Opening a file for reading
+always asks the server for its current size, so a file rewritten by another
+process is read in full by the next query. A change made by another client or
+directly on the server shows in existence checks, `stat()` and listings after up
+to 15 minutes; `cloudfs_clear_cache()` drops everything immediately.
 
 Every entry belongs to the secret that produced it (its storage, name and
 options), and is used only while that secret is the one whose `SCOPE` matches

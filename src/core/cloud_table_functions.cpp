@@ -97,9 +97,10 @@ struct CloudTarget {
     CloudItem item;
 };
 
-// Find the backend for `url` and stat what it names.  A URL no backend can
-// handle is an invalid argument; anything that fails talking to the server
-// (credentials, network, not found) is an I/O error.
+// Find the backend for `url` and stat what it names, through the item cache
+// (a listing may already have answered).  A URL no backend can handle is an
+// invalid argument; anything that fails talking to the server (credentials,
+// network, not found) is an I/O error.
 static CloudTarget ResolveTarget(CloudFileSystem* cfs, const std::string& url) {
     CloudTarget target;
     target.backend = cfs->BackendForPublic(url);
@@ -111,7 +112,8 @@ static CloudTarget ResolveTarget(CloudFileSystem* cfs, const std::string& url) {
         throw InvalidInputException("Failed to parse URL '%s': %s", url, err);
     if (!cfs->GetRootIdPublic(target.backend, url, raw_root, token, target.root_id, err))
         ThrowCannotAccess(url, err);
-    if (!target.backend->Stat(target.root_id, item_path, token, target.item, err))
+    std::string resolved_root;
+    if (!cfs->ResolvePathPublic(*target.backend, url, target.item, resolved_root, err))
         ThrowCannotAccess(url, err);
     return target;
 }
@@ -181,6 +183,12 @@ static void FetchNextBatch(const LsBindData& bind, LsScanState& state) {
             bind.root_id, folder_id, token, [&](const CloudItem& c) { batch.push_back(c); },
             state.current_cursor, err))
         throw IOException("cloudfs: cannot list '" + url_prefix + "': " + err);
+
+    std::vector<std::pair<std::string, CloudItem>> listed;
+    listed.reserve(batch.size());
+    for (auto& item : batch)
+        listed.emplace_back(url_prefix + "/" + item.name, item);
+    bind.cfs->RememberListed(*bind.backend, url_prefix, bind.root_id, listed);
 
     for (auto& item : batch) {
         std::string item_url = url_prefix + "/" + item.name;
@@ -445,6 +453,12 @@ static void ProcessDuFolder(const DuBindData& bind, DuScanState& state) {
                 bind.root_id, frame.folder_id, token,
                 [&](const CloudItem& c) { batch.push_back(c); }, frame.cursor, err))
             throw IOException("cloudfs: cannot list '" + frame.folder_url + "': " + err);
+
+        std::vector<std::pair<std::string, CloudItem>> listed;
+        listed.reserve(batch.size());
+        for (auto& item : batch)
+            listed.emplace_back(frame.folder_url + "/" + item.name, item);
+        bind.cfs->RememberListed(*bind.backend, frame.folder_url, bind.root_id, listed);
 
         // Accumulate files and collect subdirs
         for (auto& item : batch) {

@@ -392,6 +392,9 @@ def sample_metrics(duration_ns, result, snapshot):
         metrics["bytes_received"] = transferred
         metrics["http_requests"] = counters.get("http_requests_total", 0)
         metrics["http_attempts"] = counters.get("http_attempts_total", 0)
+        # Metadata requests to the agent, which the item cache saves (#203).
+        metrics["stat_requests"] = counters.get("endpoint_stat_requests_total", 0)
+        metrics["list_requests"] = counters.get("endpoint_list_requests_total", 0)
         if result.rows:
             metrics["http_requests_per_row"] = metrics["http_requests"] / result.rows
     else:
