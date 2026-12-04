@@ -265,7 +265,118 @@ def _metric_rows(data, kind):
     return rows
 
 
+# W5 load runs (BENCH-009A/B) have one window per level and path instead of
+# per-sample statistics: Latency and Throughput read the summary's ``load``.
+
+
+def _opt(v):
+    return number(v) if v is not None else "n/a"
+
+
+def _load_levels(data, load):
+    order = {p: i for i, p in enumerate(data.paths)}
+    return sorted(load.get("levels") or [], key=lambda lv: (order.get(lv.get("path"), len(order)), lv.get("level", 0)))
+
+
+def _level_key(load, lv):
+    """The column that names a level: its worker count (closed loop) or target rate (open loop)."""
+    return _opt(lv.get("target_rate")) if load.get("mode") == "open" else _opt(lv.get("workers"))
+
+
+def _level_header(load):
+    return "Target rate (ops/s)" if load.get("mode") == "open" else "Workers"
+
+
+def _load_latency(data, load):
+    rows = []
+    for lv in _load_levels(data, load):
+        lat = lv.get("latency_ms") or {}
+        rows.append(
+            (
+                label(lv.get("path")),
+                _level_key(load, lv),
+                _opt(lv.get("ops")),
+                _opt(lat.get("p50")),
+                _opt(lat.get("p95")),
+                _opt(lat.get("p99")),
+                _opt(lat.get("min")),
+                _opt(lat.get("max")),
+            )
+        )
+    return "\n".join(
+        [
+            "Milliseconds, per load level: the latency of each operation"
+            + (" from its scheduled time (open loop)." if load.get("mode") == "open" else " (closed loop).")
+            + " p95 needs at least 30 operations and p99 at least 100; below that they are n/a (RFC §7.2).",
+            "",
+            table(("Path", _level_header(load), "Ops", "p50", "p95", "p99", "min", "max"), rows),
+        ]
+    )
+
+
+def _saturation_point(point):
+    if not point:
+        return "none"
+    text = f"{_opt(point.get('ops_per_s'))} ops/s ({_opt(point.get('workers'))} workers"
+    if point.get("target_rate") is not None:
+        text += f", target {_opt(point['target_rate'])} ops/s"
+    text += f", p95 {_opt(point.get('p95_ms'))} ms)"
+    if point.get("why"):
+        text += ": " + "; ".join(point["why"])
+    return cell(text)
+
+
+def _load_throughput(data, load):
+    open_loop = load.get("mode") == "open"
+    header = ["Path", _level_header(load)]
+    if open_loop:
+        header += ["Achieved rate", "Rate respected"]
+    header += ["Ops/s", "Speedup", "Marginal ops/s per worker", "Error rate", "Ended by"]
+    rows = []
+    for lv in _load_levels(data, load):
+        row = [label(lv.get("path")), _level_key(load, lv)]
+        if open_loop:
+            row += [_opt(lv.get("achieved_rate")), _opt(lv.get("rate_respected"))]
+        row += [
+            _opt(lv.get("ops_per_s")),
+            _opt(lv.get("speedup")),
+            _opt(lv.get("marginal_ops_per_s_per_worker")),
+            _opt(lv.get("error_rate")),
+            cell(lv.get("stop_reason") or lv.get("ended_by")),
+        ]
+        rows.append(tuple(row))
+    out = [f"Load levels ({'open' if open_loop else 'closed'} loop):", "", table(header, rows)]
+    if load.get("stopped"):
+        out += ["", f"The load stopped early: {cell(load['stopped'])}"]
+    by_path = (load.get("saturation") or {}).get("by_path") or {}
+    if by_path:
+        srows = []
+        for path in [p for p in data.paths if p in by_path] + sorted(p for p in by_path if p not in data.paths):
+            sat = by_path[path]
+            srows.append(
+                (
+                    label(path),
+                    _saturation_point(sat.get("sustainable")),
+                    _saturation_point(sat.get("saturated_at")),
+                    _opt(len(sat.get("not_judged") or [])),
+                    _opt(sat.get("slo_p95_ms")),
+                )
+            )
+        out += [
+            "",
+            "Saturation (BENCH-009B):",
+            "",
+            table(("Path", "Sustainable", "Saturated at", "Levels not judged", "SLO p95 ms"), srows),
+        ]
+    if load.get("limitation"):
+        out += ["", cell(load["limitation"])]
+    return "\n".join(out)
+
+
 def _latency(data):
+    load = data.summary.get("load")
+    if load and load.get("levels"):
+        return _load_latency(data, load)
     if not data.summary.get("aggregated"):
         return _not_aggregated(data)
     rows = []
@@ -283,6 +394,9 @@ def _latency(data):
 
 
 def _throughput(data):
+    load = data.summary.get("load")
+    if load and load.get("levels"):
+        return _load_throughput(data, load)
     if not data.summary.get("aggregated"):
         return _not_aggregated(data)
     rows = []

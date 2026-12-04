@@ -192,6 +192,9 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- The benchmark report (`python -m benchmarks report`) of a W5 load run no
+  longer fails: Latency and Throughput show each load level, and Throughput the
+  saturation analysis and the run's stop reason (#90, #83, #84).
 - `vfs://` no longer repeats a write that may already have taken effect. A
   request now declares whether it can be sent twice; one that cannot (starting
   or finishing an upload, a move) is retried only when the agent cannot have
