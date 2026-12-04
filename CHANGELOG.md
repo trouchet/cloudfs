@@ -145,6 +145,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Changed
 
+- A request whose connection drops (a reset, or a keep-alive the server closed)
+  is retried at once, on a new connection, instead of after 0.5 s; a second
+  failure in a row backs off as before. With 10% of reads reset, a 100 ms
+  Parquet projection took 1.5 s, almost all of it waiting. A refused connection,
+  a 429, 503 or 5xx keep their backoff, and a request that is not idempotent is
+  still not retried after a dropped connection (#204).
+
 - **Breaking:** `sftp://` verifies the server's host key before sending any
   credential (#95). It used to accept any server, so a machine in the middle
   could receive the password or serve and receive data. The key is checked
