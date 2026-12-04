@@ -259,60 +259,73 @@ int64_t ParseContentRangeStart(const std::string& value) {
     return std::stoll(last) < from ? -1 : from;
 }
 
-// Paces the attempts of one call: how long to wait before the next one, and
-// when to stop.  Waits follow the server's Retry-After when it sends one and
-// exponential backoff with jitter otherwise.  Both the single wait and the
-// whole call are bounded by the policy.
+// Paces the attempts of one call: whether to try again, how long to wait
+// first, and when to stop.  Waits follow the server's Retry-After when it sends
+// one and exponential backoff with jitter otherwise.  Both the single wait and
+// the whole call are bounded by the policy.
+// Two kinds of retry are counted apart (#205): those after a 429 or 503 with
+// Retry-After, where the server said when to come back, against
+// max_retry_after_retries; every other one against max_retries.
 // Every wait and early stop is reported to `metrics` when given; injected
-// waits count the same as real ones.
+// waits count the same as real ones.  Every note that ends the retries says
+// how many attempts were made and how long was spent waiting.
 class RetryClock {
   public:
     RetryClock(const CloudRetryPolicy& p, HttpMetrics* metrics)
         : p_(p), metrics_(metrics), start_(std::chrono::steady_clock::now()) {}
 
-    // Waits before attempt `attempt + 1` and returns true, or returns false
-    // and explains why in `note` when it must not retry.
-    bool Wait(int attempt, const HttpResponse* resp, std::string& note) {
-        int64_t ms = -1;
+    // After an attempt answered with a retryable status: waits before the
+    // next one and returns true, or returns false and explains why in `note`.
+    bool AfterStatus(const HttpResponse& resp, std::string& note) {
+        ++attempts_;
         const int64_t asked =
-            resp ? ParseRetryAfterMs(resp->header("retry-after"), std::chrono::system_clock::now())
-                 : -1;
+            ParseRetryAfterMs(resp.header("retry-after"), std::chrono::system_clock::now());
         if (asked >= 0 && metrics_)
             metrics_->RecordRetryAfterReceived();
-        if (asked >= 0) {
-            if (asked > p_.max_wait_ms) {
-                if (metrics_)
-                    metrics_->RecordRetryStopped(HttpRetryStop::kWaitTooLong);
-                note = "retries stopped: the server asked to wait " + std::to_string(asked / 1000) +
-                       " s (Retry-After), more than the limit of " +
-                       std::to_string(p_.max_wait_ms / 1000) + " s";
-                return false;
-            }
-            ms = asked; // never shorter than the server asked
-        } else {
-            ms = (int64_t)(p_.initial_wait_ms * std::pow(p_.backoff_factor, attempt));
-            ms = std::min<int64_t>(ms, p_.max_wait_ms);
-            // Jitter of ±20% so clients that failed together do not retry together.
-            const int64_t jitter = (ms * 20) / 100;
-            ms = std::max<int64_t>(0, ms + (rand() % (jitter * 2 + 1)) - jitter);
-        }
-        // The attempt after the wait needs time to run, or it can only fail.
-        if (Elapsed() + ms + kMinAttemptMs > p_.max_elapsed_ms) {
+        if (asked > p_.max_wait_ms) {
             if (metrics_)
-                metrics_->RecordRetryStopped(HttpRetryStop::kElapsed);
-            note = "retries stopped: waiting " + std::to_string(ms) +
-                   " ms would leave less than 1 s of the limit of " +
-                   std::to_string(p_.max_elapsed_ms) + " ms for the whole request";
+                metrics_->RecordRetryStopped(HttpRetryStop::kWaitTooLong);
+            note = "retries stopped: the server asked to wait " + std::to_string(asked / 1000) +
+                   " s (Retry-After), more than the limit of " +
+                   std::to_string(p_.max_wait_ms / 1000) + " s, " + Spent();
             return false;
         }
-        if (p_.sleep_for_ms) {
-            p_.sleep_for_ms((int)ms);
-            injected_ms_ += ms;
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        // Throttled or unavailable, and told when to come back: the server did
+        // not act on the request, and waiting as asked is what it wants.
+        const bool told_when = asked >= 0 && (resp.status == 429 || resp.status == 503);
+        if (told_when) {
+            if (retry_after_retries_ >= p_.max_retry_after_retries) {
+                note = "retries stopped: the server asked " +
+                       std::to_string(retry_after_retries_ + 1) +
+                       " times to come back later (429 or 503 with Retry-After), " + Spent();
+                return false;
+            }
+            if (!Sleep(asked, true, true, note))
+                return false;
+            ++retry_after_retries_;
+            return true;
         }
-        if (metrics_)
-            metrics_->RecordRetry(resp != nullptr, asked >= 0, ms);
+        if (retries_ >= p_.max_retries) {
+            note = Exhausted();
+            return false;
+        }
+        if (!Sleep(asked >= 0 ? asked : Backoff(), true, asked >= 0, note))
+            return false;
+        ++retries_;
+        return true;
+    }
+
+    // After an attempt that failed in transport (no HTTP answer): as
+    // AfterStatus().
+    bool AfterTransport(std::string& note) {
+        ++attempts_;
+        if (retries_ >= p_.max_retries) {
+            note = Exhausted();
+            return false;
+        }
+        if (!Sleep(Backoff(), false, false, note))
+            return false;
+        ++retries_;
         return true;
     }
 
@@ -322,6 +335,50 @@ class RetryClock {
   private:
     static constexpr int64_t kMinAttemptMs = 1000;
 
+    // The next exponential wait, with jitter of ±20% so clients that failed
+    // together do not retry together.
+    int64_t Backoff() {
+        int64_t ms = (int64_t)(p_.initial_wait_ms * std::pow(p_.backoff_factor, backoffs_++));
+        ms = std::min<int64_t>(ms, p_.max_wait_ms);
+        const int64_t jitter = (ms * 20) / 100;
+        return std::max<int64_t>(0, ms + (rand() % (jitter * 2 + 1)) - jitter);
+    }
+
+    // Waits `ms`, unless the attempt after it could not finish within the
+    // call's limit.
+    bool Sleep(int64_t ms, bool after_status, bool retry_after, std::string& note) {
+        if (Elapsed() + ms + kMinAttemptMs > p_.max_elapsed_ms) {
+            if (metrics_)
+                metrics_->RecordRetryStopped(HttpRetryStop::kElapsed);
+            note = "retries stopped: waiting " + std::to_string(ms) +
+                   " ms would leave less than 1 s of the limit of " +
+                   std::to_string(p_.max_elapsed_ms) + " ms for the whole request, " + Spent();
+            return false;
+        }
+        if (p_.sleep_for_ms) {
+            p_.sleep_for_ms((int)ms);
+            injected_ms_ += ms;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+        waited_ms_ += ms;
+        if (metrics_)
+            metrics_->RecordRetry(after_status, retry_after, ms);
+        return true;
+    }
+
+    std::string Exhausted() const {
+        return "retries exhausted (at most " + std::to_string(p_.max_retries) + "), " + Spent();
+    }
+
+    // "after 5 attempts and 7.4 s of waiting"
+    std::string Spent() const {
+        char waited[32];
+        snprintf(waited, sizeof(waited), "%.1f", (double)waited_ms_ / 1000.0);
+        return "after " + std::to_string(attempts_) + (attempts_ == 1 ? " attempt" : " attempts") +
+               " and " + waited + " s of waiting";
+    }
+
     int64_t Elapsed() const {
         const auto real = std::chrono::steady_clock::now() - start_;
         return std::chrono::duration_cast<std::chrono::milliseconds>(real).count() + injected_ms_;
@@ -330,7 +387,12 @@ class RetryClock {
     const CloudRetryPolicy& p_;
     HttpMetrics* metrics_;
     std::chrono::steady_clock::time_point start_;
-    int64_t injected_ms_ = 0; // waits a test recorded instead of sleeping
+    int64_t injected_ms_ = 0;     // waits a test recorded instead of sleeping
+    int64_t waited_ms_ = 0;       // every wait, slept or recorded
+    int attempts_ = 0;            // failed attempts seen
+    int retries_ = 0;             // against max_retries
+    int retry_after_retries_ = 0; // against max_retry_after_retries
+    int backoffs_ = 0;            // exponent of the next backoff
 };
 
 // ─── Metrics ──────────────────────────────────────────────────────────────────
@@ -469,25 +531,25 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
             const bool retryable_curl = rc == CURLE_COULDNT_RESOLVE_HOST ||
                                         rc == CURLE_COULDNT_CONNECT || rc == CURLE_SEND_ERROR ||
                                         rc == CURLE_RECV_ERROR;
-            if (!retryable_curl || attempt >= policy.max_retries)
+            if (!retryable_curl)
                 return resp;
             if (once_only && !FailedBeforeSending(rc)) {
                 withhold(resp, attempt);
                 return resp;
             }
-            if (clock.Wait(attempt, nullptr, resp.retry_note))
+            if (clock.AfterTransport(resp.retry_note))
                 continue;
             return resp;
         }
         // Out of attempts, or told to stop: the caller gets this last response
         // (status, headers and body), never an empty one.
-        if (!ShouldRetry(resp.status, policy) || attempt >= policy.max_retries)
+        if (!ShouldRetry(resp.status, policy))
             return resp;
         if (once_only && !RefusedWithoutActing(resp.status)) {
             withhold(resp, attempt);
             return resp;
         }
-        if (!clock.Wait(attempt, &resp, resp.retry_note))
+        if (!clock.AfterStatus(resp, resp.retry_note))
             return resp;
     }
 }
@@ -504,7 +566,7 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         metrics_.RecordRangeRequest(length);
     }
     RetryClock clock(policy, metered ? &metrics_ : nullptr);
-    for (int attempt = 0; attempt <= policy.max_retries; ++attempt) {
+    for (;;) {
         int64_t written = 0;
         BufCtx ctx{out_buffer, length, &written};
 
@@ -553,19 +615,17 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         std::string note;
         if (rc != CURLE_OK) {
             // A timeout is not retried, as in Execute().
-            if (rc != CURLE_OPERATION_TIMEDOUT && attempt < policy.max_retries &&
-                clock.Wait(attempt, nullptr, note))
+            if (rc != CURLE_OPERATION_TIMEDOUT && clock.AfterTransport(note))
                 continue;
             if (!note.empty())
                 err += " (" + note + ")";
             return -1;
         }
-        if (ShouldRetry(status, policy) && attempt < policy.max_retries) {
+        if (ShouldRetry(status, policy)) {
             resp_hdr.status = status;
-            if (clock.Wait(attempt, &resp_hdr, note))
+            if (clock.AfterStatus(resp_hdr, note))
                 continue;
-            err = "ReadRange HTTP " + std::to_string(status) + " (" + note + ")";
-            return -1;
+            // Falls through to the error below, which adds `note`.
         }
 
         // Strict range read handling: we expect 206 Partial Content
@@ -608,9 +668,10 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         const std::string detail = ProviderErrorDetail(std::string(out_buffer, (size_t)written));
         if (!detail.empty())
             err += ": " + detail;
+        if (!note.empty())
+            err += " (" + note + ")";
         return -1;
     }
-    return -1;
 }
 
 // ─── Convenience wrappers ─────────────────────────────────────────────────────

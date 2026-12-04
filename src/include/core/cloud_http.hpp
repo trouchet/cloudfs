@@ -110,7 +110,8 @@ struct HttpResponse {
 // CloudHttpClient
 // Shared libcurl wrapper with:
 //   - retry of 429/5xx with exponential backoff or the server's Retry-After,
-//     bounded per wait (max_wait_ms) and per call (max_elapsed_ms)
+//     bounded per wait (max_wait_ms) and per call (max_elapsed_ms); a 429 or
+//     503 with Retry-After does not count against max_retries
 //   - a request that receives nothing for the stall timeout fails, and is
 //     not retried; no attempt outlives the call's max_elapsed_ms
 //   - direct-to-buffer range reads (zero-copy for Parquet footer reads)
@@ -119,7 +120,14 @@ struct HttpResponse {
 // ─────────────────────────────────────────────────────────────────────────────
 // Retry policy for CloudHttpClient — declared outside class to avoid GCC nested-struct issues
 struct CloudRetryPolicy {
+    // Retries after a failure the server gave no time for: a retryable status
+    // without Retry-After, or a transport error.  Waits back off exponentially.
     int max_retries = 4;
+    // Retries after a 429 or 503 that carries Retry-After, counted apart from
+    // max_retries (#205): the server said when to come back, so those waits
+    // are bounded by max_elapsed_ms, and this cap only keeps a server that
+    // never stops asking from holding the call for the whole of it.
+    int max_retry_after_retries = 10;
     int initial_wait_ms = 500;
     double backoff_factor = 2.0;
     int max_wait_ms = 30000;
