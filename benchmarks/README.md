@@ -690,6 +690,223 @@ the comparison section and the standard error list every difference. Exit
 status: 0, or 1 when the run is not valid or the comparison is refused (the
 report is still written), 2 when a directory does not exist.
 
+## Running benchmarks
+
+### Where benchmarks run
+
+| Where                   | When                                                                          | Profile | Gate                            |
+| ----------------------- | ----------------------------------------------------------------------------- | ------- | ------------------------------- |
+| *Benchmark smoke (VFS)* | pull requests that change `src/`, `agent/` or `benchmarks/`, pushes to `main` | smoke   | integrity and functional errors |
+| *Benchmark* workflow    | by hand, and Mondays at 03:17 UTC (Standard)                                  | any     | none                            |
+| Your machine or a VPS   | by hand, with the runbooks below                                              | any     | none                            |
+
+No routine compares a number with a threshold or blocks a pull request on
+performance: hosted runners are shared and noisy, and the numbers describe one
+environment only (see Limitations below).
+
+### The Benchmark workflow
+
+`.github/workflows/benchmark.yml` builds the extension for linux_amd64 from the
+chosen ref, generates the profile's dataset and runs each workload through
+`.github/scripts/bench_run.sh`, which runs, summarizes and reports every
+workload and uploads `results/` as the `bench-results` artifact (kept 90 days).
+Its inputs are the profile, the comma-separated workloads, the scenario
+(`vfs-local`, or `vfs-local-proxy` for fault injection), the access paths and,
+optionally, the ID of an earlier Benchmark run to compare with:
+
+```bash
+gh workflow run benchmark.yml --ref main -f profile=standard \
+    -f workloads=parquet-full-scan,w2-project-1,w3-csv -f scenario=vfs-local
+gh run download <run-id> --name bench-results --dir results
+```
+
+The run's summary page lists each workload, its classification and the
+comparison. The workflow fails only when a run is invalid or failed. The weekly
+schedule runs Standard with `parquet-full-scan`, `w1-ls-recursive`,
+`w2-project-1` and `w3-csv`, and only in `trouchet/cloudfs`, never in a fork.
+
+`bench_run.sh` takes its settings from `BENCH_*` variables (see its header) and
+runs the same way on your machine:
+
+```bash
+BENCH_PROFILE=smoke BENCH_WORKLOADS=parquet-full-scan,w1-ls .github/scripts/bench_run.sh
+```
+
+### Runbook: local (`vfs-local`)
+
+From a fresh clone, on Linux:
+
+1. Build the extension (`make release`, which takes long the first time), or
+   download the `cloudfs-v1.5.4-extension-linux_amd64` artifact of a CI run
+   (`gh run download <run-id> -n cloudfs-v1.5.4-extension-linux_amd64`) and
+   point `CLOUDFS_EXTENSION` at its `cloudfs.duckdb_extension`.
+
+1. Make a Python 3.11+ virtual environment with the `duckdb` package of the
+   DuckDB version the extension was built for (`duckdb==1.5.4` for the CI
+   artifact; the version of the `duckdb` submodule for a local build):
+
+   ```bash
+   python3 -m venv .venv && . .venv/bin/activate && pip install duckdb==1.5.4
+   ```
+
+1. Make the agent available: Go on the `PATH` (the runner builds `agent/`), or
+   `export CLOUDFS_AGENT=/path/to/cloudfs-agent`.
+
+1. Generate and check the dataset:
+
+   ```bash
+   python -m benchmarks.datasets generate --profile smoke --out /tmp/smoke
+   python -m benchmarks.datasets.manifest /tmp/smoke
+   ```
+
+1. Run, summarize and report:
+
+   ```bash
+   python -m benchmarks run --scenario vfs-local --profile smoke --dataset /tmp/smoke \
+       --workload parquet-full-scan --path local,cloudfs-vfs
+   python -m benchmarks summarize results/<run-id>
+   python -m benchmarks report results/<run-id>
+   ```
+
+   The first command prints `results/<run-id>`. Exit status 0 means a valid run;
+   read `results/<run-id>/report.md`.
+
+1. To compare with an earlier run of the same workload on the same machine, add
+   `--baseline results/<earlier-run-id>` to `report`.
+
+Close other heavy programs while it runs, and keep the machine on mains power:
+the resource readings in `report.md` show what else competed for the CPU only
+indirectly.
+
+### Runbook: remote (`vfs-remote`)
+
+The agent runs on a VPS; the runner, DuckDB and the L0 path run on your machine,
+so L2 crosses the network.
+
+1. On the VPS (Debian, Ubuntu or a RHEL family distribution), build or copy the
+   agent: `cd agent && GOOS=linux GOARCH=amd64 go build -o cloudfs-agent .` on
+   your machine, then `scp cloudfs-agent vps:/usr/local/bin/`. Then follow
+   `agent/setup.sh` from the "Create user and directories" step (as root): it
+   creates the `cloudfs` user, `/etc/cloudfs/env` with a random `CLOUDFS_TOKEN`
+   and `CLOUDFS_ROOT=/data`, a self-signed certificate, and installs
+   `agent/cloudfs-agent.service`. The script's download step points at a release
+   URL that does not publish the agent yet; skip it when you copied the binary.
+
+1. Put the dataset on the VPS, byte for byte the one you will read locally, so
+   both paths read the same manifest:
+
+   ```bash
+   python -m benchmarks.datasets generate --profile standard --out /tmp/standard
+   rsync -a /tmp/standard/ vps:/data/
+   ```
+
+   The agent serves `/data` at its root, which is what L2 expects. The run is
+   invalid if the two `manifest.json` differ.
+
+1. Reach the agent. The runner cannot trust a private CA yet (see Access paths),
+   so either:
+
+   - keep the agent on loopback and use an SSH tunnel: set
+     `CLOUDFS_BIND=127.0.0.1` in `/etc/cloudfs/env`, override the unit's
+     `ExecStart` without `--tls --cert --key` (`systemctl edit cloudfs-agent`),
+     restart it, then `ssh -N -L 8765:127.0.0.1:8765 vps` and use
+     `CLOUDFS_VFS_ENDPOINT=http://127.0.0.1:8765` (the tunnel's encryption is
+     then part of what you measure), or
+   - give the agent a certificate from a public CA for the VPS's host name
+     (`/etc/cloudfs/cert.pem` and `key.pem`) and use
+     `CLOUDFS_VFS_ENDPOINT=https://<host>:8765`.
+
+1. Run with the token from `/etc/cloudfs/env`; it is never written to the
+   results:
+
+   ```bash
+   export CLOUDFS_VFS_ENDPOINT=http://127.0.0.1:8765 CLOUDFS_VFS_TOKEN=<token>
+   python -m benchmarks run --scenario vfs-remote --profile standard --dataset /tmp/standard \
+       --workload w2-project-1 --path local,cloudfs-vfs
+   python -m benchmarks summarize results/<run-id> && python -m benchmarks report results/<run-id>
+   ```
+
+1. Check the round-trip time: `environment.json` records `network_rtt_ms`, the
+   median of `rtt_pings` requests to `/v1/ping` (scenario key, default 10)
+   before the run, and the report shows it under Environment. Note it with the
+   results; a comparison between runs whose RTT differs a lot says more about
+   the network than about CloudFS. `ping <vps>` gives the ICMP round trip for
+   reference.
+
+Resource readings cover only the local client: the agent's process is on another
+host and `resources.json` says so.
+
+### Reading the results
+
+- Start with Integrity: only a `valid` run has statistics. `invalid` means an
+  integrity check failed (fix the cause, do not use the numbers); `failed` means
+  a workload error or an interruption.
+- Every statistic is median ± MAD over the samples of one path. p95 and p99
+  appear only from 30 and 100 samples (Standard and Stress).
+- Baselines put L2 next to L0: the ratio is the cost of going through CloudFS
+  and the agent, not the cost of a cloud provider.
+- Requests and bytes, and Retries and throttling, come from the extension's own
+  counters for each sample: requests per row, bytes received over the file's
+  size (`transfer_fraction`), retries and the waits they caused.
+- A comparison says whether a difference is within the spread of the two runs.
+  It never says one version is slower or faster: repeat both runs (several
+  times, alternating them) before drawing a conclusion.
+
+### Limitations
+
+- The VFS agent is not a cloud provider. It has no quotas, no throttling and no
+  provider latency, so these results are not the quotas or the capacity of
+  Graph, Drive, Dropbox or any other provider; nor are they a universal capacity
+  of CloudFS. Fault injection shows how the retry policy behaves under 429/503
+  responses that the proxy makes up.
+- Results belong to one environment: machine, operating system, filesystem,
+  network, DuckDB and extension versions. `report --baseline` refuses to compare
+  runs from different ones.
+- Hosted runners differ from run to run (CPU model, neighbours), so the
+  workflow's comparisons are often refused or noisy; keep the history that
+  matters on one controlled machine.
+- The page cache is not dropped between iterations; `cold` clears DuckDB's and
+  CloudFS's caches only.
+- SFTP and cloud providers are not benchmarked yet (RFC §19).
+
+### Results history
+
+- Every run of *Benchmark smoke (VFS)* and of the Benchmark workflow keeps its
+  results as an artifact (`bench-smoke-results`, 90 days by default for the
+  repository; `bench-results`, 90 days).
+
+- For each release, a maintainer runs the Benchmark workflow on the tag with the
+  Standard profile, and attaches its artifact to the GitHub release, named after
+  the tag and profile:
+
+  ```bash
+  gh workflow run benchmark.yml --ref v0.3.0 -f profile=standard \
+      -f workloads=parquet-full-scan,w1-ls-recursive,w2-project-1,w3-csv
+  gh run download <run-id> --name bench-results --dir bench-results-v0.3.0-standard
+  zip -r bench-results-v0.3.0-standard.zip bench-results-v0.3.0-standard
+  gh release upload v0.3.0 bench-results-v0.3.0-standard.zip
+  ```
+
+  Each run directory in it holds `run.json`, `samples.jsonl`,
+  `environment.json`, `resources.json`, `summary.json` and `report.md`, so the
+  report can be rebuilt and compared later.
+
+- Runs on a controlled machine (your own, or a VPS) are kept the same way, one
+  folder per machine and release, e.g. `bench-history/<machine>/v0.3.0/`.
+
+- To compare two releases, download both and report one against the other, run
+  by run of the same workload:
+
+  ```bash
+  gh release download v0.2.0 -p 'bench-results-*' && unzip bench-results-v0.2.0-standard.zip
+  python -m benchmarks report bench-results-v0.3.0-standard/<run-id> \
+      --baseline bench-results-v0.2.0-standard/<run-id>
+  ```
+
+  or pass `baseline_run` to the workflow. The comparison is refused, with the
+  reasons, when the runs differ in configuration, DuckDB version, dataset,
+  topology or environment.
+
 ## Tests
 
 ```bash

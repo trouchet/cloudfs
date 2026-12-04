@@ -241,9 +241,10 @@ jobs:
   # Smoke benchmark (RFC-BENCH-001 §14, BENCH-013A): parquet-full-scan on the
   # Smoke dataset through L0 (local disk) and L2 (vfs:// to a local
   # cloudfs-agent), with the extension built above. It proves the harness
-  # works end to end and keeps results/<run-id>/ as the bench-smoke-results
-  # artifact. Performance never fails this job: shared runners are too noisy
-  # for that, and no step compares a number with a threshold. Only a
+  # works end to end and keeps results/<run-id>/, with summary.json and
+  # report.md, as the bench-smoke-results artifact. Performance never fails
+  # this job: shared runners are too noisy for that, and no step compares a
+  # number with a threshold. Only a
   # functional or integrity error does: `run` and `summarize` exit 1 when the
   # run is invalid (a wrong checksum, the paths disagreeing, a dataset that does
   # not match its manifest) or failed (the workload raised). The job takes
@@ -281,6 +282,15 @@ jobs:
       - name: Summarize
         if: ${{ !cancelled() && hashFiles('results/*/run.json') != '' }}
         run: python -m benchmarks summarize results/*/
+      # report exits 1 for a run that is not valid, which the steps above
+      # already failed on; the report is still written for the artifact.
+      - name: Report
+        if: ${{ !cancelled() && hashFiles('results/*/run.json') != '' }}
+        run: |
+          for run_dir in results/*/; do
+            python -m benchmarks report "$run_dir" || true
+            cat "$run_dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

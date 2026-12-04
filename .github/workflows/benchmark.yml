@@ -1,0 +1,115 @@
+#
+# Manual and scheduled benchmark runs (RFC-BENCH-001 §14, BENCH-013B).
+#
+# Standard and Stress profiles, fault injection and the other workloads are
+# too slow and too variable for pull requests, so they run here: by hand
+# (Actions > Benchmark > Run workflow, or
+#   gh workflow run benchmark.yml --ref <branch> -f profile=standard -f workloads=w2-project-1,w3-csv
+# ) or every Monday on the Standard profile.
+#
+# This workflow is never a gate. No pull request runs it and no other workflow
+# waits for it; no step compares a number with a threshold. It fails only when
+# a benchmark run is invalid or failed (an integrity or functional error).
+# The results (run directories with summary.json and report.md) are the
+# bench-results artifact; see "Results history" in benchmarks/README.md.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Dataset and iteration profile
+        type: choice
+        options: [smoke, standard, stress]
+        default: smoke
+      workloads:
+        description: Comma-separated workload IDs (python -m benchmarks run --help lists them)
+        type: string
+        default: parquet-full-scan
+      scenario:
+        description: Scenario of benchmarks/runner/default.toml (vfs-local-proxy injects faults)
+        type: choice
+        options: [vfs-local, vfs-local-proxy]
+        default: vfs-local
+      paths:
+        description: Comma-separated access paths
+        type: string
+        default: local,cloudfs-vfs
+      baseline_run:
+        description: ID of an earlier Benchmark run to compare with (optional)
+        type: string
+        default: ''
+  schedule:
+    - cron: '17 3 * * 1'
+
+# One benchmark at a time per branch, so two runs do not share a runner's
+# attention; a queued run waits instead of cancelling the one in progress.
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The schedule runs only in the main repository, never in a fork.
+  build:
+    name: Build extension binaries (linux_amd64)
+    if: ${{ github.event_name != 'schedule' || github.repository == 'trouchet/cloudfs' }}
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v1.5-variegata
+    with:
+      duckdb_version: v1.5.4
+      ci_tools_version: v1.5-variegata
+      extension_name: cloudfs
+      exclude_archs: 'linux_arm64;osx_amd64;osx_arm64;windows_amd64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+
+  benchmark:
+    name: Benchmark (${{ inputs.profile || 'standard' }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: read # gh run download of the baseline
+    env:
+      BENCH_PROFILE: ${{ inputs.profile || 'standard' }}
+      BENCH_WORKLOADS: ${{ inputs.workloads || 'parquet-full-scan,w1-ls-recursive,w2-project-1,w3-csv' }}
+      BENCH_SCENARIO: ${{ inputs.scenario || 'vfs-local' }}
+      BENCH_PATHS: ${{ inputs.paths || 'local,cloudfs-vfs' }}
+      BASELINE_RUN: ${{ inputs.baseline_run }}
+    steps:
+      - uses: actions/checkout@v4
+      # The runner builds agent/ for the vfs-local topology.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudfs-v1.5.4-extension-linux_amd64
+          path: extension-artifact
+      - name: Install DuckDB
+        run: pip install duckdb==1.5.4
+      - name: Download the baseline
+        if: ${{ env.BASELINE_RUN != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ $BASELINE_RUN =~ ^[0-9]+$ ]]; then
+            echo "::error::baseline_run must be the numeric ID of a Benchmark workflow run"
+            exit 1
+          fi
+          gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name bench-results --dir baseline
+      - name: Run, summarize and report
+        run: |
+          CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
+          test -n "$CLOUDFS_EXTENSION"
+          export CLOUDFS_EXTENSION
+          if [ -d baseline ]; then export BENCH_BASELINE=baseline; fi
+          BENCH_DATA="$RUNNER_TEMP/bench-data" BENCH_RESULTS=results .github/scripts/bench_run.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-results
+          path: results/
+          if-no-files-found: warn
+          retention-days: 90
