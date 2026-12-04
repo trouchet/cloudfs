@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ci_changes  # noqa: E402
 
-ALL_TESTS = {"build", "ext_unit", "cpp_unit", "agent_unit", "vfs", "sftp", "bench"}
+ALL_TESTS = {"build", "ext_unit", "cpp_unit", "agent_unit", "vfs", "sftp", "bench", "bench_smoke"}
 
 
 def on(paths, **kwargs):
@@ -28,12 +28,14 @@ class PullRequestTest(unittest.TestCase):
         paths = [".gitignore", ".pre-commit-config.yaml", "package.json", ".secrets.baseline", "scripts/check_deps.sh"]
         self.assertEqual(on(paths), set())
 
-    def test_benchmarks_run_only_their_tests(self):
-        self.assertEqual(on(["benchmarks/runner.py", "benchmarks/tests/test_runner.py"]), {"bench"})
+    def test_benchmarks_run_their_tests_and_the_smoke_benchmark_on_the_linux_build(self):
+        self.assertEqual(
+            on(["benchmarks/runner.py", "benchmarks/tests/test_runner.py"]), {"bench", "build", "bench_smoke"}
+        )
 
-    def test_agent_runs_go_tests_and_the_vfs_suite_on_the_linux_build(self):
+    def test_agent_runs_go_tests_the_vfs_suite_and_the_smoke_benchmark_on_the_linux_build(self):
         # bench-unit builds the agent for its vfs-local topology tests.
-        self.assertEqual(on(["agent/main.go"]), {"agent_unit", "build", "vfs", "bench"})
+        self.assertEqual(on(["agent/main.go"]), {"agent_unit", "build", "vfs", "bench", "bench_smoke"})
 
     def test_vfs_suite_needs_the_linux_build(self):
         self.assertEqual(on(["test/test_suite.py"]), {"build", "vfs"})
@@ -48,7 +50,9 @@ class PullRequestTest(unittest.TestCase):
         self.assertEqual(on(["test/sql/table_functions.test"]), {"build"})
 
     def test_extension_source_runs_every_linux_test(self):
-        self.assertEqual(on(["src/core/cloud_http.cpp"]), {"build", "ext_unit", "cpp_unit", "vfs", "sftp"})
+        self.assertEqual(
+            on(["src/core/cloud_http.cpp"]), {"build", "ext_unit", "cpp_unit", "vfs", "sftp", "bench_smoke"}
+        )
 
     def test_markdown_under_src_is_still_source(self):
         # Only the paths listed as documentation are skipped.
@@ -73,7 +77,7 @@ class PullRequestTest(unittest.TestCase):
         self.assertEqual(on(["tools/new_thing.py"]), ALL_TESTS)
 
     def test_outputs_are_the_union_over_paths(self):
-        self.assertEqual(on(["benchmarks/x.py", "test/test_sftp_suite.py"]), {"bench", "build", "sftp"})
+        self.assertEqual(on(["benchmarks/x.py", "test/test_sftp_suite.py"]), {"bench", "build", "bench_smoke", "sftp"})
 
     def test_full_ci_label_runs_everything(self):
         self.assertEqual(on(["README.md"], labels=["docs", "ci:full"]), ALL_TESTS | {"full"})
@@ -99,7 +103,8 @@ class OutputTest(unittest.TestCase):
             ci_changes.write_outputs(ci_changes.select(["benchmarks/x.py"]), out)
             with open(out) as f:
                 lines = sorted(f.read().splitlines())
-        self.assertEqual(lines, sorted(f"{k}={'true' if k == 'bench' else 'false'}" for k in ALL_TESTS | {"full"}))
+        on_ = {"bench", "build", "bench_smoke"}
+        self.assertEqual(lines, sorted(f"{k}={'true' if k in on_ else 'false'}" for k in ALL_TESTS | {"full"}))
 
 
 if __name__ == "__main__":

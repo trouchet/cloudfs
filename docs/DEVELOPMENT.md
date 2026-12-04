@@ -288,20 +288,35 @@ A pull request runs only the jobs its changed paths need. The first job, *Select
 jobs*, lists the changed files and applies the rules in
 `.github/scripts/ci_changes.py`; its log shows which jobs each path turned on.
 
-| Changed path                                                                                                                    | Jobs                                                                               |
-| ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `src/`                                                                                                                          | Linux build (with `test/sql`), both unit test jobs, VFS and SFTP integration       |
-| `test/sql/`                                                                                                                     | Linux build                                                                        |
-| `test/cpp/`                                                                                                                     | Unit tests (helpers), Unit tests (upload and OAuth persistence)                    |
-| `test/test_suite.py`                                                                                                            | Linux build, VFS integration                                                       |
-| `test/test_sftp_suite.py`                                                                                                       | Linux build, SFTP integration                                                      |
-| `agent/`                                                                                                                        | Agent tests, Linux build, VFS integration, benchmark tests                         |
-| `benchmarks/`                                                                                                                   | Benchmark tests                                                                    |
-| `.github/`, `CMakeLists.txt`, `Makefile`, `extension_config.cmake`, `vcpkg.json`, `duckdb`, `extension-ci-tools`, `.gitmodules` | Everything, including the other nine platforms (Linux arm64, macOS, Windows, Wasm) |
-| `docs/`, `scripts/`, top-level `*.md`, `LICENSE`, editor, hook and commitlint configuration                                     | None                                                                               |
-| Anything else                                                                                                                   | Every Linux job                                                                    |
+| Changed path                                                                                                                    | Jobs                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `src/`                                                                                                                          | Linux build (with `test/sql`), both unit test jobs, VFS and SFTP integration, benchmark smoke |
+| `test/sql/`                                                                                                                     | Linux build                                                                                   |
+| `test/cpp/`                                                                                                                     | Unit tests (helpers), Unit tests (upload and OAuth persistence)                               |
+| `test/test_suite.py`                                                                                                            | Linux build, VFS integration                                                                  |
+| `test/test_sftp_suite.py`                                                                                                       | Linux build, SFTP integration                                                                 |
+| `agent/`                                                                                                                        | Agent tests, Linux build, VFS integration, benchmark tests and smoke                          |
+| `benchmarks/`                                                                                                                   | Benchmark tests, Linux build, benchmark smoke                                                 |
+| `.github/`, `CMakeLists.txt`, `Makefile`, `extension_config.cmake`, `vcpkg.json`, `duckdb`, `extension-ci-tools`, `.gitmodules` | Everything, including the other nine platforms (Linux arm64, macOS, Windows, Wasm)            |
+| `docs/`, `scripts/`, top-level `*.md`, `LICENSE`, editor, hook and commitlint configuration                                     | None                                                                                          |
+| Anything else                                                                                                                   | Every Linux job                                                                               |
 
 The format check always runs, and so do pre-commit.ci and GitGuardian.
+
+*Benchmark smoke (VFS)* runs the Smoke benchmark (`parquet-full-scan` on the
+Smoke dataset, through the local disk and through `vfs://` to a local
+`cloudfs-agent`) with the extension built by *Build extension binaries
+(linux_amd64)*, and keeps `results/<run-id>/` as the `bench-smoke-results`
+artifact. It fails only when the run is invalid or failed (a wrong checksum, the
+paths disagreeing, a dataset that does not match its manifest, a workload
+error), never because of a performance number: hosted runners are too noisy for
+that. It takes about 5 minutes and times out at 10.
+
+Longer benchmarks (Standard and Stress profiles, fault injection, any workload)
+run in a separate workflow, *Benchmark* (`.github/workflows/benchmark.yml`), by
+hand or every Monday. It is not part of pull requests or of *CI result* and
+gates nothing; see "Running benchmarks" in
+[benchmarks/README.md](../benchmarks/README.md#running-benchmarks).
 
 Every push to `main` and every tag builds all ten platforms. To build all of
 them on a pull request:
