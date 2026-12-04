@@ -583,6 +583,90 @@ int main() {
         Check("undeclared POST + reset: status", r.status, 200);
     }
 
+    // ── A dropped connection is retried at once, once (#204) ────────────────
+    // A reset says nothing about load: the first retry after one goes out
+    // without waiting, on a new connection; a second failure in a row backs
+    // off as before.
+    {
+        ResettingServer s(1, Response(200, "", "ok"));
+        CloudHttpClient client;
+        client.Metrics().SetEnabled(true);
+        std::vector<int> waits;
+        HttpRequest req;
+        req.url = s.Url();
+        auto r = client.Execute(req, Recording(waits));
+        Check("reset once: retried", s.Requests(), 2);
+        Check("reset once: status", r.status, 200);
+        Check("reset once: no wait", (long long)waits.size(), 0);
+        auto m = client.Metrics().Snapshot();
+        Check("reset once: retry counted", m.retries_after_transport, 1);
+        Check("reset once: no backoff counted", m.backoff_wait_ms, 0);
+        Check("reset once: a new connection per attempt", m.new_connections, 2);
+    }
+    {
+        ResettingServer s(3, Response(200, "", "ok"));
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        auto r = Get(s.Url(), p);
+        Check("reset 3 times: status", r.status, 200);
+        Check("reset 3 times: requests", s.Requests(), 4);
+        Check("reset 3 times: two waits", (long long)waits.size(), 2);
+        CheckTrue("reset 3 times: second failure backs off from initial_wait_ms",
+                  waits.size() == 2 && waits[0] >= p.initial_wait_ms * 8 / 10 &&
+                      waits[0] <= p.initial_wait_ms * 12 / 10,
+                  waits.empty() ? "" : std::to_string(waits[0]) + " ms");
+        CheckTrue("reset 3 times: and then exponentially",
+                  waits.size() == 2 && waits[1] >= p.initial_wait_ms * 2 * 8 / 10 &&
+                      waits[1] <= p.initial_wait_ms * 2 * 12 / 10,
+                  waits.size() < 2 ? "" : std::to_string(waits[1]) + " ms");
+    }
+    {
+        ResettingServer s(1, Response(206, "Content-Range: bytes 0-3/4\r\n", "abcd"));
+        CloudHttpClient client;
+        std::vector<int> waits;
+        char buf[4];
+        std::string err;
+        Check("ReadRange reset once: bytes",
+              client.ReadRange(s.Url(), "", 0, 4, buf, err, Recording(waits)), 4);
+        Check("ReadRange reset once: retried", s.Requests(), 2);
+        Check("ReadRange reset once: no wait", (long long)waits.size(), 0);
+    }
+    {
+        ResettingServer s(2, Response(206, "Content-Range: bytes 0-3/4\r\n", "abcd"));
+        CloudHttpClient client;
+        std::vector<int> waits;
+        char buf[4];
+        std::string err;
+        Check("ReadRange reset twice: bytes",
+              client.ReadRange(s.Url(), "", 0, 4, buf, err, Recording(waits)), 4);
+        Check("ReadRange reset twice: one wait", (long long)waits.size(), 1);
+    }
+    {
+        // Only a dropped connection: a refused one keeps backing off from the
+        // first retry (the server may be down), and so does a 503.
+        const std::string url = "http://127.0.0.1:" + std::to_string(RefusedPort()) + "/x";
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        p.max_retries = 1;
+        Get(url, p);
+        Check("refused: waits before its retry", (long long)waits.size(), 1);
+        ScriptedServer s({Response(503, "", "busy"), Response(200, "", "ok")});
+        waits.clear();
+        Get(s.Url(), p);
+        Check("503: waits before its retry", (long long)waits.size(), 1);
+    }
+    {
+        // The idempotency rules hold (#88): a POST whose connection dropped
+        // after it was sent is still not retried, at once or later.
+        ResettingServer s(1, Response(200, "", "ok"));
+        CloudHttpClient client;
+        std::vector<int> waits;
+        auto r = client.Execute(post(s.Url(), HttpIdempotency::kNonIdempotent), Recording(waits));
+        Check("POST + reset: still one attempt", s.Requests(), 1);
+        CheckTrue("POST + reset: still says why", Contains(r.StatusLine(), "not idempotent"),
+                  r.StatusLine());
+    }
+
     // ── ReadRange checks that a 206 is the range it asked for (#58) ──────────
     {
         CloudHttpClient client;

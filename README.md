@@ -533,11 +533,12 @@ cloudfs/
 - **CloudCache**: TTL cache for path → item (15 min), download URLs (50 min) and
   root IDs (24 h)
 - **CloudHttpClient**: libcurl wrapper that retries 429 and 5xx responses with
-  exponential backoff (4 retries), honours `Retry-After` (a 429 or 503 that
-  carries it is retried up to 10 times on top of those, as long as the request
-  stays within 2 minutes), fails a request that receives no data for
-  `cloudfs_http_timeout` seconds, and gives up after 2 minutes; the final error
-  says how many attempts were made and how long was spent waiting
+  exponential backoff (4 retries; the first retry after a dropped connection
+  goes out at once), honours `Retry-After` (a 429 or 503 that carries it is
+  retried up to 10 times on top of those, as long as the request stays within 2
+  minutes), fails a request that receives no data for `cloudfs_http_timeout`
+  seconds, and gives up after 2 minutes; the final error says how many attempts
+  were made and how long was spent waiting
 
 See [docs/adding_a_provider.md](docs/adding_a_provider.md) to add a backend.
 

@@ -278,6 +278,7 @@ class RetryClock {
     // next one and returns true, or returns false and explains why in `note`.
     bool AfterStatus(const HttpResponse& resp, std::string& note) {
         ++attempts_;
+        new_connection_ = false;
         const int64_t asked =
             ParseRetryAfterMs(resp.header("retry-after"), std::chrono::system_clock::now());
         if (asked >= 0 && metrics_)
@@ -315,19 +316,34 @@ class RetryClock {
         return true;
     }
 
-    // After an attempt that failed in transport (no HTTP answer): as
+    // After an attempt that failed in transport (no HTTP answer, `rc`): as
     // AfterStatus().
-    bool AfterTransport(std::string& note) {
+    // A connection dropped mid-exchange (SEND_ERROR, RECV_ERROR: a reset, a
+    // keep-alive the server closed) says nothing about load, so when it is
+    // the call's first failure the retry goes out at once, on a new
+    // connection (#204).  Any failure after that backs off as usual, starting
+    // from initial_wait_ms; so does a refused connection, where the server
+    // may be down.
+    bool AfterTransport(CURLcode rc, std::string& note) {
+        const bool dropped = rc == CURLE_SEND_ERROR || rc == CURLE_RECV_ERROR;
+        const bool first_failure = attempts_ == 0;
         ++attempts_;
         if (retries_ >= p_.max_retries) {
             note = Exhausted();
             return false;
         }
-        if (!Sleep(Backoff(), false, false, note))
+        if (!Sleep(dropped && first_failure ? 0 : Backoff(), false, false, note))
             return false;
         ++retries_;
+        new_connection_ = true;
         return true;
     }
+
+    // Whether the next attempt must open a new connection: the last one
+    // failed in transport, so a connection kept alive may be the cause.
+    // Every attempt uses its own curl handle today, so this only keeps that
+    // true if handles ever share a connection cache.
+    bool NewConnection() const { return new_connection_; }
 
     // What the next attempt may take: the rest of the call's budget.
     int64_t Remaining() const { return std::max<int64_t>(1, p_.max_elapsed_ms - Elapsed()); }
@@ -355,7 +371,9 @@ class RetryClock {
                    std::to_string(p_.max_elapsed_ms) + " ms for the whole request, " + Spent();
             return false;
         }
-        if (p_.sleep_for_ms) {
+        if (ms <= 0) {
+            // A retry at once: nothing to wait for.
+        } else if (p_.sleep_for_ms) {
             p_.sleep_for_ms((int)ms);
             injected_ms_ += ms;
         } else {
@@ -393,6 +411,7 @@ class RetryClock {
     int retries_ = 0;             // against max_retries
     int retry_after_retries_ = 0; // against max_retry_after_retries
     int backoffs_ = 0;            // exponent of the next backoff
+    bool new_connection_ = false; // see NewConnection()
 };
 
 // ─── Metrics ──────────────────────────────────────────────────────────────────
@@ -476,6 +495,8 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
         HttpResponse resp;
         resp.attempts = attempt + 1;
         CURL* c = MakeCurl(resp);
+        if (clock.NewConnection())
+            curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
         const int64_t stall_s = StallTimeoutS();
         const int64_t attempt_ms = clock.Remaining();
         ApplyTimeouts(c, stall_s, attempt_ms);
@@ -537,7 +558,7 @@ HttpResponse CloudHttpClient::Execute(const HttpRequest& req, const CloudRetryPo
                 withhold(resp, attempt);
                 return resp;
             }
-            if (clock.AfterTransport(resp.retry_note))
+            if (clock.AfterTransport(rc, resp.retry_note))
                 continue;
             return resp;
         }
@@ -573,6 +594,8 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         HttpResponse resp_hdr; // for headers only
         CURL* c = curl_easy_init();
         curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+        if (clock.NewConnection())
+            curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
 
         // Security: verify both peer certificate AND hostname
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
@@ -615,7 +638,7 @@ int64_t CloudHttpClient::ReadRange(const std::string& url, const std::string& ac
         std::string note;
         if (rc != CURLE_OK) {
             // A timeout is not retried, as in Execute().
-            if (rc != CURLE_OPERATION_TIMEDOUT && clock.AfterTransport(note))
+            if (rc != CURLE_OPERATION_TIMEDOUT && clock.AfterTransport(rc, note))
                 continue;
             if (!note.empty())
                 err += " (" + note + ")";
