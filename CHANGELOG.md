@@ -212,6 +212,13 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Fixed
 
+- A 429 or 503 answer with `Retry-After` no longer uses up the 4 retries of a
+  request, so a throttled read no longer fails a whole query: with 30% of reads
+  answered 429, about half of the benchmark runs of 12 scans of a 256 MiB
+  Parquet file failed. Such retries are bounded by the 2-minute limit of the
+  request and by a cap of their own of 10; without `Retry-After` nothing
+  changes. The error a request ends with now says how many attempts were made
+  and how long was spent waiting (#205).
 - The benchmark report (`python -m benchmarks report`) of a W5 load run no
   longer fails: Latency and Throughput show each load level, and Throughput the
   saturation analysis and the run's stop reason (#90, #83, #84).

@@ -284,14 +284,134 @@ int main() {
                   line);
     }
 
-    // ── A retry that could not finish is not started ────────────────────────
+    // ── Retry-After does not use up max_retries (#205) ──────────────────────
+    // A 429 or 503 with Retry-After is the server saying when to come back:
+    // those retries are bounded by max_retry_after_retries and max_elapsed_ms.
     {
-        // Each attempt needs at least a second of the budget: after a wait of
-        // ~600 ms only ~900 ms would be left of 1500, so no retry is made.
+        std::vector<std::string> script(6, Response(429, "Retry-After: 0\r\n", "slow down"));
+        script.push_back(Response(200, "", "ok"));
+        ScriptedServer s(script);
+        std::vector<int> waits;
+        auto r = Get(s.Url(), Recording(waits));
+        Check("6 x 429 + Retry-After then 200: status", r.status, 200);
+        Check("6 x 429 + Retry-After then 200: requests", s.Requests(), 7);
+        Check("6 x 429 + Retry-After then 200: attempts reported", r.attempts, 7);
+    }
+    {
+        std::vector<std::string> script(6, Response(429, "Retry-After: 0\r\n", "slow down"));
+        script.push_back(Response(206, "Content-Range: bytes 0-3/4\r\n", "abcd"));
+        ScriptedServer s(script);
+        std::vector<int> waits;
+        CloudHttpClient client;
+        char buf[4];
+        std::string err;
+        Check("ReadRange 6 x 429 + Retry-After then 206: bytes",
+              client.ReadRange(s.Url(), "", 0, 4, buf, err, Recording(waits)), 4);
+        Check("ReadRange 6 x 429 + Retry-After then 206: requests", s.Requests(), 7);
+        CheckTrue("ReadRange 6 x 429 + Retry-After then 206: no error", err.empty(), err);
+    }
+    {
+        // Without Retry-After a 429 still counts against max_retries.
+        ScriptedServer s({Response(429, "", "slow down")});
+        std::vector<int> waits;
+        CloudHttpClient client;
+        char buf[4];
+        std::string err;
+        auto p = Recording(waits);
+        Check("ReadRange 429 without Retry-After: error",
+              client.ReadRange(s.Url(), "", 0, 4, buf, err, p), -1);
+        Check("ReadRange 429 without Retry-After: 1 + max_retries requests", s.Requests(),
+              p.max_retries + 1);
+        CheckTrue("ReadRange 429 without Retry-After: message names the status",
+                  Contains(err, "HTTP 429"), err);
+        CheckTrue("ReadRange 429 without Retry-After: message counts attempts",
+                  Contains(err, std::to_string(p.max_retries + 1) + " attempts"), err);
+        CheckTrue("ReadRange 429 without Retry-After: message counts waiting",
+                  Contains(err, "s of waiting"), err);
+    }
+    {
+        // Retries on Retry-After and counted ones mix: 4 of each, then success.
+        std::vector<std::string> script;
+        for (int i = 0; i < 4; ++i) {
+            script.push_back(Response(429, "Retry-After: 0\r\n", "slow down"));
+            script.push_back(Response(500, "", "boom"));
+        }
+        script.push_back(Response(200, "", "ok"));
+        ScriptedServer s(script);
+        std::vector<int> waits;
+        auto r = Get(s.Url(), Recording(waits));
+        Check("4 x 429 + Retry-After, 4 x 500, then 200: status", r.status, 200);
+        Check("4 x 429 + Retry-After, 4 x 500, then 200: requests", s.Requests(), 9);
+    }
+    {
+        // Retry-After forever: stops after max_retry_after_retries, and says
+        // how many attempts and how much waiting it took.
+        ScriptedServer s({Response(429, "Retry-After: 0\r\n", "slow down")});
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        auto r = Get(s.Url(), p);
+        Check("429 + Retry-After forever: status", r.status, 429);
+        Check("429 + Retry-After forever: 1 + max_retry_after_retries requests", s.Requests(),
+              p.max_retry_after_retries + 1);
+        const std::string line = r.StatusLine();
+        CheckTrue("429 + Retry-After forever: message counts attempts",
+                  Contains(line, std::to_string(p.max_retry_after_retries + 1) + " attempts"),
+                  line);
+        CheckTrue("429 + Retry-After forever: message counts waiting",
+                  Contains(line, "s of waiting"), line);
+        CheckTrue("429 + Retry-After forever: message names Retry-After",
+                  Contains(line, "Retry-After"), line);
+    }
+    {
+        // max_elapsed_ms still bounds retries on Retry-After: 2 s each, 5.5 s
+        // in all, and each attempt needs 1 s of it.
+        ScriptedServer s({Response(503, "Retry-After: 2\r\n", "busy")});
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        p.max_elapsed_ms = 5500;
+        auto r = Get(s.Url(), p);
+        Check("Retry-After 2 s, 5.5 s limit: status", r.status, 503);
+        Check("Retry-After 2 s, 5.5 s limit: requests", s.Requests(), 3);
+        const std::string line = r.StatusLine();
+        CheckTrue("Retry-After 2 s, 5.5 s limit: message says why",
+                  Contains(line, "retries stopped"), line);
+        CheckTrue("Retry-After 2 s, 5.5 s limit: message counts attempts",
+                  Contains(line, "3 attempts"), line);
+        CheckTrue("Retry-After 2 s, 5.5 s limit: message counts waiting",
+                  Contains(line, "4.0 s of waiting"), line);
+    }
+    {
+        // A Retry-After longer than what is left of max_elapsed_ms: no retry.
+        ScriptedServer s({Response(429, "Retry-After: 10\r\n", "later"), Response(200, "", "ok")});
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        p.max_elapsed_ms = 5000;
+        auto r = Get(s.Url(), p);
+        Check("Retry-After beyond max_elapsed_ms: status", r.status, 429);
+        Check("Retry-After beyond max_elapsed_ms: no retry", s.Requests(), 1);
+        Check("Retry-After beyond max_elapsed_ms: no wait", (long long)waits.size(), 0);
+    }
+    {
+        // The plain exhausted case also says what it spent.
         ScriptedServer s({Response(503, "", "busy")});
         std::vector<int> waits;
         auto p = Recording(waits);
-        p.initial_wait_ms = 600;
+        auto r = Get(s.Url(), p);
+        const std::string line = r.StatusLine();
+        CheckTrue("exhausted: message counts attempts",
+                  Contains(line, std::to_string(p.max_retries + 1) + " attempts"), line);
+        CheckTrue("exhausted: message counts waiting", Contains(line, "s of waiting"), line);
+    }
+
+    // ── A retry that could not finish is not started ────────────────────────
+    {
+        // Each attempt needs at least a second of the budget: after a wait of
+        // 700 ms ± 20% jitter at most 940 ms would be left of 1500, so no
+        // retry is made.  (600 ms could jitter down to 480 and leave 1020.)
+        ScriptedServer s({Response(503, "", "busy")});
+        std::vector<int> waits;
+        auto p = Recording(waits);
+        p.initial_wait_ms = 700;
         p.backoff_factor = 1.0;
         p.max_elapsed_ms = 1500;
         auto r = Get(s.Url(), p);
