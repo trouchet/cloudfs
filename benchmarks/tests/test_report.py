@@ -395,3 +395,123 @@ class ReportCliTest(ReportFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def load_level(path, level, workers, ops_per_s, p95, target_rate=None, achieved=None, respected=None):
+    latency = {"n": 40, "median": 10.0 + level, "mad": 1.0, "p50": 10.0 + level, "p95": p95, "p99": None}
+    latency["min"], latency["max"], latency["mean"] = 5.0, 50.0, 11.0
+    return {
+        "path": path,
+        "level": level,
+        "workers": workers,
+        "target_rate": target_rate,
+        "achieved_rate": achieved,
+        "rate_respected": respected,
+        "ops": 40,
+        "ops_failed": 1 if level == 2 else 0,
+        "ops_per_s": ops_per_s,
+        "error_rate": 0.025 if level == 2 else 0.0,
+        "integrity_failures": 0,
+        "latency_ms": latency,
+        "speedup": ops_per_s / 10.0,
+        "marginal_ops_per_s_per_worker": None if level == 0 else 1.5,
+        "ended_by": "duration",
+        "stop_reason": None,
+        "window_s": 10.0,
+        "by_op": {},
+        "metrics": {},
+        "resources": {},
+    }
+
+
+class LoadReportTest(ReportFixture):
+    """A W5 run (BENCH-009A/B) has no per-sample statistics: its summary has a ``load`` section instead."""
+
+    def write_load_run(self, mode="closed", stopped=None):
+        run_dir = self.write_run(paths=("local", "cloudfs-vfs"), n=3, workload="w2-project-1")
+        with open(os.path.join(run_dir, results.RUN_FILE), encoding="utf-8") as f:
+            run = json.load(f)
+        if mode == "open":
+            levels = [
+                load_level(p, i, 8, r * 0.98, 20.0 * (i + 1), target_rate=r, achieved=r * 0.98, respected=True)
+                for p in run["paths"]
+                for i, r in enumerate((10.0, 20.0, 40.0))
+            ]
+        else:
+            levels = [
+                load_level(p, i, w, 10.0 * (i + 1), 20.0 * (i + 1))
+                for p in run["paths"]
+                for i, w in enumerate((1, 2, 4))
+            ]
+        saturation = {
+            "by_path": {
+                p: {
+                    "sustainable": {"workers": 2, "ops_per_s": 20.0, "p95_ms": 40.0, "target_rate": None},
+                    "saturated_at": {"workers": 4, "ops_per_s": 30.0, "p95_ms": 60.0, "why": ["p95 60 ms > SLO 50 ms"]},
+                    "not_judged": [],
+                    "marginal": [],
+                    "slo_p95_ms": 50,
+                    "max_error_rate": 0.05,
+                    "rate_tolerance": 0.1,
+                }
+                for p in run["paths"]
+            }
+        }
+        summary = {
+            "schema_version": "1.3",
+            "kind": "summary",
+            "run_id": run["run_id"],
+            "workload_id": run["workload_id"],
+            "scenario": run["scenario"],
+            "profile": run["profile"],
+            "generated_at": STAMP,
+            "classification": "blocked" if stopped else "valid",
+            "reasons": [stopped] if stopped else [],
+            "aggregated": not stopped,
+            "samples": {"planned": 6, "recorded": 6, "passed": 6, "failed": 0, "error_rate": 0.0},
+            "duration_ns": None,
+            "throughput": None,
+            "metrics": {},
+            "by_path": None,
+            "load": {
+                "mode": mode,
+                "levels": levels,
+                "saturation": saturation,
+                "stopped": stopped,
+                "limitation": "Observed in this environment; not a quota.",
+            },
+        }
+        with open(os.path.join(run_dir, aggregate.SUMMARY_FILE), "w", encoding="utf-8") as f:
+            json.dump(summary, f)
+        return run_dir
+
+    def test_a_closed_loop_run_is_reported_without_error(self):
+        report = markdown.render(self.write_load_run())
+        headings = re.findall(r"^## (\d+)\. (.+)$", report, re.MULTILINE)
+        self.assertEqual([t for _, t in headings], SECTIONS)
+
+    def test_latency_has_one_row_per_path_and_level(self):
+        latency = section(markdown.render(self.write_load_run()), "Latency")
+        rows = [line for line in latency.splitlines() if line.startswith("| `")]
+        self.assertEqual(len(rows), 6)
+        self.assertIn("| `cloudfs-vfs` | 4 |", latency)
+        self.assertIn("60", latency)  # p95 of the third level
+        self.assertIn("n/a", latency)  # p99 below 100 operations
+
+    def test_throughput_has_the_load_curve_and_the_saturation_per_path(self):
+        throughput = section(markdown.render(self.write_load_run()), "Throughput")
+        self.assertIn("| `local` | 2 |", throughput)
+        self.assertIn("Sustainable", throughput)
+        self.assertIn("p95 60 ms > SLO 50 ms", throughput)
+        self.assertIn("not a quota", throughput)
+
+    def test_an_open_loop_run_shows_target_and_achieved_rates(self):
+        throughput = section(markdown.render(self.write_load_run(mode="open")), "Throughput")
+        self.assertIn("Target rate", throughput)
+        self.assertIn("39.2", throughput)
+
+    def test_a_blocked_load_run_still_shows_its_levels_and_why_it_stopped(self):
+        stopped = "blocked: level 2 (4 workers) on cloudfs-vfs: p95 above the guardrail"
+        report = markdown.render(self.write_load_run(stopped=stopped))
+        self.assertIn(stopped, report)
+        self.assertIn("| `cloudfs-vfs` | 4 |", section(report, "Throughput"))
