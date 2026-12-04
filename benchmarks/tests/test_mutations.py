@@ -45,6 +45,14 @@ class CatalogTest(unittest.TestCase):
         )
         self.assertEqual(m, {"moves": 1, "move_ms": 1.5, "removes": 4, "remove_ms": 2.0})
 
+    def test_stat_and_list_requests_are_recorded(self):
+        # The agent's stat and list requests of the sample (#203).
+        result = workload.QueryResult(rows=1, checksum="c")
+        snap = snapshot(endpoint_stat_requests_total=2, endpoint_list_requests_total=3)
+        m = paths.sample_metrics(1_000_000, result, snap)
+        self.assertEqual((m["stat_requests"], m["list_requests"]), (2, 3))
+        self.assertNotIn("stat_requests", paths.sample_metrics(1_000_000, result, None))
+
     def test_abort_needs_more_than_one_chunk_of_data(self):
         for bad in (0, 8, -1, "x"):
             with self.subTest(size_mib=bad), self.assertRaises(ValueError):
@@ -253,12 +261,17 @@ class MutationsSmokeEndToEndTest(TempDirTest):
             self.assertEqual(m["moves"], 1)
             self.assertGreater(m["move_ms"], 0)
             self.assertGreater(m["http_requests"], 0)
+            # The destination's existence and the folder written to; the move
+            # itself asks none (#203).  Was 4.
+            self.assertLessEqual(m["stat_requests"], 2)
 
     def test_delete(self):
-        for m in self.run_cli("w4-delete", "files = 4"):
-            self.assertEqual(m["removes"], 4)
-            self.assertEqual(m["files_deleted"], 4)
+        for m in self.run_cli("w4-delete", "files = 16"):
+            self.assertEqual(m["removes"], 16)
+            self.assertEqual(m["files_deleted"], 16)
             self.assertGreater(m["remove_ms"], 0)
+            # The listings answer every existence check and removal (#203).  Was 33.
+            self.assertLessEqual(m["stat_requests"], 2)
 
     def test_abort(self):
         for m in self.run_cli("w4-abort"):
