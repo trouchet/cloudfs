@@ -34,6 +34,7 @@ jobs:
       vfs: ${{ steps.select.outputs.vfs }}
       sftp: ${{ steps.select.outputs.sftp }}
       bench: ${{ steps.select.outputs.bench }}
+      bench_smoke: ${{ steps.select.outputs.bench_smoke }}
       full: ${{ steps.select.outputs.full }}
     steps:
       - uses: actions/checkout@v4
@@ -237,6 +238,56 @@ jobs:
       - name: Run the tests
         run: python -m unittest discover -s benchmarks/tests -t . -v
 
+  # Smoke benchmark (RFC-BENCH-001 §14, BENCH-013A): parquet-full-scan on the
+  # Smoke dataset through L0 (local disk) and L2 (vfs:// to a local
+  # cloudfs-agent), with the extension built above. It proves the harness
+  # works end to end and keeps results/<run-id>/ as the bench-smoke-results
+  # artifact. Performance never fails this job: shared runners are too noisy
+  # for that, and no step compares a number with a threshold. Only a
+  # functional or integrity error does: `run` and `summarize` exit 1 when the
+  # run is invalid (a wrong checksum, the paths disagreeing, a dataset that does
+  # not match its manifest) or failed (the workload raised). The job takes
+  # about 5 minutes; the timeout of 10 is the documented limit.
+  bench-smoke:
+    name: Benchmark smoke (VFS)
+    needs: [changes, build-linux]
+    if: ${{ !cancelled() && needs.changes.outputs.bench_smoke == 'true' && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # The runner builds agent/ for the vfs-local topology.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudfs-v1.5.4-extension-linux_amd64
+          path: extension-artifact
+      - name: Install DuckDB
+        run: pip install duckdb==1.5.4
+      - name: Generate the Smoke dataset
+        run: python -m benchmarks.datasets generate --profile smoke --out "$RUNNER_TEMP/smoke"
+      - name: Run parquet-full-scan on L0 and L2
+        run: |
+          CLOUDFS_EXTENSION="$(find extension-artifact -name cloudfs.duckdb_extension | head -n 1)"
+          test -n "$CLOUDFS_EXTENSION"
+          export CLOUDFS_EXTENSION
+          python -m benchmarks run --scenario vfs-local --profile smoke --dataset "$RUNNER_TEMP/smoke" \
+            --workload parquet-full-scan --path local,cloudfs-vfs --results-dir results
+      - name: Summarize
+        if: ${{ !cancelled() && hashFiles('results/*/run.json') != '' }}
+        run: python -m benchmarks summarize results/*/
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-smoke-results
+          path: results/
+          if-no-files-found: warn
+
   # One check that sums up the run: it passes only when every job passed or was
   # not needed (see .github/scripts/ci_result.py).  Make this the required
   # check if main gets branch protection.
@@ -253,6 +304,7 @@ jobs:
       - vfs-integration
       - sftp-integration
       - bench-unit
+      - bench-smoke
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

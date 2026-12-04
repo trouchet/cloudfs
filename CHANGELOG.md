@@ -7,6 +7,12 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Added
 
+- Benchmarks in CI: *Benchmark smoke (VFS)* runs `parquet-full-scan` on the
+  Smoke dataset through L0 and L2 with the extension built for linux_amd64, on
+  pull requests that change `src/`, `agent/` or `benchmarks/`, and keeps
+  `results/` as the `bench-smoke-results` artifact. Only an invalid or failed
+  run fails it, never a performance number; it is part of *CI result*. `run`
+  gains `--dataset <dir>` to replace the scenario's dataset (#91).
 - Benchmarks: `python -m benchmarks report results/<run-id>` writes `report.md`
   with the ten sections of RFC-BENCH-001 §12 (environment, baselines, latency,
   throughput, requests and bytes, retries and throttling, resources, integrity,

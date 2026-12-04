@@ -7,6 +7,8 @@ Usage::
         --path local,cloudfs-vfs
     python -m benchmarks run --scenario default --profile standard --workload noop \\
         [--config my.toml] [--results-dir results]
+    python -m benchmarks run --scenario vfs-local --profile smoke --dataset /tmp/smoke \\
+        --workload parquet-full-scan --path local,cloudfs-vfs
     python -m benchmarks run --scenario vfs-local-proxy --workload full-transfer --path cloudfs-vfs \\
         [--faults rules.toml]
     python -m benchmarks run --config my.toml --scenario w5 --workload full-transfer --path cloudfs-vfs \\
@@ -74,6 +76,11 @@ def _parser(registry):
         "--rates", help="comma-separated W5 open-loop arrival rates in operations per second, e.g. 10,20,40"
     )
     run.add_argument("--duration", type=float, metavar="SECONDS", help="W5: length of each load level")
+    run.add_argument(
+        "--dataset",
+        metavar="DIR",
+        help="dataset directory (with its manifest.json); overrides the scenario's dataset",
+    )
     run.add_argument("--results-dir", default="results", help="where <run-id>/ is created (default: results)")
     summarize = commands.add_parser("summarize", help="aggregate runs into summary.json")
     summarize.add_argument("run_dirs", nargs="+", metavar="RUN_DIR", help="results/<run-id> directory")
@@ -140,6 +147,10 @@ def main(argv=None, registry=None):
         cfg = config.load(args.config, scenario=args.scenario, profile=args.profile)
         if args.path is not None:
             cfg = dataclasses.replace(cfg, paths=config.check_paths(list(paths.parse(args.path)), "--path"))
+        if args.dataset is not None:
+            if not os.path.isdir(args.dataset):
+                raise ValueError(f"--dataset {args.dataset}: not a directory")
+            cfg = dataclasses.replace(cfg, dataset=os.path.abspath(args.dataset))
         if args.faults is not None:
             if cfg.topology != "vfs-local":
                 raise ValueError(f"--faults needs a vfs-local scenario; {cfg.scenario!r} has topology {cfg.topology!r}")
