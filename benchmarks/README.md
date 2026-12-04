@@ -2,8 +2,8 @@
 
 The benchmark framework of RFC-BENCH-001 (Epic #66). It is built piece by piece;
 this directory currently holds the dataset generators, the runner, the
-comparison paths L0, L1 and L2 with their reference workloads, and the
-aggregator.
+comparison paths L0, L1 and L2 with their reference workloads, the aggregator
+and the Markdown report.
 
 ## Datasets
 
@@ -651,6 +651,36 @@ sample durations; `samples` counts planned, recorded, passed and failed samples
 and the error rate. Exit status: 0 when every run is valid, 1 when any is not
 (its summary is still written, without statistics), 2 when a directory does not
 exist.
+
+## Reports and comparisons
+
+```bash
+python -m benchmarks report results/<run-id> [--baseline results/<other-run-id>] [--output report.md]
+```
+
+writes `results/<run-id>/report.md` with the ten sections of RFC §12:
+environment (every key of `run.json` and `environment.json`, and the dataset's
+manifest SHA-256), baselines (each path's median duration over L0's), latency,
+throughput, requests and bytes, retries and throttling (the counters of each
+sample's `http_metrics`, summed per path, and the fault proxy's counts),
+resources, integrity, limitations and the comparison. A section without data
+says "Not executed in this run" and why; a run that is not `valid` has its
+reasons and no statistics. Statistics come from `summary.json` (computed the
+same way when `summarize` has not run). The report holds no time of its own and
+no path of the results directory, so the same result files always give the same
+bytes.
+
+`--baseline` compares the run with an earlier one, metric by metric and path by
+path, as median ± MAD with the difference of the medians, and says whether the
+difference is within the spread (at most the sum of the two MADs). It never says
+a run regressed: one run per side cannot show that (RFC §13); repeat both before
+concluding anything. Two runs are compared only when both are valid and they
+match in workload, paths, cache state, threads, concurrency and parameters,
+DuckDB version, dataset (manifest SHA-256), topology, and environment (OS,
+architecture, CPU model and cores, memory, filesystem of the data). Otherwise
+the comparison section and the standard error list every difference. Exit
+status: 0, or 1 when the run is not valid or the comparison is refused (the
+report is still written), 2 when a directory does not exist.
 
 ## Tests
 
