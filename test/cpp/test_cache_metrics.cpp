@@ -49,6 +49,7 @@ struct Fixture {
         cache.SetClock([this]() { return now; });
     }
     void Advance(int seconds) { now += std::chrono::seconds(seconds); }
+    void AdvanceMs(int ms) { now += std::chrono::milliseconds(ms); }
 };
 
 static CloudItem Item(const std::string& id) {
@@ -143,7 +144,9 @@ int main() {
         const size_t n = CloudCache::kMaxItems + 1;
         for (size_t i = 0; i < n; ++i) {
             f.cache.PutItem("vfs", "id", "vfs://h/" + std::to_string(i), Item(std::to_string(i)));
-            f.Advance(1); // a distinct expiry for each, so "oldest" is well defined
+            // A distinct expiry for each, so "oldest" is well defined, and
+            // all of them well inside kItemTtl.
+            f.AdvanceMs(10);
         }
         // The (kMaxItems+1)-th put found the cache full and cut it to 3/4.
         const long long evicted =
@@ -156,6 +159,22 @@ int main() {
         Check("oldest is gone", f.cache.GetItem("vfs", "id", "vfs://h/0", item), 0);
         Check("newest is there",
               f.cache.GetItem("vfs", "id", "vfs://h/" + std::to_string(n - 1), item), 1);
+    }
+
+    // ── A full page of the agent's listing (1000 entries) fits (#203) ───────
+    // Listings feed the cache, so a folder listed once must be answerable
+    // from it entry by entry, without evicting its own first entries.
+    {
+        Fixture f;
+        const size_t page = 1000;
+        Check("kMaxItems holds several pages", CloudCache::kMaxItems >= 4 * page, 1);
+        for (size_t i = 0; i < page; ++i)
+            f.cache.PutItem("vfs", "id", "vfs://h/dir/" + std::to_string(i), Item("x"));
+        Check("page: no eviction", Value(f.m, "cache_metadata_evictions_total"), 0);
+        CloudItem item;
+        Check("page: first entry still there", f.cache.GetItem("vfs", "id", "vfs://h/dir/0", item),
+              1);
+        Check("page: entries", (long long)f.cache.GetStats().item_entries, (long long)page);
     }
 
     // ── Entries already expired when the cache is full are expirations ───────

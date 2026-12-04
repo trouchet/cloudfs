@@ -91,8 +91,9 @@ EXT_INCLUDES := -I$(ROOT)/duckdb/src/include -I$(ROOT)/src/include
 upload: $(OUT)/test_upload
 	$(OUT)/test_upload
 
-cache: $(OUT)/test_cache_identity
+cache: $(OUT)/test_cache_identity $(OUT)/test_cache_listing
 	$(OUT)/test_cache_identity
+	$(OUT)/test_cache_listing
 
 read: $(OUT)/test_read_retry
 	$(OUT)/test_read_retry
