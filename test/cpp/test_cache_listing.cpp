@@ -41,6 +41,9 @@ struct TreeBackend : ICloudBackend {
         auto slash = rest.find('/');
         r = rest.substr(0, slash);
         p = slash == std::string::npos ? "/" : rest.substr(slash);
+        // The agent cleans paths: "/dir/" is the folder "/dir".
+        while (p.size() > 1 && p.back() == '/')
+            p.pop_back();
         return true;
     }
     bool ResolveRoot(const std::string& root, const std::string&, std::string& out,
@@ -195,7 +198,9 @@ static size_t ListCount(CloudFileSystem& cfs, const std::string& url) {
 template <typename F> static std::string Raised(F f) {
     try {
         f();
-    } catch (std::exception& e) { return e.what(); }
+    } catch (std::exception& e) {
+        return e.what();
+    }
     return "";
 }
 
