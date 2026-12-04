@@ -28,6 +28,13 @@ struct ProviderCapabilities {
     int64_t upload_chunk_alignment = 1; // bytes (e.g. 320*1024 for SharePoint)
     int64_t min_upload_chunk = 1;
     int64_t max_upload_chunk = 100 * 1024 * 1024; // 100 MiB default
+    // A listed item carries everything Stat() returns for it (type, size,
+    // etag, modified time), so a listing can answer later Stat()s from the
+    // item cache.  Read by CloudFileSystem::RememberListed.
+    bool list_items_complete = false;
+    // An item's ID is its path under the root, so a move can be addressed
+    // without asking for the IDs first.  Read by CloudFileSystem::MoveFile.
+    bool item_ids_are_paths = false;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

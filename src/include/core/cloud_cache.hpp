@@ -31,7 +31,9 @@ class CloudCache {
     static constexpr int kItemTtl = 900;         // 15 min: path → CloudItem
     static constexpr int kDownloadUrlTtl = 3000; // 50 min: pre-auth URL
     static constexpr int kRootTtl = 86400;       // 24 h:  root → internal ID
-    static constexpr size_t kMaxItems = 512;
+    // Listings feed the item cache (#203), so it holds a few pages of the
+    // VFS agent's listing (1000 entries each).
+    static constexpr size_t kMaxItems = 4096;
 
     using Clock = std::chrono::system_clock;
 

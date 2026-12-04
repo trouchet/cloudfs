@@ -90,6 +90,10 @@ class VFSBackend : public ICloudBackend {
         caps.upload_chunk_alignment = 1; // agent accepts any chunk size
         caps.min_upload_chunk = 1;
         caps.max_upload_chunk = 128 * 1024 * 1024;
+        // The agent lists and stats items with the same JSON, and names
+        // them by path.
+        caps.list_items_complete = true;
+        caps.item_ids_are_paths = true;
         return caps;
     }
 

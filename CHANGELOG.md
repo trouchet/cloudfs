@@ -145,6 +145,17 @@ All notable changes to CloudFS are recorded here. The format follows
 
 ### Changed
 
+- Listings feed the metadata cache on the VFS agent: what `ls()`, `du()`, a glob
+  or a listing made by DuckDB returned answers later existence checks and
+  `stat()` calls, and `stat()` and `ls()` look in the cache first. `ls()` then
+  `stat()` of the 993 files of one folder asks the agent one `stat` instead of
+  994; a partitioned `COPY ... OVERWRITE` of 16 files 1 instead of 33. A move on
+  the agent asks no `stat` (items are named by path), and opening a file for
+  writing takes its folder from the cache, so `COPY ... (USE_TMP_FILE true)`
+  asks 2 instead of 4. The cache holds 4096 items instead of 512, evicted in one
+  pass. A change made by another client shows after the cache's 15 minutes, or
+  at once after `cloudfs_clear_cache()` (#203).
+
 - A request whose connection drops (a reset, or a keep-alive the server closed)
   is retried at once, on a new connection, instead of after 0.5 s; a second
   failure in a row backs off as before. With 10% of reads reset, a 100 ms
