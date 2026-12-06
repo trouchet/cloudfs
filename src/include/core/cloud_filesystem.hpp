@@ -83,6 +83,16 @@ class CloudFileSystem : public FileSystem {
     bool GetTokenPublic(const std::string& url, std::string& out_token, std::string& err) {
         return GetToken(url, out_token, err);
     }
+    // The item `url` names, from the item cache or a Stat (ResolvePath).
+    bool ResolvePathPublic(ICloudBackend& b, const std::string& url, CloudItem& out_item,
+                           std::string& out_root_id, std::string& err) {
+        return ResolvePath(b, url, out_item, out_root_id, err);
+    }
+    // Remember what a listing returned, each item under its URL, as a Stat of
+    // it would have; only when the backend's listed items are complete
+    // (ProviderCapabilities::list_items_complete).  Never throws.
+    void RememberListed(ICloudBackend& b, const std::string& url, const std::string& root_id,
+                        const std::vector<std::pair<std::string, CloudItem>>& items) noexcept;
 
     // ── DuckDB FileSystem interface ───────────────────────────────────────────
 
@@ -161,6 +171,13 @@ class CloudFileSystem : public FileSystem {
     // is set, in which case the server is asked and the cache refreshed.
     bool ResolvePath(ICloudBackend& backend, const std::string& url, CloudItem& out_item,
                      std::string& out_root_id, std::string& err, bool revalidate = false);
+
+    // The folder that holds the item `url` names, at `parent_path` under
+    // `root_id`: from the item cache under the parent's URL, or a Stat whose
+    // answer is cached there.
+    bool ParentFolder(ICloudBackend& backend, const std::string& url, const std::string& identity,
+                      const std::string& root_id, const std::string& parent_path,
+                      const std::string& token, CloudItem& out, std::string& err);
 
     // Ensure download URL is fresh for a CloudItem of `url`
     bool EnsureDownloadUrl(ICloudBackend& backend, const std::string& url,

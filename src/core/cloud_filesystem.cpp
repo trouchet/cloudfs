@@ -226,6 +226,42 @@ bool CloudFileSystem::ResolvePath(ICloudBackend& backend, const std::string& url
     return true;
 }
 
+void CloudFileSystem::RememberListed(
+    ICloudBackend& backend, const std::string& url, const std::string& root_id,
+    const std::vector<std::pair<std::string, CloudItem>>& items) noexcept {
+    try {
+        if (items.empty() || !backend.Capabilities().list_items_complete)
+            return;
+        // Under the secret that serves the listed URL, as ResolvePath stores.
+        std::string identity, err;
+        if (!CacheIdentity(backend, url, identity, err))
+            return;
+        for (auto& entry : items) {
+            if (entry.second.name.empty())
+                continue;
+            CloudItem item = entry.second;
+            item.parent_id = root_id; // as ResolvePath stashes it
+            cache_.PutItem(backend.Scheme(), identity, entry.first, item);
+        }
+    } catch (...) {
+        // Remembering is an optimisation: the listing itself succeeded.
+    }
+}
+
+bool CloudFileSystem::ParentFolder(ICloudBackend& backend, const std::string& url,
+                                   const std::string& identity, const std::string& root_id,
+                                   const std::string& parent_path, const std::string& token,
+                                   CloudItem& out, std::string& err) {
+    const auto parent_url = url.substr(0, url.rfind('/'));
+    if (cache_.GetItem(backend.Scheme(), identity, parent_url, out) && out.is_folder)
+        return true;
+    if (!backend.Stat(root_id, parent_path, token, out, err))
+        return false;
+    out.parent_id = root_id; // as ResolvePath stashes it
+    cache_.PutItem(backend.Scheme(), identity, parent_url, out);
+    return true;
+}
+
 bool CloudFileSystem::EnsureDownloadUrl(ICloudBackend& backend, const std::string& url,
                                         const std::string& root_id, CloudItem& item,
                                         const std::string& token, std::string& err) {
@@ -279,7 +315,7 @@ unique_ptr<FileHandle> CloudFileSystem::OpenFile(const string& path, FileOpenFla
         Throw(!GetToken(path, tok, err) ? "cloudfs: " + err : "");
 
         CloudItem parent;
-        if (!backend.Stat(root_id, parent_path, tok, parent, err)) {
+        if (!ParentFolder(backend, path, identity, root_id, parent_path, tok, parent, err)) {
             // Only report the folder as missing when that is what the backend
             // said. An auth failure, a network error or a throttle reported as
             // "parent not found" sends the user looking for a folder that is
@@ -846,10 +882,6 @@ void CloudFileSystem::MoveFile(const string& src_url, const string& dst_url,
     std::string tok;
     Throw(!GetToken(src_url, tok, err) ? err : "");
 
-    // Stat the source item
-    CloudItem src_item;
-    Throw(!b.Stat(root_id, src_path, tok, src_item, err) ? "source not found: " + err : "");
-
     // Decompose destination into parent path + filename
     auto last_slash = dst_path.rfind('/');
     std::string dst_name =
@@ -861,12 +893,23 @@ void CloudFileSystem::MoveFile(const string& src_url, const string& dst_url,
     if (dst_name.empty())
         Throw("cloudfs: destination path must include a filename, not a directory path");
 
-    // Stat the destination parent folder
-    CloudItem dst_parent;
-    if (!b.Stat(root_id, dst_parent_path, tok, dst_parent, err)) {
-        Throw(CloudError::IsNotFound(err)
-                  ? "cloudfs: destination folder does not exist: " + dst_parent_path
-                  : "cloudfs: cannot move to '" + dst_url + "': " + err);
+    CloudItem src_item, dst_parent;
+    if (b.Capabilities().item_ids_are_paths) {
+        // Items are named by path: nothing to ask before the move, and the
+        // backend's answer says which end is missing.
+        src_item.id = src_path;
+        dst_parent.id = dst_parent_path;
+        dst_parent.is_folder = true;
+    } else {
+        // Both ends from the item cache when a listing or an earlier Stat
+        // left them there.
+        std::string src_root;
+        Throw(!ResolvePath(b, src_url, src_item, src_root, err) ? "source not found: " + err : "");
+        if (!ParentFolder(b, dst_url, identity, root_id, dst_parent_path, tok, dst_parent, err)) {
+            Throw(CloudError::IsNotFound(err)
+                      ? "cloudfs: destination folder does not exist: " + dst_parent_path
+                      : "cloudfs: cannot move to '" + dst_url + "': " + err);
+        }
     }
 
     // Perform server-side move
@@ -898,17 +941,23 @@ bool CloudFileSystem::ListFiles(const string& dir,
         throw IOException("cloudfs: cannot list '" + dir + "': " + err);
     // Collect first: a failure on a later page must not leave the caller with
     // a partial listing it already acted on.
-    std::vector<std::pair<std::string, bool>> entries;
+    std::vector<std::pair<std::string, CloudItem>> entries;
+    std::string base = dir;
+    while (!base.empty() && base.back() == '/')
+        base.pop_back();
     std::string cursor;
     do {
         if (!b->ListFolder(
                 root_id, folder.id, tok,
-                [&](const CloudItem& c) { entries.emplace_back(c.name, c.is_folder); }, cursor,
+                [&](const CloudItem& c) { entries.emplace_back(base + "/" + c.name, c); }, cursor,
                 err))
             throw IOException("cloudfs: cannot list '" + dir + "': " + err);
     } while (!cursor.empty());
+    // DuckDB asks about what it listed next (a partitioned overwrite removes
+    // every file): answered from the cache, not one Stat per entry.
+    RememberListed(*b, dir, root_id, entries);
     for (auto& e : entries)
-        cb(e.first, e.second);
+        cb(e.second.name, e.second.is_folder);
     return true;
 }
 
@@ -933,16 +982,19 @@ void CloudFileSystem::GlobDeepList(ICloudBackend& backend, const std::string& ro
     std::string scheme_base =
         (auth_end != std::string::npos) ? scheme_prefix.substr(0, auth_end) : scheme_prefix;
     std::string err;
+    std::vector<std::pair<std::string, CloudItem>> listed;
     if (!backend.ListFolderRecursive(
             root_id, folder_id, tok,
             [&](const CloudItem& c) {
-                if (c.is_folder || c.path.empty())
+                if (c.path.empty())
                     return;
-                if (GlobMatchName(name_pattern, c.name))
+                listed.emplace_back(scheme_base + c.path, c);
+                if (!c.is_folder && GlobMatchName(name_pattern, c.name))
                     results.emplace_back(scheme_base + c.path);
             },
             err))
         throw IOException("cloudfs: cannot list '" + scheme_prefix + "': " + err);
+    RememberListed(backend, scheme_prefix, root_id, listed);
 }
 
 vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
@@ -1007,14 +1059,28 @@ vector<OpenFileInfo> CloudFileSystem::Glob(const string& path, FileOpener*) {
         GlobDeepList(*b, root_id, start_folder.id, scheme_url_prefix,
                      segments.size() == 2 ? segments[1] : "*", results, tok);
     } else {
+        // With path IDs a folder's URL is known from its ID, so what each
+        // listing returned can be remembered under its URL.
+        const bool paths = b->Capabilities().item_ids_are_paths;
+        const auto scheme_end = path.find("://");
+        const auto auth_end = path.find('/', scheme_end == std::string::npos ? 0 : scheme_end + 3);
+        const std::string scheme_base =
+            auth_end == std::string::npos ? path : path.substr(0, auth_end);
         auto list = [&](const std::string& folder_id) {
             std::vector<GlobEntry> entries;
-            auto add = [&](const CloudItem& c) { entries.push_back(ToGlobEntry(c)); };
+            std::vector<std::pair<std::string, CloudItem>> listed;
+            const std::string folder_url = scheme_base + (folder_id == "/" ? "" : folder_id);
+            auto add = [&](const CloudItem& c) {
+                entries.push_back(ToGlobEntry(c));
+                if (paths)
+                    listed.emplace_back(folder_url + "/" + c.name, c);
+            };
             std::string cursor;
             do {
                 if (!b->ListFolder(root_id, folder_id, tok, add, cursor, err))
                     throw IOException("cloudfs: cannot list '" + scheme_url_prefix + "': " + err);
             } while (!cursor.empty());
+            RememberListed(*b, path, root_id, listed);
             return entries;
         };
         for (auto& rel : GlobExpand(segments, start_folder.id, list))

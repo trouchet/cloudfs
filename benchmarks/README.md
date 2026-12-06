@@ -275,7 +275,8 @@ Each sample of a run on paths (result schema 1.1 and later) records:
 - the metrics `duration_ms`, `time_to_first_row_ms` (until `fetchmany(1)`
   returned), `rows`, `rows_per_second`, `bytes_transferred` and
   `mib_per_second`, plus `bytes_received`, `http_requests` (logical requests),
-  `http_attempts` (requests sent, retries included), `range_requests`,
+  `http_attempts` (requests sent, retries included), `stat_requests` and
+  `list_requests` (the agent's `stat` and `list` endpoints), `range_requests`,
   `range_bytes_requested` and `range_bytes_received` on L2, and
   `transfer_fraction`, the bytes received over the physical size of the file
   read, when the workload gives that size, and `open_latency_ms` when the sample

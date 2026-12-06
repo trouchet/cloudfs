@@ -1,6 +1,8 @@
 #include "core/cloud_cache.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace duckdb {
 
@@ -180,17 +182,31 @@ template <typename M> size_t CloudCache::EvictExpired(M& map) {
 }
 
 template <typename M> size_t CloudCache::EvictOldest(M& map, size_t target) {
-    // Note: O(n) eviction is acceptable for small caches (kMaxItems=512).
-    // For larger caches, consider a priority queue or LRU list.
+    if (map.size() <= target)
+        return 0;
+    // The entries that expire first go.  One selection of the expiry time
+    // that splits them off, O(n), rather than a scan per entry removed.
+    const size_t remove = map.size() - target;
+    std::vector<Clock::time_point> expiry;
+    expiry.reserve(map.size());
+    for (auto& kv : map)
+        expiry.push_back(kv.second.expires_at);
+    std::nth_element(expiry.begin(), expiry.begin() + (remove - 1), expiry.end());
+    const auto cutoff = expiry[remove - 1];
+    // Every entry before the cutoff, then entries at it until enough are gone.
     size_t removed = 0;
-    while (map.size() > target) {
-        auto oldest = map.begin();
-        for (auto it = map.begin(); it != map.end(); ++it)
-            if (it->second.expires_at < oldest->second.expires_at)
-                oldest = it;
-        map.erase(oldest);
-        ++removed;
-    }
+    for (auto it = map.begin(); it != map.end();)
+        if (it->second.expires_at < cutoff) {
+            it = map.erase(it);
+            ++removed;
+        } else
+            ++it;
+    for (auto it = map.begin(); it != map.end() && removed < remove;)
+        if (it->second.expires_at == cutoff) {
+            it = map.erase(it);
+            ++removed;
+        } else
+            ++it;
     return removed;
 }
 

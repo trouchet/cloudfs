@@ -772,6 +772,74 @@ class CacheMetricsTest(MetricsBase):
         self.assertGreater(self.cache()["cache_invalidate_item_total"], 0)
 
 
+class ListingCacheTest(MetricsBase):
+    """Listings feed the metadata cache: no stat per listed entry (#203)."""
+
+    WIDE = 1500  # two pages of the agent's listing
+
+    @classmethod
+    def populate(cls, root):
+        super().populate(root)
+        for i in range(cls.WIDE):
+            write_file(root, f"wide/f{i:04d}.csv", "n\n1\n")
+        os.makedirs(os.path.join(root, "moves"))
+
+    def requests(self):
+        m = self.snapshot()
+        return {op: m.get(f"endpoint_{op}_requests_total", 0) for op in ("stat", "list", "delete", "move")}
+
+    def test_ls_then_stat_of_every_file_asks_no_stat(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        urls = [r[0] for r in self.q(f"SELECT url FROM ls('{self.base}/wide')")]
+        self.assertEqual(len(urls), self.WIDE)
+        for url in urls:
+            self.assertEqual(self.q(f"SELECT size FROM stat('{url}')"), [(4,)])
+        r = self.requests()
+        self.assertEqual(r["list"], 2)  # ceil(1500 / 1000)
+        self.assertEqual(r["stat"], 1)  # the folder ls() lists, none per file
+
+    def test_overwrite_of_partitions_lists_and_deletes_without_a_stat_per_file(self):
+        for k in range(16):
+            write_file(self.root, f"parts/p={k}/data_0.csv", f"i\n{k}\n")
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q(
+            f"COPY (SELECT 0 AS p, 0 AS i WHERE false) TO '{self.base}/parts' (FORMAT csv, PARTITION_BY (p), OVERWRITE true)"
+        )
+        left = [f for _, _, fs in os.walk(os.path.join(self.root, "parts")) for f in fs]
+        self.assertEqual(left, [])
+        r = self.requests()
+        self.assertEqual(r["delete"], 16)
+        self.assertLessEqual(r["stat"], 2)  # was 33: one per folder and one per file
+
+    def test_copy_through_a_temporary_file_moves_without_a_stat(self):
+        self.con.execute("SET cloudfs_metrics = true")
+        self.q(f"COPY (SELECT 1 AS n) TO '{self.base}/moves/m.csv' (FORMAT csv, USE_TMP_FILE true)")
+        with open(os.path.join(self.root, "moves", "m.csv")) as f:
+            self.assertEqual(f.read(), "n\n1\n")
+        r = self.requests()
+        self.assertEqual(r["move"], 1)
+        # Was 4: the destination's existence, the parent folder, and the source
+        # and destination folder of the move.  The move asks none now.
+        self.assertLessEqual(r["stat"], 2)
+
+    def test_a_write_after_a_listing_is_seen(self):
+        write_file(self.root, "seen/a.csv", "n\n1\n")
+        self.q(f"SELECT * FROM ls('{self.base}/seen')")
+        self.q(f"COPY (SELECT 1 AS n UNION ALL SELECT 2) TO '{self.base}/seen/a.csv'")
+        size = os.path.getsize(os.path.join(self.root, "seen", "a.csv"))
+        self.assertEqual(self.q(f"SELECT size FROM stat('{self.base}/seen/a.csv')"), [(size,)])
+        self.q(f"COPY (SELECT 1 AS n) TO '{self.base}/seen/b.csv'")
+        names = {r[0] for r in self.q(f"SELECT name FROM ls('{self.base}/seen')")}
+        self.assertEqual(names, {"a.csv", "b.csv"})
+
+    def test_clear_cache_shows_a_change_made_elsewhere(self):
+        write_file(self.root, "elsewhere/a.csv", "n\n1\n")
+        self.q(f"SELECT * FROM ls('{self.base}/elsewhere')")
+        write_file(self.root, "elsewhere/a.csv", "n\n1\n2\n")
+        self.q("SELECT cloudfs_clear_cache()")
+        self.assertEqual(self.q(f"SELECT size FROM stat('{self.base}/elsewhere/a.csv')"), [(6,)])
+
+
 class MockAgent:
     """A stand-in for cloudfs-agent that misbehaves on /v1/read in a scripted way.
 
